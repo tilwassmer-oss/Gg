@@ -1,5 +1,6 @@
 /**
- * Project file (.printcheck): model, supports, loads, material, settings and (optionally) the result.
+ * Project file (.breakpoint; older files: .printcheck): model, surroundings, supports, loads, material, settings and
+ * (optionally) the result.
  *
  * Layout before compression: "PCHK" | u32 header length | header JSON (UTF-8) | padding to 8 |
  * binary blobs (8-byte aligned). Typed arrays in the object tree are replaced by {"$ta": index}
@@ -13,12 +14,20 @@ import type { SupportType } from '../core/supports';
 import type { PublicResult } from '../worker/analysis.worker';
 
 export const PROJECT_VERSION = 1;
-export const PROJECT_EXT = '.printcheck';
+export const PROJECT_EXT = '.breakpoint';
+const FORMATS = ['breakpoint', 'printcheck'];
+
+export function isProjectFile(name: string): boolean {
+  const n = name.toLowerCase();
+  return n.endsWith(PROJECT_EXT) || n.endsWith('.printcheck');
+}
 
 export interface ProjectData {
   name: string;
   mesh: { positions: Float64Array; indices: Uint32Array };
   bodies: number;
+  /** surrounding bodies (not analysed), shown translucent */
+  env?: { name: string; mesh: { positions: Float64Array; indices: Uint32Array } }[];
   material: Material;
   limits: Limits;
   mode: 'fast' | 'accurate';
@@ -27,9 +36,13 @@ export interface ProjectData {
   loads: {
     triangles: number[]; kg: number; dir: string;
     kind?: LoadKind; vec?: Vec3; point?: Vec3; torqueNm?: number; case?: number; seed?: number;
+    shape?: 'face' | 'point' | 'circle'; center?: Vec3; radius?: number;
   }[];
-  /** advanced settings (absent in files of version 1.1) */
-  settings?: { mode?: string; voxelTarget?: number; printDir?: 0 | 1 | 2 | null; caseNames?: string[] };
+  /** further settings (absent in files of version 1.1; printDir / mode 'custom' from version 1.2) */
+  settings?: {
+    mode?: string; advanced?: boolean; voxelTarget?: number; printDir?: 0 | 1 | 2 | null;
+    printed?: boolean; printVec?: Vec3; caseNames?: string[];
+  };
   result: PublicResult | null;
 }
 
@@ -120,7 +133,7 @@ async function pipe(bytes: Uint8Array, stream: CompressionStream | Decompression
 
 export async function encodeProject(p: ProjectData): Promise<Uint8Array> {
   const doc = {
-    format: 'printcheck',
+    format: 'breakpoint',
     version: PROJECT_VERSION,
     ...p,
     supports: p.supports.map((s) => ({ type: s.type, triangles: Int32Array.from(s.triangles) })),
@@ -137,13 +150,17 @@ export async function decodeProject(bytes: Uint8Array): Promise<ProjectData> {
     throw new ProjectError('format');
   }
   const doc = unpackBinary(raw) as Record<string, unknown> & ProjectData & { format: string; version: number };
-  if (doc.format !== 'printcheck') throw new ProjectError('format');
+  if (!FORMATS.includes(doc.format)) throw new ProjectError('format');
   if (typeof doc.version !== 'number' || doc.version > PROJECT_VERSION) throw new ProjectError('version');
   if (!(doc.mesh?.positions instanceof Float64Array) || !(doc.mesh?.indices instanceof Uint32Array)) throw new ProjectError('format');
   return {
     name: String(doc.name ?? 'model'),
     mesh: doc.mesh,
     bodies: doc.bodies ?? 1,
+    env: Array.isArray(doc.env)
+      ? doc.env.filter((e) => e?.mesh?.positions instanceof Float64Array && e.mesh.indices instanceof Uint32Array)
+        .map((e) => ({ name: String(e.name ?? ''), mesh: e.mesh }))
+      : [],
     material: doc.material,
     limits: doc.limits,
     mode: doc.mode === 'accurate' ? 'accurate' : 'fast',

@@ -1,6 +1,7 @@
 // End-to-end test of the advanced mode: node e2e/advanced.mjs [url] [screenshotDir]
 // Example bracket: wall fixed, 50 N down on the arm (load case 1), 20 N sideways on the arm end
-// (load case 2), print direction Z; checks load cases, support forces, probes, fields, convergence.
+// (load case 2), printed upright; checks load cases, support forces, probes, fields, convergence, the circle load,
+// the resolution slider and the assignment of several bodies (test object + surroundings with contact suggestion).
 import { createRequire } from 'node:module';
 const require = createRequire(import.meta.url);
 const { chromium } = require('playwright');
@@ -20,7 +21,7 @@ await page.waitForTimeout(400);
 
 const clickAt = async (p, view) => {
   const xy = await page.evaluate(([p, view]) => {
-    const v = window.printcheckViewer;
+    const v = window.breakpointViewer;
     v.viewFrom(view);
     return v.project(p);
   }, [p, view]);
@@ -29,7 +30,7 @@ const clickAt = async (p, view) => {
   await page.waitForTimeout(200);
 };
 await clickAt([0, 10, 20], [-1, -0.4, 0.3]); // wall -> fixed
-await page.getByRole('button', { name: /Last aufbringen/ }).click();
+await page.getByRole('button', { name: /Fläche/ }).first().click();
 await clickAt([55, 10, 40], [0.6, -1, 0.7]); // arm top
 await clickAt([60, 10, 37], [1, -0.4, 0.3]); // arm end face
 const amounts = page.getByLabel('Betrag', { exact: true });
@@ -38,7 +39,10 @@ await amounts.nth(1).fill('20');
 await page.getByRole('button', { name: /\+ Lastfall/ }).click();
 await page.getByLabel('Richtung', { exact: true }).nth(1).selectOption('+y');
 await page.getByLabel('Lastfall', { exact: true }).nth(1).selectOption('1');
-await page.locator('.adv-row').getByRole('button', { name: 'Z' }).click();
+await page.getByRole('button', { name: /3D-gedruckt/ }).click();
+await page.getByRole('button', { name: /Wie in der Datei/ }).click();
+const sliderLabel = await page.locator('.res-value').innerText();
+console.log('slider:', sliderLabel);
 await page.screenshot({ path: `${out}/adv-setup.png` });
 
 await page.getByRole('button', { name: 'Berechnen' }).click();
@@ -87,6 +91,36 @@ const tabsGone = (await page.locator('.tabs').count()) === 0;
 await page.getByRole('button', { name: /Bearbeiten/ }).click();
 const chip = await page.locator('.adv-chip').innerText();
 console.log('chip:', chip.replace(/\n+/g, ' '));
+await page.getByRole('button', { name: 'Advanced' }).click();
+
+// circle load on the arm top
+await page.getByRole('button', { name: /Kreis/ }).click();
+await page.locator('label.load', { hasText: 'Durchmesser' }).locator('input').fill('6');
+await clickAt([40, 10, 40], [0.6, -1, 0.7]);
+const circle = await page.getByText(/Kreis Ø 6/).count();
+await page.screenshot({ path: `${out}/adv-circle.png` });
+
+// several bodies: block + touching neighbour block in one STL
+const box = (x0, x1) => {
+  const v = [[x0,0,0],[x1,0,0],[x1,20,0],[x0,20,0],[x0,0,20],[x1,0,20],[x1,20,20],[x0,20,20]];
+  const f = [[0,2,1],[0,3,2],[4,5,6],[4,6,7],[0,1,5],[0,5,4],[2,3,7],[2,7,6],[1,2,6],[1,6,5],[3,0,4],[3,4,7]];
+  return f.map((t) => `facet normal 0 0 0\nouter loop\n${t.map((i) => `vertex ${v[i].join(' ')}`).join('\n')}\nendloop\nendfacet`).join('\n');
+};
+const fs = await import('node:fs');
+const two = `${out}/two-bodies.stl`;
+fs.writeFileSync(two, `solid two\n${box(0, 20)}\n${box(20, 40)}\nendsolid two\n`);
+await page.locator('input[type=file]').setInputFiles(two);
+await page.locator('.assign').waitFor({ timeout: 20000 });
+const rows = await page.locator('.body-row').count();
+await page.locator('.body-row').nth(0).getByRole('button', { name: 'Testobjekt' }).click();
+await page.locator('.body-row').nth(1).getByRole('button', { name: 'Umgebung' }).click();
+await page.screenshot({ path: `${out}/adv-assign.png` });
+await page.getByRole('button', { name: 'Übernehmen' }).click();
+await page.waitForTimeout(500);
+const objects = await page.locator('.objects li').count();
+const suggestions = await page.locator('.suggest').count();
+await page.screenshot({ path: `${out}/adv-bodies.png` });
+console.log('bodies:', rows, 'objects:', objects, 'suggestions:', suggestions);
 await browser.close();
 
 const weightN = 14.0 * 9.81 / 1000; // ~14 g PLA bracket
@@ -96,6 +130,9 @@ const checks = {
   probes: probeRows === 2,
   convergence: /%/.test(conv),
   essential: tabsGone && /erweiterte Einstellung/.test(chip),
+  slider: /100/.test(sliderLabel),
+  circle: circle > 0,
+  bodies: rows === 2 && objects === 2 && suggestions >= 1,
   noErrors: errors.length === 0,
 };
 console.log(checks, errors);

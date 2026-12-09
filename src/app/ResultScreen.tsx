@@ -29,7 +29,7 @@ export interface ViewState {
 }
 
 export const initialView = (): ViewState => ({
-  factor: 1, caseSel: 0, field: 'vm', deformed: false, section: null, scale: null, sfBelow: null, probeMode: false,
+  factor: 1, caseSel: 0, field: 'vm', deformed: true, section: null, scale: null, sfBelow: null, probeMode: false,
 });
 
 export interface Convergence {
@@ -65,9 +65,7 @@ export function ResultPanel(props: {
   material: Material;
   materials: Material[];
   limits: Limits;
-  printDir: Axis | null;
   printVec: Vec3 | null;
-  onPrintDir: (a: Axis | null) => void;
   supportNames: string[];
   probes: Probe[];
   onProbes: (p: Probe[]) => void;
@@ -89,7 +87,9 @@ export function ResultPanel(props: {
   // the slider shows kg/N for pure force cases, otherwise a factor in %
   const inForce = sel !== 'envelope' && caseInfo.hasLoad && caseInfo.totalKg > 0 && caseInfo.torqueNmm === 0;
   const anyLoad = cases.some((c) => c.hasLoad);
-  const [tab, setTab] = useState<'values' | 'probes' | 'reactions' | 'details'>('values');
+  const [tab, setTab] = useState<'values' | 'probes' | 'reactions' | 'details' | null>(null);
+  const [showValues, setShowValues] = useState(false);
+  const [showAllMat, setShowAllMat] = useState(false);
   const scen = { limits: props.limits, caseIndex: sel, factor: view.factor, printDir: props.printVec };
   const rows = useMemo(() => compareMaterials(d, props.materials, scen), [res, props.materials, view.factor, sel, props.limits, props.printVec]);
   const hf = ev.holdsFactor;
@@ -97,24 +97,43 @@ export function ResultPanel(props: {
   const setFactor = (f: number) => props.onView({ ...view, factor: Math.max(0, f) });
   const total = inForce ? caseInfo.totalKg : 1;
 
-  const holdsText = () => {
-    if (hf === null) return null;
-    if (!Number.isFinite(hf)) return t('result.holdsInf');
-    if (ev.holdsKg !== null && inForce) return t('result.holdsForce', { v: fmtForce(ev.holdsKg, unit) });
-    return t('result.holdsFactor', { v: fmt(hf * 100, 0) });
+  // plain-language verdict: how many times the current load the part takes before it may break
+  const times = hf !== null && Number.isFinite(hf) ? hf : ev.safetyFactor;
+  const vkey = ev.failsUnderOwnWeight ? 'own' : ev.rating === 'red' ? (times < 1 ? 'breaks' : 'red') : ev.rating;
+  const half = Math.abs(props.limits.green - 2) < 1e-9;
+  const breakText = () => {
+    if (hf === null || !Number.isFinite(hf) || ev.failsUnderOwnWeight) return null;
+    if (ev.holdsKg !== null && inForce) return t('result.breakAt', { v: fmtForce(ev.holdsKg, unit) });
+    return t('result.breakAtPct', { v: fmt(hf * 100, 0) });
   };
   const recText = () => {
     const rf = ev.recommendedFactor;
-    if (rf === null || !Number.isFinite(rf) || hf === null || !Number.isFinite(hf)) return null;
+    if (rf === null || !Number.isFinite(rf) || hf === null || !Number.isFinite(hf) || ev.failsUnderOwnWeight) return null;
     if (ev.recommendedKg !== null && inForce) return t('result.recForce', { v: fmtForce(ev.recommendedKg, unit) });
     return t('result.recFactor', { v: fmt(rf * 100, 0) });
   };
+  const valuesTable = (
+    <section>
+      <table class="values">
+        <tbody>
+          <tr><td>{t('result.maxStress')} <Info text={t('result.maxStressHelp')} /></td><td>{fmt(ev.maxStress, 2)} MPa</td></tr>
+          <tr><td>{t('result.allowable')} <Info text={t('result.allowableHelp')} /></td><td>{fmt(ev.allowable, 1)} MPa</td></tr>
+          {ev.maxLayerStress !== null && (
+            <tr><td>{t('layer.stress')}</td><td>{fmt(ev.maxLayerStress, 2)} / {fmt(ev.layerAllowable!, 1)} MPa</td></tr>
+          )}
+          <tr><td>{t('result.disp')}</td><td>{fmt(ev.maxDisplacement, 3)} mm</td></tr>
+          {advanced && <tr><td>{t('result.sf')} <Info text={t('result.sfHelp', { green: fmt(props.limits.green, 1), yellow: fmt(props.limits.yellow, 1) })} /></td><td>{fmtSf(ev.safetyFactor)}</td></tr>}
+          {advanced && <tr><td>{t('result.stiffness')} <Info text={t('result.stiffnessHelp')} /></td><td>{fmtStiffness(ev.stiffness)}</td></tr>}
+          <tr><td>{t('result.mass')}</td><td>{fmt(ev.massG, 1)} g</td></tr>
+        </tbody>
+      </table>
+    </section>
+  );
 
   return (
     <div class="result-panel">
       <div class="result-head">
         <button class="back" onClick={props.onBack}>← {t('result.back')}</button>
-        <Info label={t('disclaimer.badge')} text={t('disclaimer')} class="badge-warn" align="right" />
       </div>
 
       {cases.length > 1 && (
@@ -132,27 +151,27 @@ export function ResultPanel(props: {
           <span class={`lamp red ${ev.rating === 'red' ? 'on' : ''}`} />
           <span class={`lamp yellow ${ev.rating === 'yellow' ? 'on' : ''}`} />
           <span class={`lamp green ${ev.rating === 'green' ? 'on' : ''}`} />
-          <div>
-            <strong>{t(`result.${ev.rating}` as Key)}</strong>
-            <div>
-              {t('result.sf')}: <b class="sf">{fmtSf(ev.safetyFactor)}</b>{' '}
-              <Info text={t('result.sfHelp', { green: fmt(props.limits.green, 1), yellow: fmt(props.limits.yellow, 1) })} />
-            </div>
-          </div>
+          <strong class="verdict-title">{t(`verdict.${vkey}` as Key)}</strong>
         </div>
-        {ev.failsUnderOwnWeight && <p class="error">{t('result.ownWeight')}</p>}
-        {hf !== null && !ev.failsUnderOwnWeight && (
-          <p class="holds">
-            {holdsText()} <Info text={t('result.holdsHelp', { green: fmt(props.limits.green, 1) })} />
-            {recText() && <span class="rec">{recText()}</span>}
-          </p>
+        <p class="verdict-text">
+          {t(`verdict.${vkey}Text` as Key, { f: fmt(times, times < 10 ? 1 : 0), p: fmt(times * 100, 0) })}
+        </p>
+        {breakText() && (
+          <div class="limits">
+            <div class="limit-row"><span class="limit-ic break">⚠</span><span>{breakText()}</span><Info text={t('result.breakHelp')} /></div>
+            {recText() && (
+              <div class="limit-row"><span class="limit-ic ok">✓</span><span>{recText()}</span>
+                <Info text={half ? t('result.recHelpHalf') : t('result.recHelp', { g: fmt(props.limits.green, 1) })} /></div>
+            )}
+          </div>
         )}
         {sel === 'envelope' && <p class="muted">{t('cases.governing', { n: cases[ev.caseIndex].name })}</p>}
         {ev.governing === 'layer' && <p class="warn">{t('layer.governs')}</p>}
         {res.warnings.map((w) => <p class="warn">{t(`warn.${w}` as Key)}</p>)}
+        <p class="hint"><span class="ring" /> {t('result.weak')}</p>
       </section>
 
-      {anyLoad && (
+      {advanced && anyLoad && (
         <section class="whatif">
           <h3>{t('whatif.title')} <Info text={t('whatif.help')} /></h3>
           <div class="row">
@@ -182,37 +201,19 @@ export function ResultPanel(props: {
       )}
 
       {advanced && (
-        <section>
-          <h3>{t('layer.title')} <Info text={t('layer.help')} /></h3>
-          <PrintDirSelect value={props.printDir} onChange={props.onPrintDir} />
-        </section>
-      )}
-
-      {advanced && (
         <div class="tabs" role="tablist">
           {(['values', 'probes', 'reactions', 'details'] as const).map((k) => (
-            <button role="tab" class={tab === k ? 'on' : ''} aria-selected={tab === k} onClick={() => setTab(k)}>{t(`tab.${k}` as Key)}</button>
+            <button role="tab" class={tab === k ? 'on' : ''} aria-selected={tab === k} onClick={() => setTab(tab === k ? null : k)}>{t(`tab.${k}` as Key)}</button>
           ))}
         </div>
       )}
 
-      {(!advanced || tab === 'values') && (
-        <section>
-          <table class="values">
-            <tbody>
-              <tr><td>{t('result.maxStress')}</td><td>{fmt(ev.maxStress, 2)} MPa</td></tr>
-              <tr><td>{t('result.allowable')} <Info text={t('material.reductionHelp')} /></td><td>{fmt(ev.allowable, 1)} MPa</td></tr>
-              {ev.maxLayerStress !== null && (
-                <tr><td>{t('layer.stress')}</td><td>{fmt(ev.maxLayerStress, 2)} / {fmt(ev.layerAllowable!, 1)} MPa</td></tr>
-              )}
-              <tr><td>{t('result.disp')}</td><td>{fmt(ev.maxDisplacement, 3)} mm</td></tr>
-              {advanced && <tr><td>{t('result.stiffness')} <Info text={t('result.stiffnessHelp')} /></td><td>{fmtStiffness(ev.stiffness)}</td></tr>}
-              <tr><td>{t('result.mass')}</td><td>{fmt(ev.massG, 1)} g</td></tr>
-            </tbody>
-          </table>
-          <p class="hint"><span class="dot" /> {t('result.weak')} <Info text={t('result.weakHelp')} /></p>
-        </section>
+      {!advanced && (
+        <button class={`disclose ${showValues ? 'open' : ''}`} aria-expanded={showValues} onClick={() => setShowValues(!showValues)}>
+          {t('result.showValues')}
+        </button>
       )}
+      {((!advanced && showValues) || (advanced && tab === 'values')) && valuesTable}
 
       {advanced && tab === 'probes' && (
         <ProbeTab {...props} />
@@ -250,13 +251,13 @@ export function ResultPanel(props: {
         <h3>{t('compare.title')} <Info text={t('compare.help')} /></h3>
         <table class="compare">
           <thead>
-            <tr><th>{t('material.name')}</th><th>{t('compare.sf')}</th><th>{t('compare.holds')}</th><th>{t('compare.disp')}</th></tr>
+            <tr><th>{t('material.name')}</th><th>{advanced ? t('compare.sf') : t('compare.reserve')}</th><th>{t('compare.holds')}</th><th>{t('compare.disp')}</th></tr>
           </thead>
           <tbody>
-            {rows.map((r) => (
+            {rows.filter((r) => showAllMat || r.material.id === props.material.id).map((r) => (
               <tr class={`${r.material.id === props.material.id ? 'current' : ''}`} title={t('compare.pick')} onClick={() => props.onMaterial(r.material.id)}>
                 <td><span class={`chip ${r.rating}`} />{r.material.name}</td>
-                <td>{fmtSf(r.safetyFactor)}</td>
+                <td>{advanced ? fmtSf(r.safetyFactor) : r.holdsFactor !== null && Number.isFinite(r.holdsFactor) ? `${fmt(r.holdsFactor, 1)}×` : fmtSf(r.safetyFactor)}</td>
                 <td>{r.holdsFactor === null ? '–' : r.failsUnderOwnWeight ? '0' : !Number.isFinite(r.holdsFactor) ? '∞'
                   : r.holdsKg !== null && inForce ? fmtForce(r.holdsKg, unit) : `${fmt(r.holdsFactor * 100, 0)} %`}</td>
                 <td>{fmt(r.maxDisplacement, 2)} mm</td>
@@ -264,6 +265,9 @@ export function ResultPanel(props: {
             ))}
           </tbody>
         </table>
+        <button class={`disclose ${showAllMat ? 'open' : ''}`} aria-expanded={showAllMat} onClick={() => setShowAllMat(!showAllMat)}>
+          {showAllMat ? t('compare.less') : t('compare.more', { n: rows.length - 1 })}
+        </button>
       </section>
 
       <section class="actions">
@@ -368,17 +372,6 @@ function ReactionTab(props: {
   );
 }
 
-export function PrintDirSelect(p: { value: Axis | null; onChange: (a: Axis | null) => void }) {
-  return (
-    <div class="seg" role="group" aria-label={t('layer.title')}>
-      <button class={p.value === null ? 'on' : ''} onClick={() => p.onChange(null)}>{t('layer.off')}</button>
-      {([2, 0, 1] as Axis[]).map((a) => (
-        <button class={p.value === a ? 'on' : ''} onClick={() => p.onChange(a)}>{'XYZ'[a]}</button>
-      ))}
-    </div>
-  );
-}
-
 /** Toolbar over the 3D view: field, deformed shape, section plane, probes, legend. */
 export function ViewBar(props: {
   view: ViewState;
@@ -412,7 +405,7 @@ export function ViewBar(props: {
         ) : (
           <div class="seg" role="group" aria-label={t('view.mode')}>
             {fields.map((m) => (
-              <button class={view.field === m ? 'on' : ''} onClick={() => set({ field: m })}>{t(`view.${m === 'vm' ? 'stress' : m}` as Key)}</button>
+              <button class={view.field === m ? 'on' : ''} onClick={() => set({ field: m, scale: null })}>{t(`view.${m === 'vm' ? 'stress' : m}` as Key)}</button>
             ))}
           </div>
         )}
@@ -466,10 +459,12 @@ export function ViewBar(props: {
         ) : (
           <>
             <div class="legend">
+              {view.field === 'tc' && <b class="lg-word comp">{t('legend.compression')}</b>}
               <span>{fmt(min, dec(min))}</span>
               <div class={`ramp ${SIGNED[view.field] ? 'diverging' : ''}`} />
               <span>{fmt(max, dec(max))} {unit}</span>
-              <Info text={t(view.field === 'vm' ? 'legend.stressHelp' : view.field === 'disp' ? 'legend.dispHelp' : `field.${view.field}Help` as Key)} align="right" />
+              {view.field === 'tc' && <b class="lg-word tens">{t('legend.tension')}</b>}
+              <Info text={t(view.field === 'vm' ? 'legend.stressHelp' : view.field === 'disp' ? 'legend.dispHelp' : `field.${view.field}Help` as Key)} align="right" up />
             </div>
             {advanced && (
               <div class="legend-opt">

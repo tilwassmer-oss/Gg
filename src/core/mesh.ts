@@ -415,3 +415,174 @@ export function floodSelectHole(m: TriMesh, adj: Int32Array, seed: number, smoot
   }
   return { triangles: out, axis };
 }
+
+/** Connected shell label per triangle (triangles sharing a vertex belong to the same shell). */
+export function triangleComponents(m: TriMesh): { label: Int32Array; count: number } {
+  // Triangles are connected across manifold edges (exactly two triangles). Bodies that merely touch – sharing
+  // vertices, an edge or a whole face – stay separate, because their common edges carry four triangles.
+  const ix = m.indices;
+  const nt = ix.length / 3;
+  const parent = new Int32Array(nt);
+  for (let i = 0; i < nt; i++) parent[i] = i;
+  const find = (x: number): number => {
+    while (parent[x] !== x) {
+      parent[x] = parent[parent[x]];
+      x = parent[x];
+    }
+    return x;
+  };
+  const nv = m.positions.length / 3;
+  const edges = new Map<number, number[]>();
+  for (let t = 0; t < nt; t++) {
+    for (let k = 0; k < 3; k++) {
+      const a = ix[3 * t + k], b = ix[3 * t + ((k + 1) % 3)];
+      const key = Math.min(a, b) * nv + Math.max(a, b);
+      const l = edges.get(key);
+      if (l) l.push(t);
+      else edges.set(key, [t]);
+    }
+  }
+  const P = m.positions;
+  const unite = (x: number, y: number) => { parent[find(x)] = find(y); };
+  for (const [key, l] of edges) {
+    if (l.length === 2) { unite(l[0], l[1]); continue; }
+    if (l.length < 2) continue;
+    // non-manifold edge (bodies touching here): walk around the edge from each triangle into its interior and
+    // pair it with the first triangle that runs along the edge the other way – that one closes the same body
+    const va = Math.floor(key / nv), vb = key % nv;
+    const e = [P[3 * vb] - P[3 * va], P[3 * vb + 1] - P[3 * va + 1], P[3 * vb + 2] - P[3 * va + 2]];
+    const el = Math.hypot(e[0], e[1], e[2]) || 1;
+    e[0] /= el; e[1] /= el; e[2] /= el;
+    const info = l.map((t) => {
+      let k = 0;
+      while (ix[3 * t + k] !== va) k++;
+      const forward = ix[3 * t + ((k + 1) % 3)] === vb; // edge runs va -> vb in this triangle
+      const c = ix[3 * t + ((k + 1) % 3)] === vb ? ix[3 * t + ((k + 2) % 3)] : ix[3 * t + ((k + 1) % 3)];
+      const w = [P[3 * c] - P[3 * va], P[3 * c + 1] - P[3 * va + 1], P[3 * c + 2] - P[3 * va + 2]];
+      const d = w[0] * e[0] + w[1] * e[1] + w[2] * e[2];
+      w[0] -= d * e[0]; w[1] -= d * e[1]; w[2] -= d * e[2];
+      return { t, forward, w };
+    });
+    const u = info[0].w;
+    const ul = Math.hypot(u[0], u[1], u[2]) || 1;
+    const U = [u[0] / ul, u[1] / ul, u[2] / ul];
+    const V = [e[1] * U[2] - e[2] * U[1], e[2] * U[0] - e[0] * U[2], e[0] * U[1] - e[1] * U[0]];
+    const ang = info.map(({ w }) => Math.atan2(w[0] * V[0] + w[1] * V[1] + w[2] * V[2], w[0] * U[0] + w[1] * U[1] + w[2] * U[2]));
+    for (let i = 0; i < info.length; i++) {
+      // the triangle's normal is e × w for a forward edge (and the opposite otherwise); its interior lies
+      // on the -normal side, i.e. rotating w about e in the negative sense for forward triangles
+      const sense = info[i].forward ? -1 : 1;
+      let best = -1, bestD = Infinity;
+      for (let j = 0; j < info.length; j++) {
+        if (j === i || info[j].forward === info[i].forward) continue;
+        let dlt = (sense * (ang[j] - ang[i])) % (2 * Math.PI);
+        if (dlt < 0) dlt += 2 * Math.PI;
+        if (dlt < 1e-9) dlt = 2 * Math.PI;
+        if (dlt < bestD) { bestD = dlt; best = j; }
+      }
+      if (best >= 0) unite(info[i].t, info[best].t);
+    }
+  }
+  const map = new Map<number, number>();
+  const label = new Int32Array(nt);
+  for (let t = 0; t < nt; t++) {
+    const r = find(t);
+    let l = map.get(r);
+    if (l === undefined) map.set(r, (l = map.size));
+    label[t] = l;
+  }
+  return { label, count: map.size };
+}
+
+/** Mesh made of the given triangles (unused vertices dropped). */
+export function subMesh(m: TriMesh, tris: ArrayLike<number>): TriMesh {
+  const remap = new Map<number, number>();
+  const pos: number[] = [];
+  const idx = new Uint32Array(tris.length * 3);
+  for (let q = 0; q < tris.length; q++)
+    for (let k = 0; k < 3; k++) {
+      const v = m.indices[tris[q] * 3 + k];
+      let w = remap.get(v);
+      if (w === undefined) {
+        w = pos.length / 3;
+        remap.set(v, w);
+        pos.push(m.positions[v * 3], m.positions[v * 3 + 1], m.positions[v * 3 + 2]);
+      }
+      idx[q * 3 + k] = w;
+    }
+  return { positions: new Float64Array(pos), indices: idx };
+}
+
+/** Concatenate meshes (vertices are not merged; bodies stay separate shells). */
+export function mergeMeshes(list: TriMesh[]): TriMesh {
+  let nv = 0, nt = 0;
+  for (const m of list) { nv += m.positions.length; nt += m.indices.length; }
+  const positions = new Float64Array(nv), indices = new Uint32Array(nt);
+  let ov = 0, ot = 0;
+  for (const m of list) {
+    positions.set(m.positions, ov);
+    for (let i = 0; i < m.indices.length; i++) indices[ot + i] = m.indices[i] + ov / 3;
+    ov += m.positions.length;
+    ot += m.indices.length;
+  }
+  return { positions, indices };
+}
+
+/**
+ * Conforming refinement: edges longer than maxEdge are split at their midpoint (in both adjacent
+ * triangles), round by round, until no edge is too long or the triangle count would exceed the cap.
+ * Keeps the mesh watertight, so selections and the topology check are unaffected.
+ */
+export function refineMesh(m: TriMesh, maxEdge: number, maxTriangles = 200_000): TriMesh {
+  const pos = Array.from(m.positions);
+  let tri = Array.from(m.indices);
+  const key = (a: number, b: number) => (a < b ? `${a},${b}` : `${b},${a}`);
+  const len2 = (a: number, b: number) =>
+    (pos[a * 3] - pos[b * 3]) ** 2 + (pos[a * 3 + 1] - pos[b * 3 + 1]) ** 2 + (pos[a * 3 + 2] - pos[b * 3 + 2]) ** 2;
+  const lim2 = maxEdge * maxEdge;
+  for (let round = 0; round < 20; round++) {
+    const nT = tri.length / 3;
+    const marked = new Set<string>();
+    for (let t = 0; t < nT; t++) {
+      const v = [tri[t * 3], tri[t * 3 + 1], tri[t * 3 + 2]];
+      let best = -1, bl = lim2;
+      for (let e = 0; e < 3; e++) {
+        const l = len2(v[e], v[(e + 1) % 3]);
+        if (l > bl) { bl = l; best = e; }
+      }
+      if (best >= 0) marked.add(key(v[best], v[(best + 1) % 3]));
+    }
+    if (marked.size === 0) break;
+    // estimate the growth: every marked edge adds about two triangles
+    if (nT + 2 * marked.size > maxTriangles) break;
+    const mid = new Map<string, number>();
+    for (const k of marked) {
+      const [a, b] = k.split(',').map(Number);
+      mid.set(k, pos.length / 3);
+      pos.push((pos[a * 3] + pos[b * 3]) / 2, (pos[a * 3 + 1] + pos[b * 3 + 1]) / 2, (pos[a * 3 + 2] + pos[b * 3 + 2]) / 2);
+    }
+    const out: number[] = [];
+    for (let t = 0; t < nT; t++) {
+      const v = [tri[t * 3], tri[t * 3 + 1], tri[t * 3 + 2]];
+      const mm = [0, 1, 2].map((e) => mid.get(key(v[e], v[(e + 1) % 3])) ?? -1);
+      const cnt = mm.filter((x) => x >= 0).length;
+      if (cnt === 0) out.push(v[0], v[1], v[2]);
+      else if (cnt === 3) {
+        out.push(v[0], mm[0], mm[2], mm[0], v[1], mm[1], mm[2], mm[1], v[2], mm[0], mm[1], mm[2]);
+      } else if (cnt === 1) {
+        const e = mm.findIndex((x) => x >= 0);
+        const a = v[e], b = v[(e + 1) % 3], c = v[(e + 2) % 3], x = mm[e];
+        out.push(a, x, c, x, b, c);
+      } else {
+        // two split edges: the unsplit edge is f; split into three triangles
+        const f = mm.findIndex((x) => x < 0);
+        const a = v[f], b = v[(f + 1) % 3], c = v[(f + 2) % 3];
+        const xb = mm[(f + 1) % 3]; // on edge b-c
+        const xc = mm[(f + 2) % 3]; // on edge c-a
+        out.push(a, b, xb, a, xb, xc, xc, xb, c);
+      }
+    }
+    tri = out;
+  }
+  return { positions: new Float64Array(pos), indices: new Uint32Array(tri) };
+}

@@ -6,7 +6,7 @@ import wasmUrl from 'occt-import-js/dist/occt-import-js.wasm?url';
 const ctx = self as unknown as DedicatedWorkerGlobalScope;
 
 export type StepIn = { buffer: ArrayBuffer };
-export type StepOut = { ok: true; soup: Float32Array; bodies: number } | { ok: false; message: string };
+export type StepOut = { ok: true; parts: { name: string; soup: Float32Array }[] } | { ok: false; message: string };
 
 ctx.onmessage = async (ev: MessageEvent<StepIn>) => {
   try {
@@ -18,17 +18,18 @@ ctx.onmessage = async (ev: MessageEvent<StepIn>) => {
       angularDeflection: 0.3,
     });
     if (!res.success) throw new Error('STEP');
-    const tris: number[] = [];
-    for (const m of res.meshes) {
-      const pos: ArrayLike<number> = m.attributes.position.array;
-      const idx: ArrayLike<number> = m.index.array;
-      for (let i = 0; i < idx.length; i++) {
-        const v = idx[i] * 3;
-        tris.push(pos[v], pos[v + 1], pos[v + 2]);
+    const parts: { name: string; soup: Float32Array }[] = [];
+    res.meshes.forEach((m: { name?: string; attributes: { position: { array: ArrayLike<number> } }; index: { array: ArrayLike<number> } }, i: number) => {
+      const pos = m.attributes.position.array;
+      const idx = m.index.array;
+      const soup = new Float32Array(idx.length * 3);
+      for (let q = 0; q < idx.length; q++) {
+        const v = idx[q] * 3;
+        soup[q * 3] = pos[v]; soup[q * 3 + 1] = pos[v + 1]; soup[q * 3 + 2] = pos[v + 2];
       }
-    }
-    const soup = new Float32Array(tris);
-    ctx.postMessage({ ok: true, soup, bodies: res.meshes.length } satisfies StepOut, [soup.buffer]);
+      parts.push({ name: m.name || `#${i + 1}`, soup });
+    });
+    ctx.postMessage({ ok: true, parts } satisfies StepOut, parts.map((p) => p.soup.buffer));
   } catch (e) {
     ctx.postMessage({ ok: false, message: String((e as Error)?.message ?? e) } satisfies StepOut);
   }

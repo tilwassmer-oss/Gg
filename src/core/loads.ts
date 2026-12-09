@@ -34,6 +34,12 @@ export interface LoadInput {
   axis?: Vec3;
   /** load case index (default 0) */
   case?: number;
+  /**
+   * point / circular load: only the surface nodes of `triangles` within `radius` of `center` are
+   * loaded; with radius 0 (point load) the node(s) nearest to the centre
+   */
+  center?: Vec3;
+  radius?: number;
 }
 
 export function isForceKind(k: LoadKind | undefined): boolean {
@@ -88,6 +94,19 @@ export function distributeLoad(
     if (!active(gn) || !(w > 0)) continue;
     const i = gn % gx, j = Math.floor(gn / gx) % gy, k = Math.floor(gn / (gx * gy));
     nodes.push({ gn, w, x: [g.origin[0] + i * g.h, g.origin[1] + j * g.h, g.origin[2] + k * g.h], n: normalize(normals.get(gn) ?? [0, 0, 1]) });
+  }
+  if (ld.center && nodes.length) {
+    const [px, py, pz] = ld.center;
+    const dist = nodes.map((nd) => Math.hypot(nd.x[0] - px, nd.x[1] - py, nd.x[2] - pz));
+    const r = Math.max(0, ld.radius ?? 0);
+    let keep = nodes.filter((_, i) => dist[i] <= r);
+    if (keep.length === 0) {
+      // smaller than a voxel: the nearest node(s)
+      const dmin = Math.min(...dist);
+      keep = nodes.filter((_, i) => dist[i] <= dmin + 0.25 * g.h);
+    }
+    nodes.length = 0;
+    nodes.push(...keep);
   }
   if (nodes.length === 0) return null;
   const out = new Map<number, Vec3>();

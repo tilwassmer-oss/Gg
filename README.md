@@ -1,26 +1,42 @@
-# PrintCheck – Festigkeits-Check für 3D-Druckteile
+# BreakPoint – Festigkeits-Check für 3D-Druckteile
 
 Web-App, mit der Maker ohne FEM-Kenntnisse prüfen können, ob ein 3D-Druckteil eine Last aushält
 und wo es zuerst versagt. Läuft komplett im Browser – keine Installation, kein Server, keine Uploads.
 
-**Bedienung:** Modell laden (STL/STEP/OBJ/3MF, mm) → Material wählen → Lagerung(en) setzen
-(📌 *Fest*, ↔ *Gleitend* oder ⚙ *Bolzen* in einer Bohrung) → Fläche(n) mit *Last in kg* belegen →
-*Berechnen*. Danach öffnet sich der **Ergebnis-Screen**:
+**Bedienung** in fünf Schritten:
 
-- Ampel, Sicherheitsfaktor, „Hält bis ca. X kg“, markierte Schwachstelle
-- **Was wäre wenn:** Last-Regler – Ampel, Werte und Farben ändern sich live, ohne neu zu rechnen
-- **Materialvergleich** PLA/PETG/ABS/ASA (Klick übernimmt das Material, ebenfalls ohne Neurechnung)
-- Ansichten **Spannung / Verformung / Sicherheit**, überhöhte Verformung, **Schnittebene** X/Y/Z
-- **Projekt speichern** als `.printcheck` (Modell, Lagerungen, Lasten, Material, Ergebnis) – beim
-  Öffnen erscheint das Ergebnis sofort; außerdem „Bild speichern“
+1. **Modell** laden (STL/STEP/OBJ/3MF, mm). Enthält die Datei mehrere Körper, wird jeder als
+   *Testobjekt*, *Umgebung* oder *Entfernen* zugeordnet (Knöpfe oder Klick im 3D-Fenster). Mehrere
+   Testobjekte werden zu einem Teil vereinigt; Umgebungskörper werden halbtransparent angezeigt, nicht
+   mitgerechnet, und ihre Berührflächen werden als Halterung bzw. Last vorgeschlagen. Danach ersetzt
+   eine Objektliste (mit ✕) die Ablagefläche.
+2. **Material** wählen; optional „Dieses Modell wird 3D-gedruckt“ → Lage auf dem Druckbett
+   (wie in der Datei / auf der Seite X / Y / Fläche anklicken). Das Druckbett wird im 3D-Fenster
+   gezeigt, die Schichthaftung wird dann mitgeprüft.
+3. **Halterung**: 📌 *Fest*, ↔ *Gleitend* oder ⚙ *Bolzen* in einer Bohrung.
+4. **Last**: auf eine *Fläche* oder einen *Punkt* (Advanced zusätzlich: *Kreis* mit wählbarem Durchmesser).
+5. **Berechnen** (nach „Bearbeiten“: *Neu berechnen*; oben führt „Ergebnis ansehen“ zurück).
+
+Der **Ergebnis-Screen** spricht Laiensprache: „Hält – mit genug Reserve“ / „Hält – aber knapp“ /
+„Zu wenig Reserve“ / „Bricht wahrscheinlich“, dazu „verträgt etwa das x-Fache“, *Bruchgefahr ab ca.
+X kg* und *Empfohlen bis ca. Y kg* (die Hälfte). Die Schwachstelle ist ein Ring, der das Ergebnis
+nicht verdeckt. Weiter:
+
+- Ansichten **Spannung / Zug/Druck / Verformung / Reserve**, überhöhte Verformung (standardmäßig an),
+  **Schnittebene** X/Y/Z
+- **Messwerte** (max. Spannung, zulässige Spannung, …) erst auf Klick
+- **Materialvergleich**: zuerst nur das gewählte Material, weitere aufklappbar (Klick übernimmt)
+- **Projekt speichern** als `.breakpoint` (ältere `.printcheck`-Dateien lassen sich weiter öffnen);
+  außerdem „Bild speichern"
 
 Erklärtexte und der Hinweis zur Genauigkeit liegen hinter den ⓘ-Knöpfen; ein Bodenraster
 (Maßstab unten links) und ein XYZ-Achsenkreuz helfen bei der Orientierung.
 
 ### Essential / Advanced
 
-Oben rechts schaltet **Essential ↔ Advanced** um (wird gespeichert). Essential bleibt genau so einfach
-wie bisher; Advanced blendet zusätzliche Zeilen direkt an Ort und Stelle ein. Beim Zurückschalten
+Oben in der Mitte schaltet **Essential ↔ Advanced** um (wird gespeichert). Die Modi haben eigene
+Akzentfarben: Essential Petrol (#0D9488), Advanced Orange (#EA580C). Advanced blendet zusätzliche
+Zeilen direkt an Ort und Stelle ein. Beim Zurückschalten
 bleiben aktive erweiterte Einstellungen wirksam – ein Hinweis-Chip „N erweiterte Einstellung(en)
 aktiv“ zeigt sie an (*anzeigen* / *zurücksetzen*). Daneben: Lasteinheit **kg ↔ N**.
 
@@ -29,11 +45,13 @@ aktiv“ zeigt sie an (*anzeigen* / *zurücksetzen*). Daneben: Lasteinheit **kg 
   außerhalb, mit Hebelarm – RBE3-artig verteilt), *Lagerlast* (Bolzen drückt cosinusverteilt auf die
   Bohrungshälfte), *Drehmoment* (N·m um die Flächen- bzw. Bohrungsachse)
 - Feste Lagerung je Achse X/Y/Z sperrbar (Symmetrie, einachsige Führung)
-- Freie Auflösung (5 k – 600 k Würfel)
+- Auflösung per Regler von *Am schnellsten* (20 k Würfel) bis *Am genauesten* (600 k), Standard 100 k
+- Kreislast mit wählbarem Durchmesser
 - Mehrere **Lastfälle** (LF 1, LF 2, …) und die Hüllkurve *Ungünstigster*
-- **Druckrichtung** (isotrop / Z / X / Y) + **Schichthaftung**: Normal- und Schubspannung in der
+- **Was wäre wenn:** Last-Regler – Ampel, Werte und Farben ändern sich live, ohne neu zu rechnen
+- **Druckrichtung** (beliebig, über den Druck-Schalter) + **Schichthaftung**: Normal- und Schubspannung in der
   Schichtfuge werden gegen σ_zul × Schichtfaktor geprüft (PLA 0,6, PETG 0,7, ABS/ASA 0,5; in der
-  Materialtabelle änderbar). Umschalten ohne Neurechnung.
+  Materialtabelle änderbar). Ändern ohne Neurechnung.
 
 **Auswertung (Advanced)**
 - Ansichten σ₁, σ₃, σx/σy/σz, Dehnung, ux/uy/uz, Schichtbeanspruchung; manuelle Farbskala und
@@ -67,12 +85,13 @@ Default-Branch auf GitHub Pages (Repo-Einstellung *Pages → Source: GitHub Acti
 
 | Schritt | Umsetzung | Datei |
 |---|---|---|
-| Voxelisierung | Strahl-Paritätstest je Gitter-Säule; Voxelgröße aus Zielanzahl (Schnell ≈ 25 k, Genau ≈ 200 k), an die dünnste Abmessung angepasst | `src/core/voxelize.ts` |
+| Import | mehrere Körper (STEP/OBJ/3MF-Objekte, getrennte Schalen); Testobjekte werden vor dem Voxelisieren konform verfeinert (Kantenlänge ≤ Größe/60) und vereinigt; Kontaktflächen zur Umgebung per Raster-Hash (Abstand ≤ 1 % der Größe) | `src/core/mesh.ts`, `src/core/contact.ts` |
+| Voxelisierung | Umlaufzahl je Gitter-Säule (Vereinigung überlappender Körper; Paritäts-Fallback bei offenen Netzen); Voxelgröße aus Zielanzahl (Schnell ≈ 25 k, Genau ≈ 200 k, Advanced frei), an die dünnste Abmessung angepasst | `src/core/voxelize.ts` |
 | Element | 8-Knoten-Hexaeder mit inkompatiblen Moden (Wilson/Taylor), statisch kondensiert – kein Shear-Locking bei Biegung. Alle Voxel gleich ⇒ eine Elementmatrix | `src/core/hex8.ts` |
 | Randbedingungen | markierte Dreiecke → freie Voxel-Flächen (Abstand + Normalenrichtung); Last flächengewichtet verteilt; Eigengewicht auf exaktes CAD-Volumen normiert | `src/core/bc.ts` |
 | Lagerungen | *Fest*: alle Knoten-Freiheitsgrade gesperrt. *Gleitend* / *Bolzen*: Penalty-Federn k·n nᵀ je Knoten (Flächennormale bzw. radial + axial zur per Eigenwertzerlegung bestimmten Bohrungsachse), matrixfrei und im Multigrid mitvergröbert. Vorab Starrkörper-Check (Rang der 6×6-Gram-Matrix je Bauteil) → klare Meldung bei unzureichender Lagerung | `src/core/supports.ts` |
 | Was wäre wenn | linear ⇒ je Knoten werden Spannungstensor und Verschiebung für Eigengewicht und jeden Lastfall gespeichert: σ = ρσ_G + λσ_c. Last λ, Dichte ρ, E-Modul und Druckrichtung lassen sich so exakt umrechnen (gleiches ν vorausgesetzt) | `src/core/whatif.ts` |
-| Lasten | Kraft flächengewichtet; Fernlast/Drehmoment RBE3-artig (f_i = w_i·θ×r_i, θ = I⁻¹M); Lagerlast cosinusgewichtet max(0, −n·d) | `src/core/loads.ts` |
+| Lasten | Kraft flächengewichtet; Punkt-/Kreislast auf die Oberflächenknoten im Radius um den Klickpunkt (Punkt: nächste Knoten; Kreise < 2 Schnell-Voxel werden wie Einspannungen von der Bewertung ausgenommen); Fernlast/Drehmoment RBE3-artig (f_i = w_i·θ×r_i, θ = I⁻¹M); Lagerlast cosinusgewichtet max(0, −n·d) | `src/core/loads.ts` |
 | Lagerkräfte | gesperrte Freiheitsgrade: f − K·u; Penalty-Lager: S·u – Summe = Gesamtlast | `src/core/analysis.ts` |
 | Schichthaftung | Normal-/Schubspannung auf der Schichtebene: √(max(σn,0)² + 3τ²) ≤ σ_zul·Schichtfaktor (Schubfestigkeit der Fuge = Zugfestigkeit/√3) | `src/core/tensor.ts` |
 | Löser | matrixfreies CG, vorkonditioniert mit geometrischem Multigrid (V-Zyklus, Chebyshev-Glätter, dichte Cholesky auf grobem Gitter); Element-Kernel zur Laufzeit generiert | `src/core/fem.ts` |
@@ -112,6 +131,8 @@ CAD-Geometrie):
 | Lasche mit Lagerlast | Schwachstelle am Nettoquerschnitt der Bohrung | – |
 | Bohrungsauswahl | 6-, 8- und 48-eckige Bohrung komplett aus einem Klick; Bolzen auf Einzelfacette ohne NaN | – |
 | Grenzlast / empfohlen | mit Eigengewicht und Schichtkriterium: SF genau 1 bzw. SF_grün | < 10⁻⁶ |
+| Mehrere Körper | Vereinigung überlappender Körper, Schalen-Erkennung, Verfeinerung (dicht, Volumen exakt), Kontaktfläche | exakt |
+| Punkt-/Kreislast | Gesamtkraft, Radius, Lagerkraft | < 10⁻⁶ |
 
 Dazu Element-Tests (Symmetrie, Starrkörpermoden, Patch-Test), Voxelisierung, Import,
 Fehlerfälle (u. a. nur ein Bolzen / nur eine Auflage ⇒ „nicht ausreichend gelagert“),
@@ -123,6 +144,10 @@ Projektdatei-Round-Trip und Vollständigkeit der Übersetzungen (DE/EN).
   „Genau“ verwenden bzw. reale Radien modellieren – mit Verrundung konvergiert das Ergebnis.
 - Voxel-Treppenstufen: schräge/runde Flächen werden stufig abgebildet; Wände mit < 2 Voxeln Dicke
   werden gewarnt.
+- Wanddicken werden auf ganze Würfel gerundet. Weil die Biegesteifigkeit mit der Dicke³ geht, kann die
+  Verformung zwischen zwei Auflösungen um 10–15 % springen (Beispiel-Winkel, 6-mm-Wände: 95 k → 0,93 mm,
+  236 k → 0,80 mm); Spannungen schwanken deutlich weniger (≈ 5 %). Bei dünnen Wänden die Auflösung so
+  wählen, dass die Wand ungefähr ein ganzes Vielfaches der Würfelgröße ist, oder *Konvergenz prüfen*.
 - Feste Einspannung ist ideal starr (Querdehnung behindert) → leicht erhöhte Spannungen direkt an der
   Einspannung; diese Zone wird bei der Bewertung ausgeklammert.
 - *Bolzen* hält die ganze Bohrungswand radial und axial fest (auch die Rückseite) – wird Last über die
@@ -138,7 +163,7 @@ Projektdatei-Round-Trip und Vollständigkeit der Übersetzungen (DE/EN).
 - Laufzeit (Desktop): Schnell ≈ 5 s, Genau ≈ 30–60 s.
 
 ## Noch nicht enthalten
-Infill und Wände, anisotrope Steifigkeit, Kontakt/Abheben, Baugruppen, Knicken, Ermüdung,
+Infill und Wände, anisotrope Steifigkeit, Kontakt/Abheben, mitgerechnete Umgebungskörper, Knicken, Ermüdung,
 Plastizität, TPU, STEP-/Bericht-Export der Ergebnisse.
 
 ## Lizenzen

@@ -1,29 +1,32 @@
 import { useEffect, useMemo, useRef, useState } from 'preact/hooks';
 import type { AnalysisInput, Mode } from '../core/analysis';
 import { MODE_TARGET } from '../core/analysis';
+import { pointTriangleDist2 } from '../core/bc';
+import { contactTriangles } from '../core/contact';
 import type { Limits } from '../core/evaluate';
 import { torqueAxis, type LoadInput, type LoadKind } from '../core/loads';
 import { DEFAULT_LAYER_FACTOR, DEFAULT_MATERIALS, G_N_PER_KG, type Material } from '../core/materials';
 import {
-  checkMesh, floodSelect, floodSelectHole, fromSoup, meshBBox, meshVolume, scaleHint, scaleMesh,
-  triangleAdjacency, triangleNormal, type TriMesh, type Vec3,
+  checkMesh, floodSelect, floodSelectHole, fromSoup, meshBBox, meshVolume, mergeMeshes, refineMesh, scaleHint, scaleMesh,
+  subMesh, triangleAdjacency, triangleComponents, triangleNormal, type TriMesh, type Vec3,
 } from '../core/mesh';
 import type { SupportType } from '../core/supports';
 import { evaluateScenario, factors, RESULT_VERSION } from '../core/whatif';
 import { fmt, getLang, onLangChange, setLang, t, type Key } from '../i18n';
-import { Viewer, type ArrowSpec } from '../viewer/viewer';
+import { Viewer, type ArrowSpec, type Marking } from '../viewer/viewer';
 import type { PublicResult, WorkerOut } from '../worker/analysis.worker';
 import { exampleBracket } from './examples';
 import { importFile } from './importers';
 import { Info } from './Info';
-import { decodeProject, download, encodeProject, PROJECT_EXT, ProjectError, type ProjectData } from './project';
-import { initialView, PrintDirSelect, ResultPanel, ViewBar, type Convergence, type ForceUnit, type ViewState } from './ResultScreen';
+import { decodeProject, download, encodeProject, isProjectFile, PROJECT_EXT, ProjectError, type ProjectData } from './project';
+import { initialView, ResultPanel, ViewBar, type Convergence, type ForceUnit, type ViewState } from './ResultScreen';
 import {
-  autoRange, axisRange, nodeLookup, probeValues, sectionView, surfaceView, type Axis, type FieldContext, type Probe,
+  autoRange, axisRange, nodeLookup, probeValues, sectionView, surfaceView, type FieldContext, type Probe,
 } from './resultView';
 import { loadLimits, loadMaterials, saveLimits, saveMaterials, validMaterial } from './storage';
 
-type Tool = 'none' | SupportType | 'load';
+type LoadShape = 'face' | 'point' | 'circle';
+type Tool = 'none' | SupportType | LoadShape | 'bed';
 type DirKey = 'down' | 'up' | '+x' | '-x' | '+y' | '-y' | 'normal' | 'custom';
 const DIRS: DirKey[] = ['down', 'up', '+x', '-x', '+y', '-y', 'normal'];
 const DIR_VEC: Record<Exclude<DirKey, 'normal' | 'custom'>, Vec3> = {
@@ -34,10 +37,21 @@ const LOAD_COLORS = ['#ea7317', '#d9480f', '#f59f00', '#c2255c'];
 export const SUPPORT_COLORS: Record<SupportType, string> = { fixed: '#2f6fdb', slide: '#0ca678', pin: '#7950f2' };
 const SUPPORT_ICON: Record<SupportType, string> = { fixed: '📌', slide: '↔', pin: '⚙' };
 const SUPPORT_TYPES: SupportType[] = ['fixed', 'slide', 'pin'];
+const SHAPE_ICON: Record<LoadShape, string> = { face: '▭', point: '•', circle: '◯' };
 /** neighbour-to-neighbour angle for selecting the wall of a hole */
 const PIN_MIN_TOLERANCE = 25;
-type ModeSel = Mode | 'custom';
 const ALL_AXES: [boolean, boolean, boolean] = [true, true, true];
+const ACCENT = { essential: '#0d9488', advanced: '#ea580c' };
+
+type Role = 'test' | 'env' | 'remove';
+interface Body {
+  id: number;
+  name: string;
+  mesh: TriMesh;
+  role: Role | null;
+}
+const BODY_COLORS = ['#94a3b8', '#a78bfa', '#f472b6', '#60a5fa', '#fbbf24', '#34d399', '#f87171', '#22d3ee'];
+const ROLE_COLOR: Record<Role, string> = { test: '#0d9488', env: '#cbd5e1', remove: '#fecaca' };
 
 interface Support {
   id: number;
@@ -52,6 +66,10 @@ interface LoadRegion {
   triangles: number[];
   /** clicked triangle; the region is re-selected from it when the load kind changes */
   seed?: number;
+  shape: LoadShape;
+  /** point / circle: centre on the surface and radius (mm, 0 = point) */
+  center?: Vec3;
+  radius: number;
   kind: LoadKind;
   /** force magnitude (force / remote / bearing), kg */
   kg: number;
@@ -69,7 +87,6 @@ interface Model {
   name: string;
   mesh: TriMesh;
   adj: Int32Array;
-  bodies: number;
   boundaryEdges: number;
   components: number;
 }
@@ -81,8 +98,7 @@ interface StoredResult {
   supports: Support[];
   loads: LoadRegion[];
   selfWeight: boolean;
-  mode: ModeSel;
-  voxelTarget: number;
+  target: number;
 }
 
 let nextId = 1;
@@ -109,18 +125,48 @@ function norm(v: Vec3): Vec3 {
   return [v[0] / l, v[1] / l, v[2] / l];
 }
 
+function seedNormal(m: TriMesh, ld: LoadRegion): Vec3 {
+  const n: Vec3 = [0, 0, 0];
+  if (ld.seed !== undefined) triangleNormal(m, ld.seed, n);
+  else return regionCentroidNormal(m, ld.triangles).n;
+  return n;
+}
+
 function dirVector(m: TriMesh, ld: LoadRegion): Vec3 {
   if (ld.dir === 'normal') {
     let { n, flatness } = regionCentroidNormal(m, ld.triangles);
-    // strongly curved or closed region: the mean normal is meaningless, use the clicked triangle
-    if (flatness < 0.5 && ld.seed !== undefined) {
-      n = [0, 0, 0];
-      triangleNormal(m, ld.seed, n);
-    }
+    // point loads and strongly curved regions: use the clicked triangle
+    if ((ld.shape !== 'face' || flatness < 0.5) && ld.seed !== undefined) n = seedNormal(m, ld);
     return [-n[0], -n[1], -n[2]];
   }
   if (ld.dir === 'custom') return norm(ld.vec);
   return DIR_VEC[ld.dir];
+}
+
+/** Triangles connected to `seed` that come within `r` of `center` (at least the seed). */
+function discRegion(m: TriMesh, adj: Int32Array, seed: number, center: Vec3, r: number): number[] {
+  const p = m.positions, ix = m.indices;
+  const a: Vec3 = [0, 0, 0], b: Vec3 = [0, 0, 0], c: Vec3 = [0, 0, 0];
+  const bb = meshBBox(m);
+  const eps = 1e-4 * Math.max(...[0, 1, 2].map((d) => bb.max[d] - bb.min[d]));
+  const near = (t: number) => {
+    for (let d = 0; d < 3; d++) { a[d] = p[ix[t * 3] * 3 + d]; b[d] = p[ix[t * 3 + 1] * 3 + d]; c[d] = p[ix[t * 3 + 2] * 3 + d]; }
+    return pointTriangleDist2(center[0], center[1], center[2], a, b, c) <= (r + eps) ** 2;
+  };
+  const seen = new Set([seed]);
+  const out: number[] = [];
+  const stack = [seed];
+  while (stack.length) {
+    const t = stack.pop()!;
+    out.push(t);
+    for (let e = 0; e < 3; e++) {
+      const o = adj[t * 3 + e];
+      if (o < 0 || seen.has(o)) continue;
+      seen.add(o);
+      if (near(o)) stack.push(o);
+    }
+  }
+  return out;
 }
 
 function useLang() {
@@ -128,8 +174,8 @@ function useLang() {
   useEffect(() => onLangChange(() => force((x) => x + 1)), []);
 }
 
-function makeModel(name: string, mesh: TriMesh, bodies: number): Model {
-  return { name, mesh, adj: triangleAdjacency(mesh), bodies, ...checkMesh(mesh) };
+function makeModel(name: string, mesh: TriMesh): Model {
+  return { name, mesh, adj: triangleAdjacency(mesh), ...checkMesh(mesh) };
 }
 
 function baseName(name: string): string {
@@ -152,20 +198,49 @@ function persist(key: string, v: unknown) {
   }
 }
 
-const AXIS_VEC: Record<Axis, Vec3> = { 0: [1, 0, 0], 1: [0, 1, 0], 2: [0, 0, 1] };
-
 /** Number of advanced settings that deviate from the essential defaults. */
-function advancedCount(p: { printDir: Axis | null; loads: LoadRegion[]; supports: Support[]; mode: ModeSel }): number {
-  return (p.printDir !== null ? 1 : 0) +
-    p.loads.filter((l) => l.kind !== 'force' || l.dir === 'custom' || l.case > 0).length +
-    p.supports.filter((s) => s.type === 'fixed' && !s.axes.every(Boolean)).length +
-    (p.mode === 'custom' ? 1 : 0);
+function advancedCount(p: { loads: LoadRegion[]; supports: Support[] }): number {
+  return p.loads.filter((l) => l.kind !== 'force' || l.dir === 'custom' || l.case > 0 || l.shape === 'circle').length +
+    p.supports.filter((s) => s.type === 'fixed' && !s.axes.every(Boolean)).length;
 }
 
-/** Voxel counts of the custom resolution slider (logarithmic). */
-const VOXEL_MIN = 5_000, VOXEL_MAX = 600_000;
+/** Voxel counts of the advanced resolution slider (logarithmic). */
+const VOXEL_MIN = 20_000, VOXEL_MAX = 600_000, VOXEL_DEFAULT = 100_000;
 const voxelsFromSlider = (x: number) => Math.round(VOXEL_MIN * (VOXEL_MAX / VOXEL_MIN) ** x / 1000) * 1000;
 const sliderFromVoxels = (v: number) => Math.log(v / VOXEL_MIN) / Math.log(VOXEL_MAX / VOXEL_MIN);
+
+/** Bodies of an imported file: one per file body; a single soup is split into its shells. */
+function bodiesFromParts(parts: { name: string; soup: Float32Array }[], fileName: string): Body[] {
+  const out: Body[] = [];
+  const add = (name: string, mesh: TriMesh) => {
+    if (mesh.indices.length > 0) out.push({ id: nextId++, name, mesh, role: null });
+  };
+  if (parts.length === 1) {
+    const mesh = fromSoup(parts[0].soup);
+    const { label, count } = triangleComponents(mesh);
+    if (count <= 1) add(parts[0].name || fileName, mesh);
+    else {
+      const groups: number[][] = Array.from({ length: count }, () => []);
+      for (let tr = 0; tr < label.length; tr++) groups[label[tr]].push(tr);
+      groups.forEach((g, i) => {
+        const sm = subMesh(mesh, g);
+        add(t('bodies.n', { n: i + 1 }), meshVolume(sm) < 0 ? fromSoup(soupOf(sm)) : sm);
+      });
+    }
+  } else parts.forEach((p, i) => add(p.name || t('bodies.n', { n: i + 1 }), fromSoup(p.soup)));
+  return out;
+}
+
+function soupOf(m: TriMesh): Float32Array {
+  const s = new Float32Array(m.indices.length * 3);
+  for (let i = 0; i < m.indices.length; i++) for (let d = 0; d < 3; d++) s[i * 3 + d] = m.positions[m.indices[i] * 3 + d];
+  return s;
+}
+
+function modelSize(m: TriMesh): number {
+  const bb = meshBBox(m);
+  return Math.max(...[0, 1, 2].map((d) => bb.max[d] - bb.min[d])) || 1;
+}
 
 export function App() {
   useLang();
@@ -177,6 +252,9 @@ export function App() {
 
   const [advanced, setAdvanced] = useState<boolean>(() => stored('printcheck.advanced', false));
   const [unit, setUnit] = useState<ForceUnit>(() => stored('printcheck.unit', 'kg'));
+  const [fileName, setFileName] = useState('');
+  const [bodies, setBodies] = useState<Body[]>([]);
+  const [assigning, setAssigning] = useState(false);
   const [model, setModel] = useState<Model | null>(null);
   const [importing, setImporting] = useState(false);
   const [importError, setImportError] = useState<string | null>(null);
@@ -186,13 +264,15 @@ export function App() {
   const [showTable, setShowTable] = useState(false);
   const [tool, setTool] = useState<Tool>('fixed');
   const [tolerance, setTolerance] = useState(15);
+  const [circleD, setCircleD] = useState(10);
   const [supports, setSupports] = useState<Support[]>([]);
   const [loads, setLoads] = useState<LoadRegion[]>([]);
   const [caseNames, setCaseNames] = useState<string[]>(['1']);
   const [selfWeight, setSelfWeight] = useState(true);
-  const [mode, setMode] = useState<ModeSel>('fast');
-  const [voxelTarget, setVoxelTarget] = useState(80_000);
-  const [printDir, setPrintDir] = useState<Axis | null>(null);
+  const [mode, setMode] = useState<Mode>('fast');
+  const [voxelTarget, setVoxelTarget] = useState(VOXEL_DEFAULT);
+  const [printed, setPrinted] = useState(false);
+  const [printVec, setPrintVec] = useState<Vec3>([0, 0, 1]);
   const [running, setRunning] = useState<{ stage: string; fraction: number } | null>(null);
   const [storedRes, setStored] = useState<StoredResult | null>(null);
   const [screen, setScreen] = useState<'edit' | 'result'>('edit');
@@ -204,16 +284,19 @@ export function App() {
   const [grid, setGrid] = useState(0);
 
   const material = materials.find((m) => m.id === matId) ?? materials[0];
-  const printVec = printDir === null ? null : AXIS_VEC[printDir];
+  const layerVec = printed ? norm(printVec) : null;
   const unitK = advanced ? unit : 'kg';
-  const nAdvanced = advancedCount({ printDir, loads, supports, mode });
+  const nAdvanced = advancedCount({ loads, supports });
+  const target = advanced ? voxelTarget : MODE_TARGET[mode];
+  const envBodies = useMemo(() => bodies.filter((b) => b.role === 'env'), [bodies]);
+  const accent = advanced ? ACCENT.advanced : ACCENT.essential;
 
-  // a result stays valid as long as geometry, supports, loads, self weight and resolution are
-  // unchanged; material and print direction are handled exactly by the "what if" evaluation
+  // a result stays valid as long as geometry, supports, loads and self weight are unchanged; material and print
+  // direction are handled exactly by the evaluation. A different resolution (or switching Essential/Advanced) keeps
+  // the result – "Neu berechnen" uses the new one.
   const s = storedRes;
   const result =
-    s && s.model === model && s.supports === supports && s.loads === loads && s.selfWeight === selfWeight &&
-    s.mode === mode && (mode !== 'custom' || s.voxelTarget === voxelTarget)
+    s && s.model === model && s.supports === supports && s.loads === loads && s.selfWeight === selfWeight
       ? s.res
       : null;
   const showResult = screen === 'result' && !!result;
@@ -223,7 +306,7 @@ export function App() {
     const v = new Viewer(viewerHost.current!);
     viewer.current = v;
     v.onGrid = setGrid;
-    (window as unknown as { printcheckViewer: Viewer }).printcheckViewer = v;
+    (window as unknown as { breakpointViewer: Viewer }).breakpointViewer = v;
     return () => v.dispose();
   }, []);
 
@@ -235,18 +318,21 @@ export function App() {
     if (!result && screen === 'result') setScreen('edit');
   }, [result, screen]);
   useEffect(() => setConv(null), [result]);
+  useEffect(() => {
+    if (!advanced && (tool === 'circle')) setTool('face');
+  }, [advanced]);
 
-  const scenario = { material, limits, caseIndex: view.caseSel, factor: view.factor, printDir: printVec };
+  const scenario = { material, limits, caseIndex: view.caseSel, factor: advanced ? view.factor : 1, printDir: layerVec };
   const ev = useMemo(
     () => (result ? evaluateScenario(result.data, scenario) : null),
-    [result, view.factor, view.caseSel, material, limits, printDir],
+    [result, view.factor, view.caseSel, material, limits, printed, printVec, advanced],
   );
   const displayCase = ev ? (view.caseSel === 'envelope' ? ev.caseIndex : view.caseSel) : 0;
   const fieldContext: FieldContext | null = ev
-    ? { E: material.E, nu: material.nu, allowable: ev.allowable, layerAllowable: ev.layerAllowable, printDir: printVec }
+    ? { E: material.E, nu: material.nu, allowable: ev.allowable, layerAllowable: ev.layerAllowable, printDir: layerVec }
     : null;
   const lookup = useMemo(() => (result ? nodeLookup(result.data) : null), [result]);
-  const field = view.field === 'layer' && !printVec ? 'vm' : !advanced && !['vm', 'disp', 'safety'].includes(view.field) ? 'vm' : view.field;
+  const field = view.field === 'layer' && !layerVec ? 'vm' : !advanced && !['vm', 'tc', 'disp', 'safety'].includes(view.field) ? 'vm' : view.field;
   const range = useMemo<[number, number]>(() => {
     if (!result || !fieldContext || !ev) return [0, 1];
     if (field === 'vm') return [0, ev.maxStress || 1];
@@ -254,13 +340,62 @@ export function App() {
     return autoRange(result.data, displayCase, field, factors(result.data, { ...scenario, caseIndex: displayCase }), fieldContext);
   }, [result, ev, field, displayCase, material]);
 
+  // contact with surrounding bodies: suggestions for supports and loads
+  const contacts = useMemo(() => {
+    if (!model || envBodies.length === 0) return [];
+    const size = modelSize(model.mesh);
+    const tol = Math.min(0.5, Math.max(0.1, 0.01 * size));
+    return envBodies
+      .map((b) => {
+        const tris = contactTriangles(model.mesh, b.mesh, tol);
+        const type: SupportType = tris.length && regionCentroidNormal(model.mesh, tris).flatness < 0.6 ? 'pin' : 'fixed';
+        return { body: b, tris, type };
+      })
+      .filter((c) => c.tris.length > 0);
+  }, [model, envBodies]);
+
+  // viewer content: classification preview or the model with its markings
+  const allMerged = useMemo(() => (assigning ? mergeMeshes(bodies.map((b) => b.mesh)) : null), [assigning, bodies.length]);
+  useEffect(() => {
+    const v = viewer.current;
+    if (!v) return;
+    if (assigning && allMerged) {
+      v.setMesh(allMerged);
+      v.setEnvironment(null);
+      v.setPrintBed(null);
+      v.showFloor(true);
+    }
+  }, [assigning, allMerged]);
+  useEffect(() => {
+    const v = viewer.current;
+    if (!v || !assigning) return;
+    const markings: Marking[] = [];
+    let off = 0;
+    bodies.forEach((b, i) => {
+      const n = b.mesh.indices.length / 3;
+      markings.push({ color: b.role === 'test' ? accent : b.role ? ROLE_COLOR[b.role] : BODY_COLORS[i % BODY_COLORS.length], triangles: Array.from({ length: n }, (_, k) => off + k) });
+      off += n;
+    });
+    v.setMarkings(markings, []);
+  }, [assigning, bodies, allMerged, accent]);
+
+  useEffect(() => {
+    const v = viewer.current;
+    if (!v || assigning) return;
+    v.setPrintBed(printed && model && !showResult ? norm(printVec) : null, accent);
+    if (!(printed && model && !showResult)) v.showFloor(true);
+  }, [printed, printVec, model, showResult, assigning, accent]);
+
   // push markings to the viewer
   useEffect(() => {
     const v = viewer.current;
-    if (!v || !model) return;
+    if (!v || !model || assigning) return;
     const arrows: ArrowSpec[] = loads.map((ld, i) => {
-      const { c } = regionCentroidNormal(model.mesh, ld.triangles);
       const color = LOAD_COLORS[i % LOAD_COLORS.length];
+      if (ld.shape !== 'face' && ld.center) {
+        return { origin: ld.center, dir: dirVector(model.mesh, ld), color, disc: { radius: ld.radius, normal: seedNormal(model.mesh, ld) } };
+      }
+      const { c } = regionCentroidNormal(model.mesh, ld.triangles);
       if (ld.kind === 'torque') {
         const ax = torqueAxis(model.mesh, ld.triangles);
         const sgn = ld.torqueNm < 0 ? -1 : 1;
@@ -272,16 +407,16 @@ export function App() {
     v.setMarkings(
       [
         ...supports.map((f) => ({ color: SUPPORT_COLORS[f.type], triangles: f.triangles })),
-        ...loads.map((l, i) => ({ color: LOAD_COLORS[i % LOAD_COLORS.length], triangles: l.triangles })),
+        ...loads.filter((l) => l.shape === 'face').map((l) => ({ color: LOAD_COLORS[loads.indexOf(l) % LOAD_COLORS.length], triangles: l.triangles })),
       ],
       showResult ? [] : arrows,
     );
-  }, [model, supports, loads, showResult]);
+  }, [model, supports, loads, showResult, assigning]);
 
   // result display
   useEffect(() => {
     const v = viewer.current;
-    if (!v || !model) return;
+    if (!v || !model || assigning) return;
     if (!showResult || !result || !ev || !fieldContext) {
       v.setResult(null);
       v.setProbes([]);
@@ -292,8 +427,7 @@ export function App() {
     const [min, max] = view.scale ? [view.scale.min, view.scale.max] : range;
     const scale = { field, min, max, limits, sfBelow: view.sfBelow };
     const { colors, disp } = surfaceView(d, displayCase, f, fieldContext, scale);
-    const bb = meshBBox(model.mesh);
-    const size = Math.max(...[0, 1, 2].map((k) => bb.max[k] - bb.min[k]));
+    const size = modelSize(model.mesh);
     const dispScale = view.deformed && ev.maxDisplacement > 0 ? (0.08 * size) / ev.maxDisplacement : 0;
     v.setResult({ positions: d.display.positions, indices: d.display.indices, colors, disp, dispScale, weakPoint: ev.weakPoint });
     if (view.section && lookup) {
@@ -301,31 +435,60 @@ export function App() {
       v.setSection({ ...view.section, ...sec });
     } else v.setSection(null);
     v.setProbes(probes.map((p, i) => ({ pos: p.pos, label: String(i + 1) })));
-  }, [showResult, result, ev, view, model, material, limits, lookup, range, field, probes]);
+  }, [showResult, result, ev, view, model, material, limits, lookup, range, field, probes, assigning]);
 
   // picking
   useEffect(() => {
     const v = viewer.current;
     if (!v) return;
-    v.pickEnabled = !!model && tool !== 'none' && !running && !showResult;
+    v.pickEnabled = assigning || (!!model && tool !== 'none' && !running && !showResult);
     v.resultPickEnabled = showResult && advanced && view.probeMode;
     v.onResultPick = (verts, bary, pos) => setProbes((ps) => [...ps, { id: nextId++, verts, bary, pos }]);
-    v.onPick = (tri) => {
+    v.onPick = (tri, point) => {
+      if (assigning) {
+        let off = 0;
+        for (const b of bodies) {
+          const n = b.mesh.indices.length / 3;
+          if (tri < off + n) {
+            const order: (Role | null)[] = ['test', 'env', 'remove'];
+            const next = order[(order.indexOf(b.role) + 1) % 3];
+            setBodies(bodies.map((x) => (x.id === b.id ? { ...x, role: next } : x)));
+            return;
+          }
+          off += n;
+        }
+        return;
+      }
       if (!model) return;
-      const inSup = supports.find((f) => f.triangles.includes(tri));
+      if (tool === 'bed') {
+        const n: Vec3 = [0, 0, 0];
+        const { n: rn } = regionCentroidNormal(model.mesh, floodSelect(model.mesh, model.adj, tri, 5));
+        triangleNormal(model.mesh, tri, n);
+        // the clicked face lies on the bed: the build direction points away from it
+        setPrintVec((Math.hypot(...rn) > 0.5 ? [-rn[0], -rn[1], -rn[2]] : [-n[0], -n[1], -n[2]]) as Vec3);
+        setPrinted(true);
+        setTool('none');
+        return;
+      }
+      // point and circle loads are always added (they may sit on a loaded or supported face); they are removed
+      // with their ✕. Clicking a marked face with any other tool removes the mark.
+      const spot = tool === 'point' || tool === 'circle';
+      const inSup = !spot && supports.find((f) => f.triangles.includes(tri));
       if (inSup) {
         setSupports(supports.filter((f) => f !== inSup));
         return;
       }
-      const inLoad = loads.find((l) => l.triangles.includes(tri));
+      const inLoad = !spot && loads.find((l) => l.triangles.includes(tri) && l.shape === 'face');
       if (inLoad) {
         setLoads(loads.filter((l) => l !== inLoad));
         return;
       }
-      if (tool === 'load') {
+      if (tool === 'face' || tool === 'point' || tool === 'circle') {
+        const radius = tool === 'circle' ? Math.max(0, circleD / 2) : 0;
+        const triangles = tool === 'face' ? floodSelect(model.mesh, model.adj, tri, tolerance) : discRegion(model.mesh, model.adj, tri, point, radius);
         setLoads([...loads, {
-          id: nextId++, triangles: floodSelect(model.mesh, model.adj, tri, tolerance), seed: tri, kind: 'force', kg: 1, dir: 'down',
-          vec: [0, 0, -1], point: null, torqueNm: 1, case: 0,
+          id: nextId++, triangles, seed: tri, shape: tool, center: tool === 'face' ? undefined : point, radius,
+          kind: 'force', kg: 1, dir: 'down', vec: [0, 0, -1], point: null, torqueNm: 1, case: 0,
         }]);
       } else if (tool !== 'none') {
         const sel = tool === 'pin'
@@ -334,57 +497,110 @@ export function App() {
         setSupports([...supports, { id: nextId++, type: tool, triangles: sel, axes: ALL_AXES }]);
       }
     };
-  }, [model, tool, tolerance, supports, loads, running, showResult, advanced, view.probeMode]);
+  }, [model, tool, tolerance, circleD, supports, loads, running, showResult, advanced, view.probeMode, assigning, bodies]);
 
   function resetResultView(res: PublicResult) {
     setView({ ...initialView(), field: view.field === 'layer' ? 'vm' : view.field, caseSel: res.data.base.cases.length > 1 ? 'envelope' : 0 });
     setProbes([]);
   }
 
-  function showModel(m: Model) {
+  function clearInputs() {
     setSupports([]);
     setLoads([]);
     setCaseNames(['1']);
     setStored(null);
     setScreen('edit');
-    setModel(m);
-    viewer.current?.setMesh(m.mesh);
+    setRunError(null);
   }
 
-  function setMesh(name: string, soup: Float32Array, bodies: number) {
-    const mesh = fromSoup(soup);
-    if (mesh.indices.length === 0) throw new Error('empty');
-    showModel(makeModel(name, mesh, bodies));
+  /** Build the analysed model from the bodies marked as test object; show the surroundings. */
+  function finalize(list: Body[], name = fileName) {
+    const test = list.filter((b) => b.role === 'test');
+    const env = list.filter((b) => b.role === 'env');
+    setAssigning(false);
+    setBodies(list.filter((b) => b.role !== 'remove'));
+    clearInputs();
+    if (test.length === 0) {
+      setModel(null);
+      viewer.current?.setMesh(null);
+      viewer.current?.setEnvironment(null);
+      return;
+    }
+    const merged = mergeMeshes(test.map((b) => b.mesh));
+    const mesh = refineMesh(merged, modelSize(merged) / 60);
+    const m = makeModel(test.length === 1 && list.length > 1 ? test[0].name : name, mesh);
+    setModel(m);
+    viewer.current?.setMesh(m.mesh);
+    viewer.current?.setEnvironment(env.length ? mergeMeshes(env.map((b) => b.mesh)) : null);
+    setTool('fixed');
+  }
+
+  function loadBodies(list: Body[], name: string) {
+    setFileName(name);
+    setImportError(null);
+    if (list.length === 0) throw new Error('empty');
+    if (list.length === 1) {
+      finalize([{ ...list[0], role: 'test' }], name);
+      return;
+    }
+    clearInputs();
+    setModel(null);
+    setBodies(list);
+    setAssigning(true);
+  }
+
+  function removeBody(id: number) {
+    const b = bodies.find((x) => x.id === id);
+    if (!b) return;
+    if (b.role === 'env') {
+      const rest = bodies.filter((x) => x.id !== id);
+      setBodies(rest);
+      const env = rest.filter((x) => x.role === 'env');
+      viewer.current?.setEnvironment(env.length ? mergeMeshes(env.map((x) => x.mesh)) : null);
+      return;
+    }
+    finalize(bodies.map((x) => (x.id === id ? { ...x, role: 'remove' as Role } : x)));
   }
 
   async function openProject(file: File) {
     const p = await decodeProject(new Uint8Array(await file.arrayBuffer()));
-    const m = makeModel(p.name, p.mesh, p.bodies);
+    const m = makeModel(p.name, p.mesh);
     const sups: Support[] = p.supports.map((x) => ({ id: nextId++, type: x.type, triangles: x.triangles, axes: x.axes ?? ALL_AXES }));
+    const nTri = p.mesh.indices.length / 3;
     const lds: LoadRegion[] = p.loads.map((l) => ({
       id: nextId++, triangles: l.triangles, kg: l.kg,
       dir: ([...DIRS, 'custom'] as string[]).includes(l.dir) ? (l.dir as DirKey) : 'down',
       kind: (LOAD_KINDS as string[]).includes(l.kind ?? '') ? (l.kind as LoadKind) : 'force',
-      vec: l.vec ?? [0, 0, -1], point: l.point ?? null, torqueNm: l.torqueNm ?? 1, case: l.case ?? 0, seed: typeof l.seed === 'number' && l.seed >= 0 && l.seed < p.mesh.indices.length / 3 ? l.seed : undefined,
+      shape: l.shape === 'point' || l.shape === 'circle' ? l.shape : 'face', center: l.center, radius: l.radius ?? 0,
+      vec: l.vec ?? [0, 0, -1], point: l.point ?? null, torqueNm: l.torqueNm ?? 1, case: l.case ?? 0,
+      seed: typeof l.seed === 'number' && l.seed >= 0 && l.seed < nTri ? l.seed : undefined,
     }));
     if (p.material && !materials.some((x) => x.id === p.material.id) && validMaterial(p.material)) setMaterials([...materials, p.material]);
     if (p.material) setMatId(p.material.id);
     const st = p.settings ?? {};
-    const modeSel: ModeSel = st.mode === 'custom' ? 'custom' : p.mode;
+    const envList: Body[] = (p.env ?? []).map((e) => ({ id: nextId++, name: e.name, mesh: e.mesh, role: 'env' }));
+    setFileName(p.name);
+    setAssigning(false);
+    setBodies([{ id: nextId++, name: p.name, mesh: p.mesh, role: 'test' }, ...envList]);
     setModel(m);
     viewer.current?.setMesh(m.mesh);
+    viewer.current?.setEnvironment(envList.length ? mergeMeshes(envList.map((b) => b.mesh)) : null);
     setSupports(sups);
     setLoads(lds);
     setCaseNames(st.caseNames?.length ? st.caseNames : ['1']);
     setSelfWeight(p.selfWeight);
-    setMode(modeSel);
-    if (st.voxelTarget) setVoxelTarget(st.voxelTarget);
-    setPrintDir(st.printDir ?? null);
+    setMode(p.mode);
+    if (st.voxelTarget) setVoxelTarget(Math.min(VOXEL_MAX, Math.max(VOXEL_MIN, st.voxelTarget)));
+    const pv = st.printVec ?? (typeof st.printDir === 'number' ? ([[1, 0, 0], [0, 1, 0], [0, 0, 1]] as Vec3[])[st.printDir] : null);
+    setPrinted(!!pv && st.printed !== false);
+    if (pv) setPrintVec(pv);
     setRunError(null);
     const res = p.result && p.result.data?.version === RESULT_VERSION ? p.result : null;
     if (p.result && !res) setImportError(t('project.oldResult'));
     if (res) {
-      setStored({ res, model: m, supports: sups, loads: lds, selfWeight: p.selfWeight, mode: modeSel, voxelTarget: st.voxelTarget ?? voxelTarget });
+      const tgt = st.mode === 'custom' || st.advanced ? (st.voxelTarget ?? VOXEL_DEFAULT) : MODE_TARGET[p.mode];
+      if (st.advanced !== undefined) setAdvanced(st.advanced);
+      setStored({ res, model: m, supports: sups, loads: lds, selfWeight: p.selfWeight, target: tgt });
       resetResultView(res);
       setScreen('result');
     } else {
@@ -398,10 +614,10 @@ export function App() {
     setImporting(true);
     setImportError(null);
     try {
-      if (file.name.toLowerCase().endsWith(PROJECT_EXT)) await openProject(file);
+      if (isProjectFile(file.name)) await openProject(file);
       else {
         const imp = await importFile(file);
-        setMesh(file.name, imp.soup, imp.bodies);
+        loadBodies(bodiesFromParts(imp.parts, file.name), file.name);
       }
     } catch (e) {
       if (e instanceof ProjectError) setImportError(t(e.code === 'version' ? 'project.errorVersion' : 'project.errorFormat'));
@@ -416,16 +632,18 @@ export function App() {
     const p: ProjectData = {
       name: model.name,
       mesh: model.mesh,
-      bodies: model.bodies,
+      bodies: 1,
+      env: envBodies.map((b) => ({ name: b.name, mesh: b.mesh })),
       material,
       limits,
-      mode: mode === 'custom' ? 'fast' : mode,
+      mode,
       selfWeight,
       supports: supports.map((x) => ({ type: x.type, triangles: x.triangles, axes: x.axes })),
       loads: loads.map((l) => ({
-        triangles: l.triangles, kg: l.kg, dir: l.dir, kind: l.kind, vec: l.vec, point: l.point ?? undefined, torqueNm: l.torqueNm, case: l.case, seed: l.seed,
+        triangles: l.triangles, kg: l.kg, dir: l.dir, kind: l.kind, vec: l.vec, point: l.point ?? undefined, torqueNm: l.torqueNm,
+        case: l.case, seed: l.seed, shape: l.shape, center: l.center, radius: l.radius,
       })),
-      settings: { mode, voxelTarget, printDir, caseNames },
+      settings: { advanced, voxelTarget, printed, printVec, caseNames },
       result,
     };
     download(await encodeProject(p), baseName(model.name) + PROJECT_EXT);
@@ -453,22 +671,22 @@ export function App() {
   }
 
   function rescale(f: number) {
-    if (!model) return;
-    showModel({ ...model, mesh: scaleMesh(model.mesh, f) });
+    finalize(bodies.map((b) => ({ ...b, mesh: scaleMesh(b.mesh, f) })));
   }
 
-  function buildInput(target?: number): AnalysisInput | null {
+  function buildInput(tgt?: number): AnalysisInput | null {
     if (!model) return null;
     const used = Math.max(0, ...loads.map((l) => l.case)) + 1;
     return {
       mesh: model.mesh,
       material,
-      mode: mode === 'custom' ? 'fast' : mode,
-      targetVoxels: target ?? (mode === 'custom' ? voxelTarget : undefined),
+      mode,
+      targetVoxels: tgt ?? target,
       supports: supports.map((x) => ({ type: x.type, triangles: x.triangles, axes: x.type === 'fixed' ? x.axes : undefined })),
       loads: loads.map((l): LoadInput => ({
-        triangles: l.triangles, kg: l.kg, dir: dirVector(model.mesh, l), kind: l.kind,
-        point: l.kind === 'remote' ? l.point ?? undefined : undefined, torqueNm: l.torqueNm, case: l.case,
+        triangles: l.triangles, kg: l.kg, dir: dirVector(model.mesh, l), kind: l.shape === 'face' ? l.kind : 'force',
+        point: l.kind === 'remote' && l.shape === 'face' ? l.point ?? undefined : undefined, torqueNm: l.torqueNm, case: l.case,
+        center: l.shape === 'face' ? undefined : l.center, radius: l.shape === 'face' ? undefined : l.radius,
       })),
       caseNames: caseNames.slice(0, Math.max(used, 1)),
       selfWeight,
@@ -507,17 +725,17 @@ export function App() {
       setRunError(t('run.needFixed'));
       return;
     }
-    const anyLoad = loads.some((l) => (l.kind === 'torque' ? l.torqueNm !== 0 : l.kg > 0));
+    const anyLoad = loads.some((l) => (l.kind === 'torque' && l.shape === 'face' ? l.torqueNm !== 0 : l.kg > 0));
     if (!anyLoad && !selfWeight) {
       setRunError(t('run.needLoad'));
       return;
     }
-    if (loads.some((l) => l.kind === 'remote' && !l.point)) {
+    if (loads.some((l) => l.kind === 'remote' && l.shape === 'face' && !l.point)) {
       setRunError(t('load.needPoint'));
       return;
     }
     setRunError(null);
-    const snapshot = { model, supports, loads, selfWeight, mode, voxelTarget };
+    const snapshot = { model, supports, loads, selfWeight, target };
     setRunning({ stage: 'voxelize', fraction: 0 });
     worker.current = startWorker(
       input,
@@ -540,8 +758,8 @@ export function App() {
   function runConvergence() {
     if (!result) return;
     const v = result.voxels;
-    const target = v < 250_000 ? Math.min(VOXEL_MAX, v * 2.5) : v * 0.4;
-    const input = buildInput(target);
+    const tgt = v < 250_000 ? Math.min(VOXEL_MAX, v * 2.5) : v * 0.4;
+    const input = buildInput(tgt);
     if (!input) return;
     convWorker.current?.terminate();
     setConv({ status: 'running', fraction: 0 });
@@ -560,11 +778,9 @@ export function App() {
   }
 
   function resetAdvanced() {
-    setPrintDir(null);
-    setLoads(loads.map((l) => ({ ...l, kind: 'force', dir: l.dir === 'custom' ? 'down' : l.dir, case: 0 })));
+    setLoads(loads.map((l) => ({ ...l, kind: 'force', dir: l.dir === 'custom' ? 'down' : l.dir, case: 0, shape: l.shape === 'circle' ? 'point' : l.shape, radius: l.shape === 'circle' ? 0 : l.radius })));
     setCaseNames(['1']);
     setSupports(supports.map((x) => ({ ...x, axes: ALL_AXES })));
-    if (mode === 'custom') setMode('fast');
   }
 
   const info = useMemo(() => {
@@ -579,16 +795,27 @@ export function App() {
   const updLoad = (id: number, p: Partial<LoadRegion>) => setLoads(loads.map((l) => (l.id === id ? { ...l, ...p } : l)));
   const supportName = (x: Support, i: number) => `${SUPPORT_ICON[x.type]} ${t('support.n', { n: i + 1 })}`;
   const forceFactor = unitK === 'N' ? G_N_PER_KG : 1;
+  const toolBtn = (tl: Tool, label: string, cls = '') => (
+    <button class={tool === tl ? `active ${cls}` : ''} aria-pressed={tool === tl} onClick={() => setTool(tool === tl ? 'none' : tl)}>{label}</button>
+  );
+  const usedTris = (tris: number[]) => {
+    const k = tris.join(',');
+    return supports.some((x) => x.triangles.join(',') === k) || loads.some((l) => l.triangles.join(',') === k);
+  };
 
   const loadRow = (ld: LoadRegion, i: number) => {
     const color = LOAD_COLORS[i % LOAD_COLORS.length];
     const centroid = () => (model ? regionCentroidNormal(model.mesh, ld.triangles) : { c: [0, 0, 0] as Vec3, n: [0, 0, 1] as Vec3 });
+    const faceAdv = advanced && ld.shape === 'face';
     return (
       <div class={`load-card ${advanced ? 'adv' : ''}`} key={ld.id}>
         <div class="load">
           <span class="swatch" style={{ background: color }} />
-          <strong>{t('bc.loadN', { n: i + 1 })}</strong>
-          {advanced && (
+          <strong>{SHAPE_ICON[ld.shape]} {t('bc.loadN', { n: i + 1 })}</strong>
+          {ld.shape !== 'face' && (
+            <span class="muted small">{ld.shape === 'point' ? t('load.shapePoint') : t('load.circleD', { d: fmt(ld.radius * 2, 1) })}</span>
+          )}
+          {faceAdv && (
             <select class="kind" value={ld.kind} aria-label={t('load.kind')}
               onChange={(e) => {
                 const kind = (e.target as HTMLSelectElement).value as LoadKind;
@@ -614,7 +841,7 @@ export function App() {
           <button class="icon" title={t('bc.remove')} onClick={() => setLoads(loads.filter((l) => l.id !== ld.id))}>✕</button>
         </div>
         <div class="load">
-          {ld.kind === 'torque' ? (
+          {ld.kind === 'torque' && ld.shape === 'face' ? (
             <>
               <input type="number" step={0.1} value={ld.torqueNm} aria-label={t('load.torque')}
                 onInput={(e) => updLoad(ld.id, { torqueNm: +(e.target as HTMLInputElement).value || 0 })} />
@@ -636,11 +863,11 @@ export function App() {
         {advanced && ld.kind !== 'torque' && ld.dir === 'custom' && (
           <VecInput label={t('load.vector')} value={ld.vec} onChange={(vec) => updLoad(ld.id, { vec })} />
         )}
-        {advanced && ld.kind === 'remote' && (
+        {faceAdv && ld.kind === 'remote' && (
           <VecInput label={t('load.point')} value={ld.point ?? [0, 0, 0]} unit="mm" onChange={(point) => updLoad(ld.id, { point })}
             help={t('load.remoteHelp')} />
         )}
-        {advanced && ld.kind === 'bearing' && <p class="muted small">{t('load.bearingHelp')}</p>}
+        {faceAdv && ld.kind === 'bearing' && <p class="muted small">{t('load.bearingHelp')}</p>}
         {advanced && (
           <div class="load">
             <span class="muted">{t('cases.case')}</span>
@@ -653,8 +880,46 @@ export function App() {
     );
   };
 
+  const toleranceSlider = advanced && (
+    <label class="slider">
+      {t('bc.tolerance', { deg: tolerance })} <Info text={t('bc.toleranceHelp')} />
+      <input type="range" min={1} max={60} value={tolerance} onInput={(e) => setTolerance(+(e.target as HTMLInputElement).value)} />
+    </label>
+  );
+
+  const assignPanel = (
+    <section class="assign">
+      <h2>{t('bodies.title')}</h2>
+      <p class="muted">{t('bodies.help')}</p>
+      <div class="body-list">
+        {bodies.map((b, i) => (
+          <div class={`body-row ${b.role ?? 'open'}`} key={b.id}>
+            <span class="swatch" style={{ background: b.role === 'test' ? accent : b.role ? ROLE_COLOR[b.role] : BODY_COLORS[i % BODY_COLORS.length] }} />
+            <span class="body-name" title={b.name}>{b.name}</span>
+            <div class="seg roles" role="group" aria-label={b.name}>
+              {(['test', 'env', 'remove'] as Role[]).map((r) => (
+                <button class={b.role === r ? 'on' : ''} aria-pressed={b.role === r}
+                  onClick={() => setBodies(bodies.map((x) => (x.id === b.id ? { ...x, role: r } : x)))}>
+                  {t(`bodies.${r}` as Key)}
+                </button>
+              ))}
+            </div>
+          </div>
+        ))}
+      </div>
+      {bodies.some((b) => !b.role) && <p class="muted small">{t('bodies.open', { n: bodies.filter((b) => !b.role).length })}</p>}
+      <button class="primary" disabled={bodies.some((b) => !b.role) || !bodies.some((b) => b.role === 'test')} onClick={() => finalize(bodies)}>
+        {t('bodies.apply')}
+      </button>
+      <button class="link" onClick={() => { setAssigning(false); setBodies([]); viewer.current?.setMesh(null); }}>{t('bodies.cancel')}</button>
+    </section>
+  );
+
   const editPanel = (
     <>
+      {result && !running && (
+        <button class="secondary top" onClick={() => setScreen('result')}>{t('result.open')} →</button>
+      )}
       {!advanced && nAdvanced > 0 && (
         <div class="adv-chip">
           {t('adv.active', { n: nAdvanced })}
@@ -663,43 +928,45 @@ export function App() {
         </div>
       )}
       <section>
-        <h2>{t('step.import')}</h2>
-        <div
-          class={`drop ${dragOver ? 'over' : ''}`}
-          onClick={() => fileInput.current?.click()}
-          onDragOver={(e) => { e.preventDefault(); setDragOver(true); }}
-          onDragLeave={() => setDragOver(false)}
-          onDrop={onDropFile}
-        >
-          <div>{importing ? t('import.loading') : t('import.drop')}</div>
-          <small>{t('import.formats')}</small>
-          <input
-            ref={fileInput}
-            type="file"
-            accept={`.stl,.step,.stp,.obj,.3mf,${PROJECT_EXT}`}
-            hidden
-            onChange={(e) => { const el = e.target as HTMLInputElement; onFile(el.files?.[0]); el.value = ''; }}
-          />
-        </div>
-        <div class="row between">
-          <button class="link" onClick={() => setMesh('bracket.stl', exampleBracket(), 1)}>{t('import.example')}</button>
-          {model && <button class="link" onClick={saveProject}>💾 {t('project.save')}</button>}
-        </div>
-        {importError && <p class="error">{importError}</p>}
-        {model && info && (
-          <div class="info">
-            <p>
-              {t('import.info', {
-                name: model.name,
-                x: fmt(info.dims[0], 1), y: fmt(info.dims[1], 1), z: fmt(info.dims[2], 1),
-                vol: fmt(info.vol / 1000, 1), tris: model.mesh.indices.length / 3,
-              })}
-            </p>
-            {model.boundaryEdges > 0 && <p class="warn">{t('warn.open', { n: model.boundaryEdges })}</p>}
-            {(model.components > 1 || model.bodies > 1) && (
-              <p class="warn">{t('warn.multi', { n: Math.max(model.components, model.bodies) })}</p>
+        <h2><span class="step">1</span>{t('step.import')}</h2>
+        {!model ? (
+          <>
+            <div
+              class={`drop ${dragOver ? 'over' : ''}`}
+              onClick={() => fileInput.current?.click()}
+              onDragOver={(e) => { e.preventDefault(); setDragOver(true); }}
+              onDragLeave={() => setDragOver(false)}
+              onDrop={onDropFile}
+            >
+              <div>{importing ? t('import.loading') : t('import.drop')}</div>
+              <small>{t('import.formats')}</small>
+            </div>
+            <button class="link" onClick={() => loadBodies(bodiesFromParts([{ name: 'bracket.stl', soup: exampleBracket() }], 'bracket.stl'), 'bracket.stl')}>
+              {t('import.example')}
+            </button>
+          </>
+        ) : (
+          <>
+            <ul class="objects">
+              {bodies.map((b) => (
+                <li key={b.id}>
+                  <span class={`role-tag ${b.role}`}>{t(`bodies.${b.role ?? 'test'}` as Key)}</span>
+                  <span class="body-name" title={b.name}>{b.role === 'test' && bodies.filter((x) => x.role === 'test').length === 1 ? model.name : b.name}</span>
+                  <button class="icon" title={t('bodies.delete')} aria-label={t('bodies.delete')} onClick={() => removeBody(b.id)}>✕</button>
+                </li>
+              ))}
+            </ul>
+            {info && (
+              <p class="muted small">
+                {t('import.size', { x: fmt(info.dims[0], 1), y: fmt(info.dims[1], 1), z: fmt(info.dims[2], 1), vol: fmt(info.vol / 1000, 1) })}
+              </p>
             )}
-            {info.hint && (
+            <div class="row between">
+              {bodies.length > 1 && <button class="link" onClick={() => { setBodies(bodies); setAssigning(true); setModel(null); clearInputs(); }}>{t('bodies.reassign')}</button>}
+              <button class="link" onClick={saveProject}>💾 {t('project.save')}</button>
+            </div>
+            {model.boundaryEdges > 0 && <p class="warn">{t('warn.open', { n: model.boundaryEdges })}</p>}
+            {info?.hint && (
               <div class="warn">
                 {t(info.hint === 'tooSmall' ? 'warn.tooSmall' : 'warn.tooLarge', { size: fmt(info.size, 2) })}
                 <div class="row">
@@ -711,48 +978,61 @@ export function App() {
                 </div>
               </div>
             )}
-          </div>
+          </>
         )}
+        <input ref={fileInput} type="file" accept={`.stl,.step,.stp,.obj,.3mf,${PROJECT_EXT},.printcheck`} hidden
+          onChange={(e) => { const el = e.target as HTMLInputElement; onFile(el.files?.[0]); el.value = ''; }} />
+        {importError && <p class="error">{importError}</p>}
       </section>
 
-      <section>
-        <h2>{t('step.material')}</h2>
+      <section class={model ? '' : 'disabled'}>
+        <h2><span class="step">2</span>{t('step.material')}</h2>
         <div class="row">
           <select value={matId} onChange={(e) => setMatId((e.target as HTMLSelectElement).value)}>
-            {materials.map((m) => (
-              <option value={m.id}>{m.name}</option>
-            ))}
+            {materials.map((m) => <option value={m.id}>{m.name}</option>)}
           </select>
           <button class="small" onClick={() => setShowTable(true)}>{t('material.edit')}</button>
         </div>
-        {advanced && (
-          <div class="adv-row">
-            <span>{t('layer.title')} <Info text={t('layer.help')} /></span>
-            <PrintDirSelect value={printDir} onChange={setPrintDir} />
+        <button class={`print-toggle ${printed ? 'on' : ''}`} aria-pressed={printed} onClick={() => setPrinted(!printed)}>
+          <span class="box">{printed ? '✓' : ''}</span> 🖨️ {t('print.toggle')}
+        </button>
+        {printed && (
+          <div class="print-box">
+            <p class="muted">{t('print.how')}</p>
+            <div class="orient">
+              {([[[0, 0, 1], 'print.asFile', '⬆'], [[1, 0, 0], 'print.sideX', '➡'], [[0, 1, 0], 'print.sideY', '↗']] as [Vec3, Key, string][]).map(([v, k, ic]) => {
+                const on = tool !== 'bed' && Math.abs(norm(printVec)[0] * v[0] + norm(printVec)[1] * v[1] + norm(printVec)[2] * v[2]) > 0.999;
+                return (
+                  <button class={on ? 'on' : ''} aria-pressed={on} onClick={() => setPrintVec(v)}>
+                    <span class="ic">{ic}</span>{t(k)}
+                  </button>
+                );
+              })}
+              <button class={tool === 'bed' ? 'on' : ''} aria-pressed={tool === 'bed'} onClick={() => setTool(tool === 'bed' ? 'none' : 'bed')}>
+                <span class="ic">👆</span>{t('print.pickFace')}
+              </button>
+            </div>
+            <p class="muted small">{tool === 'bed' ? t('print.pickHint') : t('print.bedHint')}</p>
           </div>
         )}
       </section>
 
       <section class={model ? '' : 'disabled'}>
-        <h2>{t('step.bc')} <Info text={t('bc.help')} /></h2>
+        <h2><span class="step">3</span>{t('step.supports')}</h2>
+        <p class="muted">{t('support.intro')}</p>
         <div class="tools">
-          {SUPPORT_TYPES.map((ty) => (
-            <button class={tool === ty ? `active sup-${ty}` : ''} onClick={() => setTool(ty)} title={t(`support.${ty}Help` as Key)}>
-              {SUPPORT_ICON[ty]} {t(`support.${ty}` as Key)}
-            </button>
-          ))}
+          {SUPPORT_TYPES.map((ty) => toolBtn(ty, `${SUPPORT_ICON[ty]} ${t(`support.${ty}` as Key)}`, `sup-${ty}`))}
           <Info text={t('support.help')} align="right" />
         </div>
-        <div class="tools">
-          <button class={tool === 'load' ? 'active load' : ''} onClick={() => setTool('load')}>⬇️ {t('bc.load')}</button>
-          <button class={tool === 'none' ? 'active' : ''} onClick={() => setTool('none')}>👁 {t('bc.none')}</button>
-        </div>
-        <label class="slider">
-          {t('bc.tolerance', { deg: tolerance })} <Info text={t('bc.toleranceHelp')} />
-          <input type="range" min={1} max={60} value={tolerance}
-            onInput={(e) => setTolerance(+(e.target as HTMLInputElement).value)} />
-        </label>
-        {supports.length === 0 && <p class="muted">{t('support.none')}</p>}
+        {toleranceSlider}
+        {contacts.filter((c) => !usedTris(c.tris)).map((c) => (
+          <div class="suggest" key={c.body.id}>
+            <span>🔗 {t('contact.touches', { name: c.body.name })}</span>
+            <button class="small" onClick={() => setSupports([...supports, { id: nextId++, type: c.type, triangles: c.tris, axes: ALL_AXES }])}>
+              {SUPPORT_ICON[c.type]} {t('contact.asSupport')}
+            </button>
+          </div>
+        ))}
         {supports.map((x, i) => (
           <div class="load support" key={x.id}>
             <span class="swatch" style={{ background: SUPPORT_COLORS[x.type] }} />
@@ -782,6 +1062,34 @@ export function App() {
           </div>
         ))}
         {advanced && supports.some((x) => x.type === 'fixed') && <p class="muted small">{t('support.axesHelp')}</p>}
+      </section>
+
+      <section class={model ? '' : 'disabled'}>
+        <h2><span class="step">4</span>{t('step.loads')}</h2>
+        <p class="muted">{t('load.intro')}</p>
+        <div class="tools">
+          {toolBtn('face', `${SHAPE_ICON.face} ${t('load.toolFace')}`, 'load')}
+          {toolBtn('point', `${SHAPE_ICON.point} ${t('load.toolPoint')}`, 'load')}
+          {advanced && toolBtn('circle', `${SHAPE_ICON.circle} ${t('load.toolCircle')}`, 'load')}
+          <Info text={advanced ? t('load.toolHelpAdv') : t('load.toolHelp')} align="right" />
+        </div>
+        {advanced && tool === 'circle' && (
+          <label class="load">
+            {t('load.diameter')}
+            <input type="number" min={0.1} step={1} value={circleD} onInput={(e) => setCircleD(Math.max(0.1, +(e.target as HTMLInputElement).value || 0))} />
+            mm
+          </label>
+        )}
+        {toleranceSlider}
+        {contacts.filter((c) => !usedTris(c.tris)).map((c) => (
+          <div class="suggest" key={c.body.id}>
+            <span>🔗 {t('contact.touches', { name: c.body.name })}</span>
+            <button class="small" onClick={() => setLoads([...loads, {
+              id: nextId++, triangles: c.tris, seed: c.tris[0], shape: 'face', radius: 0, kind: 'force', kg: 1, dir: 'down',
+              vec: [0, 0, -1], point: null, torqueNm: 1, case: 0,
+            }])}>⬇ {t('contact.asLoad')}</button>
+          </div>
+        ))}
         {loads.map(loadRow)}
         {advanced && (
           <div class="row cases-row">
@@ -797,28 +1105,27 @@ export function App() {
           <input type="checkbox" checked={selfWeight} onChange={(e) => setSelfWeight((e.target as HTMLInputElement).checked)} />
           {t('bc.selfWeight')}
         </label>
-        {(supports.length > 0 || loads.length > 0) && (
-          <button class="link" onClick={() => { setSupports([]); setLoads([]); }}>{t('bc.clear')}</button>
-        )}
       </section>
 
       <section class={model ? '' : 'disabled'}>
-        <h2>{t('step.run')} <Info text={t('run.help')} /></h2>
-        <div class="modes">
-          {((advanced ? ['fast', 'accurate', 'custom'] : ['fast', 'accurate']) as ModeSel[]).map((m) => (
-            <label class={mode === m ? 'active' : ''}>
-              <input type="radio" name="mode" checked={mode === m} onChange={() => setMode(m)} />
-              <strong>{t(`run.${m}` as Key)}</strong>
-              <small>{t(`run.${m}Help` as Key)} · ~{fmt((m === 'custom' ? voxelTarget : MODE_TARGET[m]) / 1000, 0)}k</small>
-            </label>
-          ))}
-        </div>
-        {advanced && mode === 'custom' && (
-          <label class="slider">
-            {t('run.voxels', { n: voxelTarget.toLocaleString() })}
-            <input type="range" min={0} max={1} step={0.005} value={sliderFromVoxels(voxelTarget)}
+        <h2><span class="step">5</span>{t('step.run')}</h2>
+        {advanced ? (
+          <div class="res-slider">
+            <div class="res-value">{t('run.voxels', { n: (voxelTarget / 1000).toLocaleString(lang) + 'k' })}</div>
+            <input type="range" min={0} max={1} step={0.005} value={sliderFromVoxels(voxelTarget)} aria-label={t('run.resolution')}
               onInput={(e) => setVoxelTarget(voxelsFromSlider(+(e.target as HTMLInputElement).value))} />
-          </label>
+            <div class="res-ends"><span>{t('run.fastest')}</span><span>{t('run.most')}</span></div>
+          </div>
+        ) : (
+          <div class="modes">
+            {(['fast', 'accurate'] as Mode[]).map((m) => (
+              <label class={mode === m ? 'active' : ''}>
+                <input type="radio" name="mode" checked={mode === m} onChange={() => setMode(m)} />
+                <strong>{t(`run.${m}` as Key)}</strong>
+                <small>{t(`run.${m}Help` as Key)}</small>
+              </label>
+            ))}
+          </div>
         )}
         {running ? (
           <div class="progress">
@@ -827,10 +1134,7 @@ export function App() {
             <button onClick={cancel}>{t('run.cancel')}</button>
           </div>
         ) : (
-          <button class="primary" disabled={!model} onClick={run}>{t('run.start')}</button>
-        )}
-        {result && !running && (
-          <button class="secondary" onClick={() => setScreen('result')}>{t('result.open')} →</button>
+          <button class="primary" disabled={!model} onClick={run}>{storedRes ? t('run.again') : t('run.start')}</button>
         )}
         {runError && <p class="error">{runError}</p>}
       </section>
@@ -838,21 +1142,22 @@ export function App() {
   );
 
   return (
-    <div class="app">
+    <div class={`app ${advanced ? 'advanced' : 'essential'}`}>
       <header>
         <div class="brand">
-          <span class="logo">🧱</span>
+          <span class="logo" aria-hidden="true">
+            <svg viewBox="0 0 32 32" width="30" height="30"><path d="M4 24 L13 15 L17 19 L28 8" fill="none" stroke="currentColor" stroke-width="3.2" stroke-linecap="round" stroke-linejoin="round" /><circle cx="17" cy="19" r="3.6" fill="#e11d48" /></svg>
+          </span>
           <div>
             <h1>{t('app.title')}</h1>
             <p>{t('app.subtitle')}</p>
           </div>
         </div>
+        <div class="seg mode-switch" role="group" aria-label={t('adv.label')}>
+          <button class={!advanced ? 'on' : ''} aria-pressed={!advanced} onClick={() => setAdvanced(false)}>Essential</button>
+          <button class={advanced ? 'on' : ''} aria-pressed={advanced} onClick={() => setAdvanced(true)}>Advanced</button>
+        </div>
         <div class="header-right">
-          <div class="seg mode-switch" role="group" aria-label={t('adv.label')}>
-            <button class={!advanced ? 'on' : ''} aria-pressed={!advanced} onClick={() => setAdvanced(false)}>Essential</button>
-            <button class={advanced ? 'on' : ''} aria-pressed={advanced} onClick={() => setAdvanced(true)}>Advanced</button>
-            <Info text={t('adv.help')} align="right" />
-          </div>
           {advanced && (
             <div class="seg" role="group" aria-label={t('unit.label')}>
               {(['kg', 'N'] as ForceUnit[]).map((u) => (
@@ -861,14 +1166,12 @@ export function App() {
             </div>
           )}
           <Info label={t('disclaimer.badge')} text={t('disclaimer')} class="badge-warn" align="right" />
-          <button class="lang" onClick={() => setLang(lang === 'de' ? 'en' : 'de')}>
-            {t('lang.switch')}
-          </button>
+          <button class="lang" onClick={() => setLang(lang === 'de' ? 'en' : 'de')}>{t('lang.switch')}</button>
         </div>
       </header>
       <main>
         <aside class={showResult ? 'result-mode' : ''}>
-          {showResult && result && ev && fieldContext ? (
+          {assigning ? assignPanel : showResult && result && ev && fieldContext ? (
             <ResultPanel
               result={result}
               ev={ev}
@@ -879,9 +1182,7 @@ export function App() {
               material={material}
               materials={materials}
               limits={limits}
-              printDir={printDir}
-              printVec={printVec}
-              onPrintDir={setPrintDir}
+              printVec={layerVec}
               supportNames={(storedRes?.supports ?? supports).map(supportName)}
               probes={probes}
               onProbes={setProbes}
@@ -900,13 +1201,17 @@ export function App() {
 
         <div class="stage">
           <div class="viewer" ref={viewerHost}
-            onDragOver={(e) => { e.preventDefault(); setDragOver(true); }}
-            onDrop={onDropFile} />
-          {!model && <div class="empty">{t('import.drop')}</div>}
-          {model && grid > 0 && <div class="grid-label">{t('view.grid', { mm: fmt(grid, grid < 1 ? 1 : 0) })}</div>}
+            onDragOver={(e) => { e.preventDefault(); if (!model) setDragOver(true); }}
+            onDrop={(e) => { if (!model) onDropFile(e); else e.preventDefault(); }} />
+          {!model && !assigning && <div class="empty">{t('import.drop')}</div>}
+          {assigning && <div class="probe-hint">{t('bodies.clickHint')}</div>}
+          {model && grid > 0 && !assigning && <div class="grid-label">{t('view.grid', { mm: fmt(grid, grid < 1 ? 1 : 0) })}</div>}
+          {!showResult && model && !assigning && tool !== 'none' && (
+            <div class="probe-hint">{t(`hint.${tool}` as Key)}</div>
+          )}
           {showResult && result && ev && (
             <ViewBar view={{ ...view, field }} onView={setView} ev={ev} limits={limits} advanced={advanced}
-              layerActive={!!printVec} range={range} axisRange={(a) => axisRange(result.data, a)} />
+              layerActive={!!layerVec} range={range} axisRange={(a) => axisRange(result.data, a)} />
           )}
           {showResult && advanced && view.probeMode && <div class="probe-hint">{t('probe.hint')}</div>}
         </div>
@@ -959,7 +1264,7 @@ function MaterialTable(props: {
     { key: 'density', label: 'material.density', step: 0.01 },
     { key: 'strength', label: 'material.strength', step: 1 },
     { key: 'reduction', label: 'material.reduction', step: 0.05 },
-    ...(props.advanced ? [{ key: 'layer' as keyof Material, label: 'material.layer' as Key, step: 0.05 }] : []),
+    { key: 'layer', label: 'material.layer', step: 0.05 },
   ];
   const update = (id: string, key: keyof Material, value: number) => {
     const next = props.materials.map((m) => (m.id === id ? { ...m, [key]: value } : m));
@@ -988,13 +1293,17 @@ function MaterialTable(props: {
           </tbody>
         </table>
         <p class="help">{t('material.reduction')} <Info text={t('material.reductionHelp')} /></p>
-        <h3>{t('limits.title')} <Info text={t('limits.help')} /></h3>
-        <div class="row">
-          <label>{t('limits.green')} <input type="number" step={0.1} min={0.1} value={props.limits.green}
-            onChange={(e) => { const g = +(e.target as HTMLInputElement).value; if (g > 0 && g >= props.limits.yellow) props.onLimits({ ...props.limits, green: g }); }} /></label>
-          <label>{t('limits.yellow')} <input type="number" step={0.1} min={0.1} value={props.limits.yellow}
-            onChange={(e) => { const y = +(e.target as HTMLInputElement).value; if (y > 0 && y <= props.limits.green) props.onLimits({ ...props.limits, yellow: y }); }} /></label>
-        </div>
+        {props.advanced && (
+          <>
+            <h3>{t('limits.title')} <Info text={t('limits.help')} /></h3>
+            <div class="row">
+              <label>{t('limits.green')} <input type="number" step={0.1} min={0.1} value={props.limits.green}
+                onChange={(e) => { const g = +(e.target as HTMLInputElement).value; if (g > 0 && g >= props.limits.yellow) props.onLimits({ ...props.limits, green: g }); }} /></label>
+              <label>{t('limits.yellow')} <input type="number" step={0.1} min={0.1} value={props.limits.yellow}
+                onChange={(e) => { const y = +(e.target as HTMLInputElement).value; if (y > 0 && y <= props.limits.green) props.onLimits({ ...props.limits, yellow: y }); }} /></label>
+            </div>
+          </>
+        )}
         <div class="row end">
           <button onClick={() => { props.onChange(DEFAULT_MATERIALS.map((m) => ({ ...m }))); props.onLimits({ green: 2, yellow: 1.2 }); }}>
             {t('material.reset')}

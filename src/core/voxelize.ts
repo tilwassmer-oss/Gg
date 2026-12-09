@@ -35,8 +35,10 @@ export function voxelSizeForTarget(volume: number, target: number, bbox?: BBox):
 }
 
 /**
- * Voxelize a closed triangle mesh: a cell is solid if its centre lies inside the mesh
- * (ray parity along +z through each (x,y) column centre).
+ * Voxelize a closed triangle mesh: a cell is solid if its centre lies inside the mesh.
+ * Along +z through each (x,y) column centre the winding number is counted (triangle facing down:
+ * entering, facing up: leaving), so overlapping or touching bodies are united correctly. Columns whose
+ * winding does not return to zero (open or inconsistently oriented meshes) fall back to ray parity.
  */
 export function voxelize(m: TriMesh, h: number): VoxelGrid {
   const bb = meshBBox(m);
@@ -80,21 +82,34 @@ export function voxelize(m: TriMesh, h: number): VoxelGrid {
         if (w0 < 0 || w1 < 0 || w2 < 0) continue;
         const z = w0 * az + w1 * bz + w2 * cz;
         const ci = i + nx * j;
-        (cols[ci] ??= []).push(z);
+        // normal z ∝ area2: facing up (> 0) = leaving the body
+        (cols[ci] ??= []).push(z, area2 > 0 ? -1 : 1);
       }
     }
   }
 
+  const fill = (i: number, j: number, z0: number, z1: number) => {
+    const k0 = Math.max(0, Math.ceil((z0 - origin[2]) / h - 0.5));
+    const k1 = Math.min(nz - 1, Math.floor((z1 - origin[2]) / h - 0.5));
+    for (let k = k0; k <= k1; k++) occ[i + nx * (j + ny * k)] = 1;
+  };
   for (let ci = 0; ci < cols.length; ci++) {
-    const zs = cols[ci];
-    if (!zs || zs.length < 2) continue;
-    zs.sort((u, v) => u - v);
-    const n = zs.length - (zs.length % 2); // drop unmatched hit of open meshes
+    const hits = cols[ci];
+    if (!hits || hits.length < 4) continue;
+    const order = Array.from({ length: hits.length / 2 }, (_, q) => q).sort((u, v) => hits[2 * u] - hits[2 * v]);
+    const zs = order.map((q) => hits[2 * q]);
     const i = ci % nx, j = (ci - i) / nx;
-    for (let s = 0; s < n; s += 2) {
-      const k0 = Math.max(0, Math.ceil((zs[s] - origin[2]) / h - 0.5));
-      const k1 = Math.min(nz - 1, Math.floor((zs[s + 1] - origin[2]) / h - 0.5));
-      for (let k = k0; k <= k1; k++) occ[i + nx * (j + ny * k)] = 1;
+    let w = 0;
+    for (const q of order) w += hits[2 * q + 1];
+    if (w === 0) {
+      w = 0;
+      for (let s = 0; s < order.length - 1; s++) {
+        w += hits[2 * order[s] + 1];
+        if (w !== 0) fill(i, j, zs[s], zs[s + 1]);
+      }
+    } else {
+      const n = zs.length - (zs.length % 2); // parity; drop unmatched hit of open meshes
+      for (let s = 0; s < n; s += 2) fill(i, j, zs[s], zs[s + 1]);
     }
   }
   return { nx, ny, nz, h, origin, occ };

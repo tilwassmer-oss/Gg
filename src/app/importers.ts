@@ -4,31 +4,31 @@ import { ThreeMFLoader } from 'three/examples/jsm/loaders/3MFLoader.js';
 import { parseSTL } from '../core/stl';
 import type { StepOut } from '../worker/step.worker';
 
+/** Bodies of an imported file; a body without name gets '#n'. STL files are one soup (split later). */
 export interface Imported {
-  soup: Float32Array;
-  bodies: number;
+  parts: { name: string; soup: Float32Array }[];
 }
 
 function soupFromObject(root: THREE.Object3D): Imported {
   root.updateMatrixWorld(true);
-  const out: number[] = [];
-  let bodies = 0;
+  const parts: Imported['parts'] = [];
   const v = new THREE.Vector3();
   root.traverse((o) => {
     const mesh = o as THREE.Mesh;
     if (!mesh.isMesh) return;
-    bodies++;
     const g = mesh.geometry as THREE.BufferGeometry;
     const pos = g.getAttribute('position');
     const idx = g.getIndex();
     const n = idx ? idx.count : pos.count;
+    const out = new Float32Array(n * 3);
     for (let i = 0; i < n; i++) {
       const k = idx ? idx.getX(i) : i;
       v.fromBufferAttribute(pos, k).applyMatrix4(mesh.matrixWorld);
-      out.push(v.x, v.y, v.z);
+      out[i * 3] = v.x; out[i * 3 + 1] = v.y; out[i * 3 + 2] = v.z;
     }
+    parts.push({ name: mesh.name || o.parent?.name || `#${parts.length + 1}`, soup: out });
   });
-  return { soup: new Float32Array(out), bodies };
+  return { parts };
 }
 
 function readStep(buffer: ArrayBuffer): Promise<Imported> {
@@ -36,7 +36,7 @@ function readStep(buffer: ArrayBuffer): Promise<Imported> {
     const w = new Worker(new URL('../worker/step.worker.ts', import.meta.url), { type: 'module' });
     w.onmessage = (e: MessageEvent<StepOut>) => {
       w.terminate();
-      if (e.data.ok) resolve({ soup: e.data.soup, bodies: e.data.bodies });
+      if (e.data.ok) resolve({ parts: e.data.parts });
       else reject(new Error(e.data.message));
     };
     w.onerror = (e) => {
@@ -52,7 +52,7 @@ export async function importFile(file: File): Promise<Imported> {
   const buf = await file.arrayBuffer();
   switch (ext) {
     case 'stl':
-      return { soup: parseSTL(buf), bodies: 1 };
+      return { parts: [{ name: '', soup: parseSTL(buf) }] };
     case 'step':
     case 'stp':
       return readStep(buf);

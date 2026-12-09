@@ -397,6 +397,8 @@ export function runAnalysis(inp: AnalysisInput, progress: ProgressFn = () => {})
     name: inp.caseNames?.[c] ?? `${c + 1}`, totalKg: 0, forceN: 0, torqueNmm: 0, hasLoad: false, compliance: 0,
   }));
   const caseDir: (Vec3 | null)[] = Array.from({ length: nCases }, () => null);
+  // point and small circular loads: their singular peak is excluded from the evaluation like a clamp
+  const smallLoads: { nodes: number[]; radius: number }[] = [];
   const gravityDir = normalize(inp.gravity ?? [0, 0, -1]);
   for (const ld of activeLoads) {
     const nodalF = distributeLoad(grid, mesh, ld, (gn) => L0.gridToNode[gn] >= 0, gravityDir);
@@ -406,6 +408,7 @@ export function runAnalysis(inp: AnalysisInput, progress: ProgressFn = () => {})
     }
     const c = ld.case ?? 0;
     const f = fCases[c];
+    if (ld.center) smallLoads.push({ nodes: [...nodalF.keys()], radius: ld.radius ?? 0 });
     for (const [gn, fv] of nodalF) {
       const n = L0.gridToNode[gn];
       for (let d = 0; d < 3; d++) f[n * 3 + d] += fv[d];
@@ -529,6 +532,7 @@ export function runAnalysis(inp: AnalysisInput, progress: ProgressFn = () => {})
     if (ms.type !== 'fixed' || (supports[si].axes ?? [true, true, true]).filter(Boolean).length < 2) return;
     for (const gn of ms.weights.keys()) if (L0.gridToNode[gn] >= 0) clampNodes.add(gn);
   });
+  for (const ld of smallLoads) if (ld.radius < EXCLUDE_FAST_VOXELS * hFast) for (const gn of ld.nodes) clampNodes.add(gn);
   for (const gn of clampNodes) markAround(gn);
   const candidate = new Uint8Array(L0.nNodes);
   let nCand = 0;

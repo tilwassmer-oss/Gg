@@ -5,22 +5,22 @@ import { layerEquivalent, principal3, vonMises6 } from '../core/tensor';
 import { dispAt, stressAt, type Factors, type ResultData } from '../core/whatif';
 
 export type Field =
-  | 'vm' | 's1' | 's3' | 'sx' | 'sy' | 'sz' | 'strain' | 'layer'
+  | 'vm' | 'tc' | 's1' | 's3' | 'sx' | 'sy' | 'sz' | 'strain' | 'layer'
   | 'disp' | 'ux' | 'uy' | 'uz'
   | 'safety';
 export type Axis = 0 | 1 | 2;
 
 /** Fields offered in essential mode. */
-export const BASIC_FIELDS: Field[] = ['vm', 'disp', 'safety'];
-export const ADVANCED_FIELDS: Field[] = ['vm', 's1', 's3', 'sx', 'sy', 'sz', 'strain', 'layer', 'disp', 'ux', 'uy', 'uz', 'safety'];
+export const BASIC_FIELDS: Field[] = ['vm', 'tc', 'disp', 'safety'];
+export const ADVANCED_FIELDS: Field[] = ['vm', 'tc', 's1', 's3', 'sx', 'sy', 'sz', 'strain', 'layer', 'disp', 'ux', 'uy', 'uz', 'safety'];
 
 /** Signed fields get a symmetric, diverging colour scale. */
 export const SIGNED: Record<Field, boolean> = {
-  vm: false, s1: true, s3: true, sx: true, sy: true, sz: true, strain: true, layer: false,
+  vm: false, tc: true, s1: true, s3: true, sx: true, sy: true, sz: true, strain: true, layer: false,
   disp: false, ux: true, uy: true, uz: true, safety: false,
 };
 export const UNIT: Record<Field, string> = {
-  vm: 'MPa', s1: 'MPa', s3: 'MPa', sx: 'MPa', sy: 'MPa', sz: 'MPa', strain: '%', layer: 'MPa',
+  vm: 'MPa', tc: 'MPa', s1: 'MPa', s3: 'MPa', sx: 'MPa', sy: 'MPa', sz: 'MPa', strain: '%', layer: 'MPa',
   disp: 'mm', ux: 'mm', uy: 'mm', uz: 'mm', safety: '',
 };
 
@@ -36,6 +36,11 @@ export interface FieldContext {
 export function fieldValue(field: Field, s: Float64Array, u: Float64Array, c: FieldContext): number {
   switch (field) {
     case 'vm': return vonMises6(s);
+    case 'tc': {
+      // tension / compression: the principal stress with the larger magnitude, signed
+      const p = principal3(s);
+      return Math.abs(p[0]) >= Math.abs(p[2]) ? p[0] : p[2];
+    }
     case 's1': return principal3(s)[0];
     case 's3': return principal3(s)[2];
     case 'sx': return s[0];

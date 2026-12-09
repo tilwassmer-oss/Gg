@@ -15,6 +15,8 @@ export interface ArrowSpec {
   link?: Vec3;
   /** draw a ring around the arrow (moment / torque) */
   ring?: boolean;
+  /** point / circular load: disc of this radius (0 = small dot) at `origin` with normal `discNormal` */
+  disc?: { radius: number; normal: Vec3 };
 }
 
 export interface ProbeMarker {
@@ -95,12 +97,15 @@ export class Viewer {
   private disposed = false;
   /** called with the floor grid spacing in mm whenever the model changes */
   onGrid: ((step: number) => void) | null = null;
-  onPick: ((tri: number) => void) | null = null;
+  onPick: ((tri: number, point: Vec3) => void) | null = null;
   pickEnabled = false;
   /** probe picking on the result surface */
   onResultPick: ((verts: [number, number, number], bary: [number, number, number], point: Vec3) => void) | null = null;
   resultPickEnabled = false;
   private probes = new THREE.Group();
+  private env: THREE.Group = new THREE.Group();
+  private bed: THREE.Group = new THREE.Group();
+  private weakSprite: THREE.Sprite | null = null;
 
   constructor(private container: HTMLElement) {
     this.renderer = new THREE.WebGLRenderer({ antialias: true, preserveDrawingBuffer: true });
@@ -121,6 +126,8 @@ export class Viewer {
     this.scene.add(this.overlay);
     this.scene.add(this.floor);
     this.scene.add(this.probes);
+    this.scene.add(this.env);
+    this.scene.add(this.bed);
 
     let down: { x: number; y: number } | null = null;
     const el = this.renderer.domElement;
@@ -142,9 +149,9 @@ export class Viewer {
       if (this.disposed) return;
       requestAnimationFrame(loop);
       this.controls.update();
-      if (this.pulse) {
-        const s = 1 + 0.35 * Math.sin(performance.now() / 250);
-        this.pulse.scale.setScalar(s);
+      if (this.weakSprite) {
+        const base = this.weakSprite.userData.base as number;
+        this.weakSprite.scale.setScalar(base * (1 + 0.12 * Math.sin(performance.now() / 300)));
       }
       this.renderer.render(this.scene, this.camera);
     };
@@ -164,13 +171,18 @@ export class Viewer {
     this.camera.updateProjectionMatrix();
   }
 
-  private pickAt(e: PointerEvent | MouseEvent): number {
-    if (!this.object) return -1;
+  private pickHit(e: PointerEvent | MouseEvent): { tri: number; point: Vec3 } | null {
+    if (!this.object) return null;
     const r = this.renderer.domElement.getBoundingClientRect();
     const ndc = new THREE.Vector2(((e.clientX - r.left) / r.width) * 2 - 1, -((e.clientY - r.top) / r.height) * 2 + 1);
     this.raycaster.setFromCamera(ndc, this.camera);
     const hit = this.raycaster.intersectObject(this.object, false)[0];
-    return hit?.faceIndex ?? -1;
+    if (!hit || hit.faceIndex === undefined || hit.faceIndex === null) return null;
+    return { tri: hit.faceIndex, point: [hit.point.x, hit.point.y, hit.point.z] };
+  }
+
+  private pickAt(e: PointerEvent | MouseEvent): number {
+    return this.pickHit(e)?.tri ?? -1;
   }
 
   private resultHit(e: PointerEvent | MouseEvent) {
@@ -199,8 +211,77 @@ export class Viewer {
       return;
     }
     if (!this.pickEnabled || !this.onPick) return;
-    const tri = this.pickAt(e);
-    if (tri >= 0) this.onPick(tri);
+    const hit = this.pickHit(e);
+    if (hit) this.onPick(hit.tri, hit.point);
+  }
+
+  /** Surrounding bodies (not analysed): drawn translucent. */
+  setEnvironment(m: TriMesh | null): void {
+    for (const c of [...this.env.children]) {
+      this.env.remove(c);
+      (c as THREE.Mesh).geometry?.dispose();
+    }
+    if (!m) return;
+    const g = new THREE.BufferGeometry();
+    g.setAttribute('position', new THREE.BufferAttribute(new Float32Array(m.positions), 3));
+    g.setIndex(new THREE.BufferAttribute(m.indices, 1));
+    g.computeVertexNormals();
+    const mesh = new THREE.Mesh(g, new THREE.MeshStandardMaterial({
+      color: '#8b95a7', transparent: true, opacity: 0.28, depthWrite: false, roughness: 0.8, side: THREE.DoubleSide,
+    }));
+    mesh.renderOrder = 2;
+    const edges = new THREE.LineSegments(new THREE.EdgesGeometry(g, 30),
+      new THREE.LineBasicMaterial({ color: '#6b7486', transparent: true, opacity: 0.35, depthWrite: false }));
+    this.env.add(mesh, edges);
+  }
+
+  /**
+   * Print bed under the model for build direction `dir` (unit, pointing from the bed upwards);
+   * null hides it.
+   */
+  setPrintBed(dir: Vec3 | null, color = '#0d9488'): void {
+    for (const c of [...this.bed.children]) {
+      this.bed.remove(c);
+      (c as THREE.Mesh).geometry?.dispose();
+    }
+    if (!dir || !this.mesh) return;
+    const n = new THREE.Vector3(...dir).normalize();
+    const p = this.mesh.positions;
+    let lo = Infinity;
+    const c = new THREE.Vector3();
+    for (let i = 0; i < p.length; i += 3) {
+      const d = p[i] * n.x + p[i + 1] * n.y + p[i + 2] * n.z;
+      if (d < lo) lo = d;
+      c.x += p[i]; c.y += p[i + 1]; c.z += p[i + 2];
+    }
+    c.divideScalar(p.length / 3);
+    const centre = c.clone().addScaledVector(n, lo - c.dot(n) - this.size * 0.004);
+    const S = this.size * 1.1;
+    const q = new THREE.Quaternion().setFromUnitVectors(new THREE.Vector3(0, 0, 1), n);
+    const plate = new THREE.Mesh(new THREE.PlaneGeometry(S, S),
+      new THREE.MeshBasicMaterial({ color, transparent: true, opacity: 0.16, side: THREE.DoubleSide, depthWrite: false }));
+    const lines: number[] = [];
+    const k = 10;
+    for (let i = 0; i <= k; i++) {
+      const t = -S / 2 + (S * i) / k;
+      lines.push(t, -S / 2, 0, t, S / 2, 0, -S / 2, t, 0, S / 2, t, 0);
+    }
+    const lg = new THREE.BufferGeometry();
+    lg.setAttribute('position', new THREE.Float32BufferAttribute(lines, 3));
+    const grid = new THREE.LineSegments(lg, new THREE.LineBasicMaterial({ color, transparent: true, opacity: 0.5, depthWrite: false }));
+    const arrow = new THREE.ArrowHelper(n, new THREE.Vector3(S * 0.42, -S * 0.42, 0).applyQuaternion(q).add(centre),
+      this.size * 0.3, color, this.size * 0.07, this.size * 0.04);
+    for (const o of [plate, grid]) {
+      o.quaternion.copy(q);
+      o.position.copy(centre);
+      this.bed.add(o);
+    }
+    this.bed.add(arrow);
+    this.floor.visible = false;
+  }
+
+  showFloor(on: boolean): void {
+    this.floor.visible = on;
   }
 
   setMesh(m: TriMesh | null): void {
@@ -325,6 +406,16 @@ export class Viewer {
     for (const a of arrows) {
       const len = this.size * 0.25;
       const dir = new THREE.Vector3(...a.dir).normalize();
+      if (a.disc) {
+        const nrm = new THREE.Vector3(...a.disc.normal).normalize();
+        const rad = Math.max(a.disc.radius, this.size * 0.012);
+        const disc = new THREE.Mesh(new THREE.CircleGeometry(rad, 40),
+          new THREE.MeshBasicMaterial({ color: a.color, transparent: true, opacity: 0.55, side: THREE.DoubleSide, depthWrite: false }));
+        disc.quaternion.setFromUnitVectors(new THREE.Vector3(0, 0, 1), nrm);
+        disc.position.set(...a.origin).addScaledVector(nrm, this.size * 0.002);
+        disc.renderOrder = 3;
+        this.overlay.add(disc);
+      }
       const origin = new THREE.Vector3(...a.origin).addScaledVector(dir, a.ring ? 0 : -len);
       const arrow = new THREE.ArrowHelper(dir, origin, len, a.color, len * 0.3, len * 0.15);
       this.overlay.add(arrow);
@@ -436,28 +527,32 @@ export class Viewer {
       this.overlay.remove(c);
     }
     if (!onlyMarker || this.pulse) this.pulse = null;
+    if (onlyMarker) this.weakSprite = null;
   }
 
   private addWeakMarker() {
     const wp = this.result?.weakPoint;
+    this.weakSprite = null;
     if (!wp) return;
-    const r = this.size * 0.02;
-    const sphere = new THREE.Mesh(
-      new THREE.SphereGeometry(r, 24, 16),
-      new THREE.MeshBasicMaterial({ color: '#e11d48', depthTest: false }),
-    );
-    sphere.renderOrder = 10;
-    const ring = new THREE.Mesh(
-      new THREE.SphereGeometry(r * 2.2, 24, 16),
-      new THREE.MeshBasicMaterial({ color: '#e11d48', transparent: true, opacity: 0.25, depthTest: false }),
-    );
-    ring.renderOrder = 9;
-    const group = new THREE.Group();
-    group.add(sphere, ring);
-    group.position.set(...this.displaced(wp));
-    group.userData.kind = 'weak';
-    this.overlay.add(group);
-    this.pulse = ring;
+    // hollow ring: marks the spot without covering the colours underneath
+    const canvas = document.createElement('canvas');
+    canvas.width = canvas.height = 128;
+    const ctx = canvas.getContext('2d')!;
+    ctx.lineWidth = 14;
+    ctx.strokeStyle = 'rgba(255,255,255,0.95)';
+    ctx.beginPath(); ctx.arc(64, 64, 50, 0, Math.PI * 2); ctx.stroke();
+    ctx.lineWidth = 7;
+    ctx.strokeStyle = '#e11d48';
+    ctx.beginPath(); ctx.arc(64, 64, 50, 0, Math.PI * 2); ctx.stroke();
+    const sprite = new THREE.Sprite(new THREE.SpriteMaterial({ map: new THREE.CanvasTexture(canvas), depthTest: false, transparent: true }));
+    const base = this.size * 0.06;
+    sprite.scale.setScalar(base);
+    sprite.userData.base = base;
+    sprite.renderOrder = 10;
+    sprite.position.set(...this.displaced(wp));
+    sprite.userData.kind = 'weak';
+    this.overlay.add(sprite);
+    this.weakSprite = sprite;
   }
 
   private displaced(p: Vec3): Vec3 {
