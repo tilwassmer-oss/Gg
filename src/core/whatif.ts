@@ -1,25 +1,44 @@
 /**
  * "What if" evaluation of a finished analysis without re-solving.
  *
- * The model is linear, so for a total user load `kg` (scaled from the computed load case) and a
- * material with density ρ and modulus E (same Poisson ratio assumed):
- *   σ = ρs·σ_G + λ·σ_L,     u = (ρs·u_G + λ·u_L) · E0/E
- * with λ = kg / kg0 and ρs = ρ/ρ0 (0 if self weight is off). The von Mises stress squared is a
- * quadratic form, stored per node as (Qgg, Qgl, Qll):  vm² = ρs²·Qgg + 2ρsλ·Qgl + λ²·Qll.
+ * The model is linear. For load case c scaled by λ and a material with density ρ and modulus E
+ * (same Poisson ratio assumed):
+ *   σ = ρs·σ_G + λ·σ_c,     u = (ρs·u_G + λ·u_c) · E0/E,     R = ρs·R_G + λ·R_c
+ * with ρs = ρ/ρ0 (0 if self weight is off). Stress tensors are stored per node, so every derived
+ * quantity (von Mises, principal stresses, layer adhesion for any print direction) can be evaluated.
  */
 import { rate, type Limits, type Rating } from './evaluate';
-import { allowableStress, type Material } from './materials';
+import { allowableStress, layerAllowable, type Material } from './materials';
 import type { Vec3 } from './mesh';
+import { layerStress, vonMises6 } from './tensor';
+
+export const RESULT_VERSION = 2;
+
+export interface CaseInfo {
+  name: string;
+  /** sum of the force loads, kg */
+  totalKg: number;
+  forceN: number;
+  torqueNmm: number;
+  hasLoad: boolean;
+  /** f·u of the computed case with the base material, N·mm */
+  compliance: number;
+}
+
+export interface CaseFields {
+  /** stress tensor per point, 6 each */
+  sL: Float32Array;
+  /** displacement per point, 3 each */
+  uL: Float32Array;
+}
 
 export interface ResultData {
-  version: 1;
+  version: 2;
   base: {
     /** material the analysis was run with */
     E: number;
     nu: number;
     density: number;
-    /** total user load of the computed case, kg (0 = only self weight) */
-    totalKg: number;
     selfWeight: boolean;
     /** part volume, mm³ */
     volume: number;
@@ -29,45 +48,67 @@ export interface ResultData {
     iterations: number;
     seconds: number;
     warnings: string[];
+    cases: CaseInfo[];
   };
   grid: { nx: number; ny: number; nz: number; h: number; origin: Vec3; occ: Uint8Array };
   nodes: {
     /** grid node index per FE node */
     grid: Int32Array;
-    /** Qgg, Qgl, Qll per node */
-    q: Float64Array;
-    uG: Float32Array;
-    uL: Float32Array;
     /** 1 = node is used for the evaluation (not next to supports / load patches) */
     candidate: Uint8Array;
+    sG: Float32Array;
+    uG: Float32Array;
+    cases: CaseFields[];
   };
   display: {
     positions: Float32Array;
     indices: Uint32Array;
-    q: Float32Array;
+    sG: Float32Array;
     uG: Float32Array;
-    uL: Float32Array;
+    cases: CaseFields[];
   };
+  /** force exerted by the part on each support (N), for self weight and per load case */
+  reactions: { G: Vec3; L: Vec3[] }[];
 }
+
+export type CaseSel = number | 'envelope';
 
 export interface Scenario {
-  /** total user load, kg */
-  kg: number;
   material: Material;
   limits: Limits;
+  /** load case (default 0) or the envelope of all cases */
+  caseIndex?: CaseSel;
+  /** load factor of the case (1 = as computed); alternatively `kg` = total force load */
+  factor?: number;
+  kg?: number;
+  /** build direction (unit vector) to check layer adhesion; null = isotropic */
+  printDir?: Vec3 | null;
 }
 
+export type Stiffness = { kind: 'force'; NPerMm: number } | { kind: 'torque'; NmPerDeg: number } | null;
+
 export interface Evaluation {
+  caseIndex: number;
+  factor: number;
   allowable: number;
+  layerAllowable: number | null;
+  /** max von Mises over the evaluated nodes */
   maxStress: number;
+  /** max layer adhesion stress √(σn₊² + τ²), null without print direction */
+  maxLayerStress: number | null;
   safetyFactor: number;
+  /** criterion that limits the safety factor */
+  governing: 'vm' | 'layer';
   rating: Rating;
-  /** total user load at failure (SF = 1), kg; null if there is no user load case */
+  /** total force load at failure (SF = 1), kg; null if the case has no force load */
   holdsKg: number | null;
+  /** load factor at failure; null if the case has no load; Infinity if unbounded */
+  holdsFactor: number | null;
   failsUnderOwnWeight: boolean;
   weakPoint: Vec3 | null;
   maxDisplacement: number;
   massG: number;
+  stiffness: Stiffness;
 }
 
 export interface Factors {
@@ -76,26 +117,32 @@ export interface Factors {
   eScale: number;
 }
 
-export function factors(d: ResultData, sc: Pick<Scenario, 'kg' | 'material'>): Factors {
+export function caseOf(d: ResultData, sel: CaseSel | undefined): number {
+  return typeof sel === 'number' ? Math.min(Math.max(0, sel), d.base.cases.length - 1) : 0;
+}
+
+export function factors(d: ResultData, sc: Pick<Scenario, 'kg' | 'factor' | 'material' | 'caseIndex'>): Factors {
+  const c = d.base.cases[caseOf(d, sc.caseIndex)];
+  const lambda = sc.factor ?? (sc.kg !== undefined && c && c.totalKg > 0 ? sc.kg / c.totalKg : 1);
   return {
-    lambda: d.base.totalKg > 0 ? sc.kg / d.base.totalKg : 0,
+    lambda: c?.hasLoad ? lambda : 0,
     rhoScale: d.base.selfWeight ? sc.material.density / d.base.density : 0,
     eScale: d.base.E / sc.material.E,
   };
 }
 
-/** von Mises from stored coefficients. */
-export function vmFromQ(q: ArrayLike<number>, i: number, f: Factors): number {
-  const v = f.rhoScale * f.rhoScale * q[i * 3] + 2 * f.rhoScale * f.lambda * q[i * 3 + 1] + f.lambda * f.lambda * q[i * 3 + 2];
-  return v > 0 ? Math.sqrt(v) : 0;
+/** Combined stress tensor at point i into out[0..5]. */
+export function stressAt(sG: ArrayLike<number>, sL: ArrayLike<number>, i: number, f: Factors, out: Float64Array): Float64Array {
+  const o = i * 6;
+  for (let k = 0; k < 6; k++) out[k] = f.rhoScale * sG[o + k] + f.lambda * sL[o + k];
+  return out;
 }
 
-/** Displacement magnitude from stored parts. */
-export function dispFrom(uG: ArrayLike<number>, uL: ArrayLike<number>, i: number, f: Factors): number {
-  const x = (f.rhoScale * uG[i * 3] + f.lambda * uL[i * 3]) * f.eScale;
-  const y = (f.rhoScale * uG[i * 3 + 1] + f.lambda * uL[i * 3 + 1]) * f.eScale;
-  const z = (f.rhoScale * uG[i * 3 + 2] + f.lambda * uL[i * 3 + 2]) * f.eScale;
-  return Math.hypot(x, y, z);
+/** Combined displacement vector at point i into out[0..2]. */
+export function dispAt(uG: ArrayLike<number>, uL: ArrayLike<number>, i: number, f: Factors, out: Float64Array): Float64Array {
+  const o = i * 3;
+  for (let k = 0; k < 3; k++) out[k] = (f.rhoScale * uG[o + k] + f.lambda * uL[o + k]) * f.eScale;
+  return out;
 }
 
 export function nodePosition(d: ResultData, n: number): Vec3 {
@@ -106,56 +153,161 @@ export function nodePosition(d: ResultData, n: number): Vec3 {
   return [origin[0] + i * h, origin[1] + j * h, origin[2] + k * h];
 }
 
-export function evaluateScenario(d: ResultData, sc: Scenario): Evaluation {
-  const f = factors(d, sc);
-  const allowable = allowableStress(sc.material);
-  const { q, candidate } = d.nodes;
-  const nNodes = candidate.length;
-  let maxStress = 0, weak = -1;
-  for (let n = 0; n < nNodes; n++) {
-    if (!candidate[n]) continue;
-    const v = vmFromQ(q, n, f);
-    if (v > maxStress) { maxStress = v; weak = n; }
+/** Smallest root ≥ lo and < hi of a x² + b x + c (c = value at 0), or Infinity. */
+function firstRoot(a: number, b: number, c: number, lo: number, hi: number): number {
+  const at = (x: number) => (a * x + b) * x + c;
+  if (at(lo) >= 0) return lo;
+  let roots: number[];
+  if (Math.abs(a) < 1e-300) roots = Math.abs(b) > 0 ? [-c / b] : [];
+  else {
+    const disc = b * b - 4 * a * c;
+    if (disc < 0) return Infinity;
+    const s = Math.sqrt(disc);
+    roots = [(-b - s) / (2 * a), (-b + s) / (2 * a)].sort((x, y) => x - y);
   }
-  // failure load factor: smallest μ >= 0 with vm(ρs σG + μ σL) = allowable
-  let holdsKg: number | null = null;
+  for (const r of roots) if (r >= lo && r < hi) return r;
+  return Infinity;
+}
+
+/**
+ * Smallest μ ≥ 0 with layer stress √(max(σn,0)² + τ²) = S for σ = σ0 + μ σ1.
+ * σn and τ-vector are linear in μ: σn = a0 + μ a1, t = t0 + μ t1.
+ */
+function layerFailureFactor(s0: Float64Array, s1: Float64Array, b: Vec3, S: number): number {
+  const tr = (s: Float64Array): Vec3 => [
+    s[0] * b[0] + s[3] * b[1] + s[5] * b[2],
+    s[3] * b[0] + s[1] * b[1] + s[4] * b[2],
+    s[5] * b[0] + s[4] * b[1] + s[2] * b[2],
+  ];
+  const T0 = tr(s0), T1 = tr(s1);
+  const a0 = T0[0] * b[0] + T0[1] * b[1] + T0[2] * b[2];
+  const a1 = T1[0] * b[0] + T1[1] * b[1] + T1[2] * b[2];
+  const t0 = [T0[0] - a0 * b[0], T0[1] - a0 * b[1], T0[2] - a0 * b[2]];
+  const t1 = [T1[0] - a1 * b[0], T1[1] - a1 * b[1], T1[2] - a1 * b[2]];
+  // shear part: |t0 + μ t1|² - S²
+  const qa = t1[0] * t1[0] + t1[1] * t1[1] + t1[2] * t1[2];
+  const qb = 2 * (t0[0] * t1[0] + t0[1] * t1[1] + t0[2] * t1[2]);
+  const qc = t0[0] * t0[0] + t0[1] * t0[1] + t0[2] * t0[2] - S * S;
+  // with tension across the layers add (a0 + μ a1)²
+  const na = qa + a1 * a1, nb = qb + 2 * a0 * a1, nc = qc + a0 * a0;
+  // intervals where σn ≥ 0 / < 0
+  const brk = a1 !== 0 ? -a0 / a1 : Infinity;
+  const segs: [number, number][] = brk > 0 && Number.isFinite(brk) ? [[0, brk], [brk, Infinity]] : [[0, Infinity]];
+  for (const [lo, hi] of segs) {
+    const mid = Number.isFinite(hi) ? (lo + hi) / 2 : lo + 1;
+    const tension = a0 + mid * a1 >= 0;
+    const r = tension ? firstRoot(na, nb, nc, lo, hi) : firstRoot(qa, qb, qc, lo, hi);
+    if (Number.isFinite(r)) return r;
+  }
+  return Infinity;
+}
+
+function evaluateCase(d: ResultData, sc: Scenario, ci: number): Evaluation {
+  const f = factors(d, { ...sc, caseIndex: ci });
+  const info = d.base.cases[ci];
+  const allowable = allowableStress(sc.material);
+  const b = sc.printDir ?? null;
+  const lAllow = b ? layerAllowable(sc.material) : null;
+  const { candidate, sG, uG } = d.nodes;
+  const { sL, uL } = d.nodes.cases[ci];
+  const nNodes = candidate.length;
+  const s = new Float64Array(6), s0 = new Float64Array(6), s1 = new Float64Array(6), u = new Float64Array(3);
+  let maxStress = 0, maxLayer = 0, maxUtil = 0, weak = -1, governing: 'vm' | 'layer' = 'vm';
+  let maxDisplacement = 0;
+  for (let n = 0; n < nNodes; n++) {
+    dispAt(uG, uL, n, f, u);
+    const dm = Math.hypot(u[0], u[1], u[2]);
+    if (dm > maxDisplacement) maxDisplacement = dm;
+    if (!candidate[n]) continue;
+    stressAt(sG, sL, n, f, s);
+    const vm = vonMises6(s);
+    if (vm > maxStress) maxStress = vm;
+    let util = vm / allowable, gov: 'vm' | 'layer' = 'vm';
+    if (b && lAllow) {
+      const { sn, tau } = layerStress(s, 0, b);
+      const le = Math.sqrt(Math.max(sn, 0) ** 2 + tau * tau);
+      if (le > maxLayer) maxLayer = le;
+      if (le / lAllow > util) { util = le / lAllow; gov = 'layer'; }
+    }
+    if (util > maxUtil) { maxUtil = util; weak = n; governing = gov; }
+  }
+
+  // failure load factor μ: smallest μ ≥ 0 with utilisation(ρs σG + μ σc) = 1
+  let holdsFactor: number | null = null;
   let failsUnderOwnWeight = false;
-  const a2 = allowable * allowable;
-  if (d.base.totalKg > 0) {
+  if (info.hasLoad) {
     let best = Infinity;
-    for (let n = 0; n < nNodes; n++) {
+    const a2 = allowable * allowable;
+    for (let n = 0; n < nNodes && best > 0; n++) {
       if (!candidate[n]) continue;
-      const A = q[n * 3 + 2], B = 2 * f.rhoScale * q[n * 3 + 1], C = f.rhoScale * f.rhoScale * q[n * 3];
-      if (C >= a2) { best = 0; break; }
-      if (A <= 0) continue;
-      const mu = (-B + Math.sqrt(B * B - 4 * A * (C - a2))) / (2 * A);
+      for (let k = 0; k < 6; k++) { s0[k] = f.rhoScale * sG[n * 6 + k]; s1[k] = sL[n * 6 + k]; }
+      // von Mises: A μ² + B μ + C = allow²
+      const vmA = quad(s1, s1), vmB = 2 * quad(s0, s1), vmC = quad(s0, s0) - a2;
+      let mu = firstRoot(vmA, vmB, vmC, 0, Infinity);
+      if (b && lAllow) mu = Math.min(mu, layerFailureFactor(s0, s1, b, lAllow));
       if (mu < best) best = mu;
     }
-    holdsKg = best * d.base.totalKg;
-    failsUnderOwnWeight = best === 0;
-  } else if (maxStress >= allowable && f.rhoScale > 0) {
+    holdsFactor = best;
+    failsUnderOwnWeight = best === 0 && f.rhoScale > 0;
+  } else if (maxUtil >= 1 && f.rhoScale > 0) {
     failsUnderOwnWeight = true;
   }
-  let maxDisplacement = 0;
-  for (let n = 0; n < nNodes; n++) maxDisplacement = Math.max(maxDisplacement, dispFrom(d.nodes.uG, d.nodes.uL, n, f));
-  const safetyFactor = maxStress > 0 ? allowable / maxStress : Infinity;
+  const safetyFactor = maxUtil > 0 ? 1 / maxUtil : Infinity;
+
+  let stiffness: Stiffness = null;
+  if (info.hasLoad && info.compliance > 0) {
+    const C = info.compliance * f.eScale; // compliance scales with 1/E (eScale = E0/E)
+    if (info.torqueNmm === 0 && info.forceN > 0) stiffness = { kind: 'force', NPerMm: (info.forceN * info.forceN) / C };
+    else if (info.forceN === 0 && info.torqueNmm > 0)
+      stiffness = { kind: 'torque', NmPerDeg: ((info.torqueNmm * info.torqueNmm) / C / 1000) * (Math.PI / 180) };
+  }
   return {
+    caseIndex: ci,
+    factor: f.lambda,
     allowable,
+    layerAllowable: lAllow,
     maxStress,
+    maxLayerStress: b ? maxLayer : null,
     safetyFactor,
+    governing,
     rating: rate(safetyFactor, sc.limits),
-    holdsKg,
+    holdsKg: holdsFactor !== null && info.totalKg > 0 ? holdsFactor * info.totalKg : null,
+    holdsFactor,
     failsUnderOwnWeight,
     weakPoint: weak >= 0 ? nodePosition(d, weak) : null,
     maxDisplacement,
     massG: (sc.material.density * d.base.volume) / 1000,
+    stiffness,
   };
+}
+
+function quad(a: Float64Array, b: Float64Array): number {
+  return (
+    0.5 * ((a[0] - a[1]) * (b[0] - b[1]) + (a[1] - a[2]) * (b[1] - b[2]) + (a[2] - a[0]) * (b[2] - b[0])) +
+    3 * (a[3] * b[3] + a[4] * b[4] + a[5] * b[5])
+  );
+}
+
+/** Evaluate one load case, or the envelope (worst case) of all cases. */
+export function evaluateScenario(d: ResultData, sc: Scenario): Evaluation {
+  if (sc.caseIndex !== 'envelope') return evaluateCase(d, sc, caseOf(d, sc.caseIndex));
+  const all = d.base.cases.map((_, c) => evaluateCase(d, sc, c));
+  let worst = all[0];
+  for (const ev of all) if (ev.safetyFactor < worst.safetyFactor) worst = ev;
+  return { ...worst, maxDisplacement: Math.max(...all.map((e) => e.maxDisplacement)), maxStress: Math.max(...all.map((e) => e.maxStress)) };
 }
 
 export interface MaterialRow extends Evaluation {
   material: Material;
 }
 
-export function compareMaterials(d: ResultData, materials: Material[], kg: number, limits: Limits): MaterialRow[] {
-  return materials.map((material) => ({ material, ...evaluateScenario(d, { kg, material, limits }) }));
+export function compareMaterials(d: ResultData, materials: Material[], sc: Omit<Scenario, 'material'>): MaterialRow[] {
+  return materials.map((material) => ({ material, ...evaluateScenario(d, { ...sc, material }) }));
+}
+
+/** Support forces (force of the part on each support, N) for a scenario (independent of E). */
+export function reactionsFor(d: ResultData, sc: Scenario): Vec3[] {
+  const ci = caseOf(d, sc.caseIndex);
+  const f = factors(d, { ...sc, caseIndex: ci });
+  return d.reactions.map((r) => [0, 1, 2].map((k) => f.rhoScale * r.G[k] + f.lambda * (r.L[ci]?.[k] ?? 0)) as Vec3);
 }

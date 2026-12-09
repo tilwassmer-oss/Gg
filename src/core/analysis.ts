@@ -2,13 +2,14 @@
  * Full analysis pipeline: mesh + boundary conditions + material -> safety assessment.
  * Units: mm, N, MPa, t/mm³.
  */
-import { gridNodeIndex, surfaceNodeWeights } from './bc';
-import { vmBilinear, DEFAULT_LIMITS, type Limits, type Rating } from './evaluate';
-import { evaluateScenario, type ResultData } from './whatif';
-import { buildHierarchy, buildLevel, setPenalty, solvePCG, type Level } from './fem';
+import { gridNodeIndex } from './bc';
+import { DEFAULT_LIMITS, type Limits, type Rating } from './evaluate';
+import { evaluateScenario, RESULT_VERSION, type CaseFields, type CaseInfo, type ResultData } from './whatif';
+import { buildHierarchy, buildLevel, elasticForce, setPenalty, solvePCG, type Level } from './fem';
+import { distributeLoad, loadIsActive, loadMagnitude, type LoadInput } from './loads';
 import { mapSupport, PENALTY_ALPHA, rigidRank, type SupportInput } from './supports';
 import { buildHex8, type Hex8 } from './hex8';
-import { densityToTonPerMm3, G_MM_S2, G_N_PER_KG, type Material } from './materials';
+import { densityToTonPerMm3, G_MM_S2, type Material } from './materials';
 import { meshBBox, meshVolume, subdivideForDisplay, type TriMesh, type Vec3 } from './mesh';
 import { countSolid, voxelize, voxelSizeForTarget, type VoxelGrid } from './voxelize';
 
@@ -17,19 +18,18 @@ export type Mode = 'fast' | 'accurate';
 /** Target number of solid voxels per mode. */
 export const MODE_TARGET: Record<Mode, number> = { fast: 25_000, accurate: 200_000 };
 
-export interface LoadInput {
-  triangles: number[];
-  kg: number;
-  /** direction (normalised internally); default gravity (0,0,-1) */
-  dir?: Vec3;
-}
+export type { LoadInput } from './loads';
 
 export interface AnalysisInput {
   mesh: TriMesh;
   material: Material;
   mode?: Mode;
-  /** explicit voxel size in mm (overrides mode) */
+  /** target number of voxels (overrides mode) */
+  targetVoxels?: number;
+  /** explicit voxel size in mm (overrides mode and targetVoxels) */
   voxelSize?: number;
+  /** names of the load cases (LoadInput.case indexes into it); default one case */
+  caseNames?: string[];
   /** shorthand: triangles of a 'fixed' support */
   fixed?: number[];
   supports?: SupportInput[];
@@ -296,11 +296,12 @@ export function runAnalysis(inp: AnalysisInput, progress: ProgressFn = () => {})
     ...(inp.supports ?? []).filter((s) => s.triangles.length > 0),
   ];
   if (supports.length === 0) throw new AnalysisError('noFixed');
-  const totalKg = inp.loads.reduce((s, l) => s + Math.max(0, l.kg), 0);
-  if (totalKg <= 0 && !inp.selfWeight) throw new AnalysisError('noLoad');
+  const activeLoads = inp.loads.filter(loadIsActive);
+  if (activeLoads.length === 0 && !inp.selfWeight) throw new AnalysisError('noLoad');
+  const nCases = Math.max(1, inp.caseNames?.length ?? 0, ...activeLoads.map((l) => (l.case ?? 0) + 1));
 
   progress('voxelize', 0);
-  const h = inp.voxelSize ?? voxelSizeForTarget(volume, MODE_TARGET[inp.mode ?? 'fast'], meshBBox(mesh));
+  const h = inp.voxelSize ?? voxelSizeForTarget(volume, inp.targetVoxels ?? MODE_TARGET[inp.mode ?? 'fast'], meshBBox(mesh));
   const grid = voxelize(mesh, h);
   const nSolid0 = countSolid(grid);
   if (nSolid0 === 0) throw new AnalysisError('empty');
@@ -318,13 +319,24 @@ export function runAnalysis(inp: AnalysisInput, progress: ProgressFn = () => {})
   if (L0.nEl === 0) throw new AnalysisError('fixedNotOnPart');
   const penalty = new Map<number, Float64Array>();
   const constraintDirs = new Map<number, Vec3[]>(); // node -> directions, for the rank check
-  for (const ms of mapped) {
+  // bookkeeping for the support forces: owner of each fixed DOF, penalty blocks per support
+  const fixedOwner = new Int32Array(L0.nNodes * 3).fill(-1);
+  const supportPenalty: Map<number, Float64Array>[] = mapped.map(() => new Map());
+  const AXES: Vec3[] = [[1, 0, 0], [0, 1, 0], [0, 0, 1]];
+  mapped.forEach((ms, si) => {
+    const axes = supports[si].axes ?? [true, true, true];
     for (const [gn, w] of ms.weights) {
       const n = L0.gridToNode[gn];
       if (n < 0) continue;
       if (ms.type === 'fixed') {
-        L0.fixed.fill(1, n * 3, n * 3 + 3);
-        constraintDirs.set(n, [[1, 0, 0], [0, 1, 0], [0, 0, 1]]);
+        const dl: Vec3[] = [];
+        for (let d = 0; d < 3; d++) {
+          if (!axes[d]) continue;
+          L0.fixed[n * 3 + d] = 1;
+          if (fixedOwner[n * 3 + d] < 0) fixedOwner[n * 3 + d] = si;
+          dl.push(AXES[d]);
+        }
+        if (dl.length) constraintDirs.set(n, [...(constraintDirs.get(n) ?? []), ...dl]);
         continue;
       }
       const dl = ms.dirs.get(gn);
@@ -332,14 +344,17 @@ export function runAnalysis(inp: AnalysisInput, progress: ProgressFn = () => {})
       const k = ((inp.penaltyAlpha ?? PENALTY_ALPHA) * E * w) / h;
       let blk = penalty.get(n);
       if (!blk) penalty.set(n, (blk = new Float64Array(6)));
+      let own = supportPenalty[si].get(n);
+      if (!own) supportPenalty[si].set(n, (own = new Float64Array(6)));
       for (const d of dl) {
-        blk[0] += k * d[0] * d[0]; blk[1] += k * d[1] * d[1]; blk[2] += k * d[2] * d[2];
-        blk[3] += k * d[0] * d[1]; blk[4] += k * d[1] * d[2]; blk[5] += k * d[2] * d[0];
+        for (const b of [blk, own]) {
+          b[0] += k * d[0] * d[0]; b[1] += k * d[1] * d[1]; b[2] += k * d[2] * d[2];
+          b[3] += k * d[0] * d[1]; b[4] += k * d[1] * d[2]; b[5] += k * d[2] * d[0];
+        }
       }
-      const cl = constraintDirs.get(n) ?? [];
-      constraintDirs.set(n, [...cl, ...dl]);
+      constraintDirs.set(n, [...(constraintDirs.get(n) ?? []), ...dl]);
     }
-  }
+  });
   setPenalty(L0, penalty);
   // every connected component must be held against all 6 rigid body motions
   {
@@ -364,26 +379,30 @@ export function runAnalysis(inp: AnalysisInput, progress: ProgressFn = () => {})
   for (const gn of supportNodes) fixedW.set(gn, 1);
   const nDof = L0.nNodes * 3;
 
-  // User loads
-  const fL = new Float64Array(nDof);
+  // User loads, one force vector per load case
+  const fCases = Array.from({ length: nCases }, () => new Float64Array(nDof));
+  const caseInfo: CaseInfo[] = Array.from({ length: nCases }, (_, c) => ({
+    name: inp.caseNames?.[c] ?? `${c + 1}`, totalKg: 0, forceN: 0, torqueNmm: 0, hasLoad: false, compliance: 0,
+  }));
   const loadGridNodes: number[] = [];
-  for (const ld of inp.loads) {
-    if (!(ld.kg > 0) || ld.triangles.length === 0) continue;
-    const w = surfaceNodeWeights(grid, mesh, ld.triangles);
-    let wsum = 0;
-    for (const [gn, wt] of w) if (L0.gridToNode[gn] >= 0) wsum += wt;
-    if (wsum === 0) {
+  const gravityDir = normalize(inp.gravity ?? [0, 0, -1]);
+  for (const ld of activeLoads) {
+    const nodalF = distributeLoad(grid, mesh, ld, (gn) => L0.gridToNode[gn] >= 0, gravityDir);
+    if (!nodalF) {
       warnings.push('loadOnRemoved');
       continue;
     }
-    const F = ld.kg * G_N_PER_KG;
-    const dir = normalize(ld.dir ?? inp.gravity ?? [0, 0, -1]);
-    for (const [gn, wt] of w) {
+    const c = ld.case ?? 0;
+    const f = fCases[c];
+    for (const [gn, fv] of nodalF) {
       const n = L0.gridToNode[gn];
-      if (n < 0) continue;
       loadGridNodes.push(gn);
-      for (let d = 0; d < 3; d++) fL[n * 3 + d] += (F * wt * dir[d]) / wsum;
+      for (let d = 0; d < 3; d++) f[n * 3 + d] += fv[d];
     }
+    const mag = loadMagnitude(ld);
+    caseInfo[c].forceN += mag.forceN;
+    caseInfo[c].torqueNmm += mag.torqueNmm;
+    if (ld.kind !== 'torque') caseInfo[c].totalKg += Math.max(0, ld.kg);
   }
   // Self weight (mass normalised to the exact mesh volume)
   const rho = densityToTonPerMm3(material.density);
@@ -414,20 +433,57 @@ export function runAnalysis(inp: AnalysisInput, progress: ProgressFn = () => {})
     if (!r.converged) warnings.push('notConverged');
     return r.u;
   };
-  let hasUserLoad = false;
-  for (let i = 0; i < nDof; i++) if (fL[i] !== 0) { hasUserLoad = true; break; }
-  const uL = hasUserLoad ? solve(fL, 'solveLoad') : null;
+  const uCases: (Float64Array | null)[] = fCases.map((f, c) => {
+    let any = false;
+    for (let i = 0; i < nDof; i++) if (f[i] !== 0) { any = true; break; }
+    caseInfo[c].hasLoad = any;
+    if (!any) return null;
+    const u = solve(f, 'solveLoad');
+    let C = 0;
+    for (let i = 0; i < nDof; i++) C += f[i] * u[i];
+    caseInfo[c].compliance = C;
+    return u;
+  });
   const uG = fG ? solve(fG, 'solveWeight') : null;
+
+  // Force of the part on each support: fixed DOFs f − K_el u − S u, penalty supports S_s u
+  const reactionOf = (f: Float64Array, uu: Float64Array): Vec3[] => {
+    const R: Vec3[] = supports.map(() => [0, 0, 0]);
+    const y = new Float64Array(nDof);
+    elasticForce(L0, uu, y);
+    for (const [n, blk] of penalty) {
+      const ux = uu[n * 3], uy = uu[n * 3 + 1], uz = uu[n * 3 + 2];
+      y[n * 3] += blk[0] * ux + blk[3] * uy + blk[5] * uz;
+      y[n * 3 + 1] += blk[3] * ux + blk[1] * uy + blk[4] * uz;
+      y[n * 3 + 2] += blk[5] * ux + blk[4] * uy + blk[2] * uz;
+    }
+    for (let i = 0; i < nDof; i++) if (fixedOwner[i] >= 0) R[fixedOwner[i]][i % 3] += f[i] - y[i];
+    supportPenalty.forEach((m, si) => {
+      for (const [n, b] of m) {
+        const ux = uu[n * 3], uy = uu[n * 3 + 1], uz = uu[n * 3 + 2];
+        R[si][0] += b[0] * ux + b[3] * uy + b[5] * uz;
+        R[si][1] += b[3] * ux + b[1] * uy + b[4] * uz;
+        R[si][2] += b[5] * ux + b[4] * uy + b[2] * uz;
+      }
+    });
+    return R;
+  };
+  const zero3 = (): Vec3[] => supports.map(() => [0, 0, 0]);
+  const RG = fG && uG ? reactionOf(fG, uG) : zero3();
+  const RL = uCases.map((u, c) => (u ? reactionOf(fCases[c], u) : zero3()));
+  const reactions = supports.map((_, si) => ({ G: RG[si], L: RL.map((r) => r[si]) }));
 
   progress('post', 0);
   const passes = inp.smoothPasses ?? SMOOTH_PASSES;
-  const sL = uL ? smoothNodal(L0, grid, occ, nodalStress(L0, hex, E, uL), passes) : null;
-  const sG = uG ? smoothNodal(L0, grid, occ, nodalStress(L0, hex, E, uG), passes) : null;
+  const stressOf = (uu: Float64Array) => smoothNodal(L0, grid, occ, nodalStress(L0, hex, E, uu), passes);
+  const sCases = uCases.map((u) => (u ? stressOf(u) : null));
+  const sG = uG ? stressOf(uG) : null;
+  // combined field of case 1 (+ self weight), used by the tests
   const u = new Float64Array(nDof);
-  if (uL) for (let i = 0; i < nDof; i++) u[i] += uL[i];
+  if (uCases[0]) for (let i = 0; i < nDof; i++) u[i] += uCases[0][i];
   if (uG) for (let i = 0; i < nDof; i++) u[i] += uG[i];
   const s = new Float64Array(L0.nNodes * 6);
-  if (sL) for (let i = 0; i < s.length; i++) s[i] += sL[i];
+  if (sCases[0]) for (let i = 0; i < s.length; i++) s[i] += sCases[0][i];
   if (sG) for (let i = 0; i < s.length; i++) s[i] += sG[i];
 
   // Candidate nodes for evaluation: exclude singular spots next to clamps and load patches
@@ -454,22 +510,16 @@ export function runAnalysis(inp: AnalysisInput, progress: ProgressFn = () => {})
   if (nCand === 0) candidate.fill(1);
 
   const coords = nodeCoords(L0, grid);
-  // per-node quadratic coefficients of von Mises² (see whatif.ts)
-  const q = new Float64Array(L0.nNodes * 3);
-  for (let n = 0; n < L0.nNodes; n++) {
-    const o = n * 6;
-    if (sG) q[n * 3] = vmBilinear(sG, o, sG, o);
-    if (sG && sL) q[n * 3 + 1] = vmBilinear(sG, o, sL, o);
-    if (sL) q[n * 3 + 2] = vmBilinear(sL, o, sL, o);
-  }
-  const uGf = uG ? Float32Array.from(uG) : new Float32Array(nDof);
-  const uLf = uL ? Float32Array.from(uL) : new Float32Array(nDof);
+  const f32 = (a: Float64Array | null, len: number) => (a ? Float32Array.from(a) : new Float32Array(len));
+  const nodeSG = f32(sG, L0.nNodes * 6), nodeUG = f32(uG, nDof);
+  const nodeCases: CaseFields[] = uCases.map((uc, c) => ({ sL: f32(sCases[c], L0.nNodes * 6), uL: f32(uc, nDof) }));
   const disp = subdivideForDisplay(mesh, Math.max(1.5 * h, 1e-9));
-  const [dq, duG, duL] = sampleAtPoints(disp.positions, grid, L0, [
-    { data: q, comps: 3 },
-    { data: uGf, comps: 3 },
-    { data: uLf, comps: 3 },
+  const sampled = sampleAtPoints(disp.positions, grid, L0, [
+    { data: nodeSG, comps: 6 },
+    { data: nodeUG, comps: 3 },
+    ...nodeCases.flatMap((c) => [{ data: c.sL, comps: 6 }, { data: c.uL, comps: 3 }]),
   ]);
+  const dispCases: CaseFields[] = nodeCases.map((_, c) => ({ sL: sampled[2 + 2 * c], uL: sampled[3 + 2 * c] }));
   // Thin-wall heuristic: share of voxels with fewer than 2 solid voxels in some axis direction
   let thin = 0;
   const { nx, ny } = grid;
@@ -484,17 +534,18 @@ export function runAnalysis(inp: AnalysisInput, progress: ProgressFn = () => {})
   if (thin > 0.05 * L0.nEl) warnings.push('thinWalls');
 
   const data: ResultData = {
-    version: 1,
+    version: RESULT_VERSION,
     base: {
-      E, nu: material.nu, density: material.density, totalKg: hasUserLoad ? totalKg : 0, selfWeight: !!uG,
+      E, nu: material.nu, density: material.density, selfWeight: !!uG,
       volume, voxelSize: h, voxels: L0.nEl, dofs: nDof, iterations,
-      seconds: (performance.now() - t0) / 1000, warnings: [...new Set(warnings)],
+      seconds: (performance.now() - t0) / 1000, warnings: [...new Set(warnings)], cases: caseInfo,
     },
     grid: { nx: grid.nx, ny: grid.ny, nz: grid.nz, h, origin: grid.origin, occ },
-    nodes: { grid: L0.nodeGrid, q, uG: uGf, uL: uLf, candidate },
-    display: { positions: disp.positions, indices: disp.indices, q: dq, uG: duG, uL: duL },
+    nodes: { grid: L0.nodeGrid, candidate, sG: nodeSG, uG: nodeUG, cases: nodeCases },
+    display: { positions: disp.positions, indices: disp.indices, sG: sampled[0], uG: sampled[1], cases: dispCases },
+    reactions,
   };
-  const ev = evaluateScenario(data, { kg: data.base.totalKg, material, limits });
+  const ev = evaluateScenario(data, { material, limits, caseIndex: 0, factor: 1 });
   progress('post', 1);
   return {
     voxelSize: h,

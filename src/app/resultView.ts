@@ -1,9 +1,67 @@
-/** Colours, deformed shape and section planes of a result, for the current "what if" scenario. */
+/** Fields, colours, deformed shape, section planes and probes of a result for the current scenario. */
 import type { Limits } from '../core/evaluate';
-import { dispFrom, vmFromQ, type Factors, type ResultData } from '../core/whatif';
+import type { Vec3 } from '../core/mesh';
+import { layerEquivalent, principal3, vonMises6 } from '../core/tensor';
+import { dispAt, stressAt, type Factors, type ResultData } from '../core/whatif';
 
-export type ViewMode = 'stress' | 'disp' | 'safety';
+export type Field =
+  | 'vm' | 's1' | 's3' | 'sx' | 'sy' | 'sz' | 'strain' | 'layer'
+  | 'disp' | 'ux' | 'uy' | 'uz'
+  | 'safety';
 export type Axis = 0 | 1 | 2;
+
+/** Fields offered in essential mode. */
+export const BASIC_FIELDS: Field[] = ['vm', 'disp', 'safety'];
+export const ADVANCED_FIELDS: Field[] = ['vm', 's1', 's3', 'sx', 'sy', 'sz', 'strain', 'layer', 'disp', 'ux', 'uy', 'uz', 'safety'];
+
+/** Signed fields get a symmetric, diverging colour scale. */
+export const SIGNED: Record<Field, boolean> = {
+  vm: false, s1: true, s3: true, sx: true, sy: true, sz: true, strain: true, layer: false,
+  disp: false, ux: true, uy: true, uz: true, safety: false,
+};
+export const UNIT: Record<Field, string> = {
+  vm: 'MPa', s1: 'MPa', s3: 'MPa', sx: 'MPa', sy: 'MPa', sz: 'MPa', strain: '%', layer: 'MPa',
+  disp: 'mm', ux: 'mm', uy: 'mm', uz: 'mm', safety: '',
+};
+
+export interface FieldContext {
+  E: number;
+  nu: number;
+  allowable: number;
+  layerAllowable: number | null;
+  printDir: Vec3 | null;
+}
+
+/** Scalar value of a field from stress tensor s (6) and displacement u (3). */
+export function fieldValue(field: Field, s: Float64Array, u: Float64Array, c: FieldContext): number {
+  switch (field) {
+    case 'vm': return vonMises6(s);
+    case 's1': return principal3(s)[0];
+    case 's3': return principal3(s)[2];
+    case 'sx': return s[0];
+    case 'sy': return s[1];
+    case 'sz': return s[2];
+    case 'strain': {
+      // max principal strain in %
+      const tr = s[0] + s[1] + s[2];
+      const a = (1 + c.nu) / c.E, b = (c.nu / c.E) * tr;
+      const e = [a * s[0] - b, a * s[1] - b, a * s[2] - b, a * s[3], a * s[4], a * s[5]];
+      return principal3(e)[0] * 100;
+    }
+    case 'layer': return c.printDir ? layerEquivalent(s, 0, c.printDir) : 0;
+    case 'disp': return Math.hypot(u[0], u[1], u[2]);
+    case 'ux': return u[0];
+    case 'uy': return u[1];
+    case 'uz': return u[2];
+    case 'safety': return localSafety(s, c);
+  }
+}
+
+export function localSafety(s: Float64Array, c: FieldContext): number {
+  let util = vonMises6(s) / c.allowable;
+  if (c.printDir && c.layerAllowable) util = Math.max(util, layerEquivalent(s, 0, c.printDir) / c.layerAllowable);
+  return util > 0 ? 1 / util : Infinity;
+}
 
 type RGB = [number, number, number];
 const STOPS: [number, RGB][] = [
@@ -13,54 +71,98 @@ const STOPS: [number, RGB][] = [
   [0.75, [0.98, 0.8, 0.1]],
   [1.0, [0.86, 0.15, 0.15]],
 ];
+const DIVERGING: [number, RGB][] = [
+  [0.0, [0.15, 0.3, 0.8]],
+  [0.5, [0.93, 0.93, 0.93]],
+  [1.0, [0.85, 0.15, 0.15]],
+];
 export const SAFETY_RGB: Record<'green' | 'yellow' | 'red', RGB> = {
   green: [0.18, 0.62, 0.27],
   yellow: [0.94, 0.71, 0.0],
   red: [0.88, 0.19, 0.19],
 };
+const GREY: RGB = [0.78, 0.8, 0.83];
 
-export function ramp(t: number, out: Float32Array, o: number): void {
+function interp(stops: [number, RGB][], t: number, out: Float32Array, o: number): void {
   const x = t > 0 ? (t < 1 ? t : 1) : 0;
-  for (let i = 1; i < STOPS.length; i++) {
-    if (x <= STOPS[i][0]) {
-      const [a, ca] = STOPS[i - 1], [b, cb] = STOPS[i];
+  for (let i = 1; i < stops.length; i++) {
+    if (x <= stops[i][0]) {
+      const [a, ca] = stops[i - 1], [b, cb] = stops[i];
       const f = (x - a) / (b - a);
-      out[o] = ca[0] + f * (cb[0] - ca[0]);
-      out[o + 1] = ca[1] + f * (cb[1] - ca[1]);
-      out[o + 2] = ca[2] + f * (cb[2] - ca[2]);
+      for (let k = 0; k < 3; k++) out[o + k] = ca[k] + f * (cb[k] - ca[k]);
       return;
     }
   }
 }
 
 export interface ColorScale {
-  mode: ViewMode;
-  /** upper end of the colour scale (MPa or mm) */
+  field: Field;
+  min: number;
   max: number;
-  allowable: number;
   limits: Limits;
+  /** safety view: grey out everything with a local safety factor at or above this value */
+  sfBelow: number | null;
 }
 
-/** Colour for a vertex with von Mises `vm` and displacement magnitude `d`. */
-export function colorize(s: ColorScale, vm: number, d: number, out: Float32Array, o: number): void {
-  if (s.mode === 'stress') ramp(s.max > 0 ? vm / s.max : 0, out, o);
-  else if (s.mode === 'disp') ramp(s.max > 0 ? d / s.max : 0, out, o);
-  else {
-    const sf = vm > 0 ? s.allowable / vm : Infinity;
-    const c = sf >= s.limits.green ? SAFETY_RGB.green : sf >= s.limits.yellow ? SAFETY_RGB.yellow : SAFETY_RGB.red;
-    out[o] = c[0]; out[o + 1] = c[1]; out[o + 2] = c[2];
+export function colorize(sc: ColorScale, v: number, out: Float32Array, o: number): void {
+  if (sc.field === 'safety') {
+    if (sc.sfBelow !== null && v >= sc.sfBelow) { out.set(GREY, o); return; }
+    out.set(v >= sc.limits.green ? SAFETY_RGB.green : v >= sc.limits.yellow ? SAFETY_RGB.yellow : SAFETY_RGB.red, o);
+    return;
   }
+  const t = sc.max > sc.min ? (v - sc.min) / (sc.max - sc.min) : 0;
+  interp(SIGNED[sc.field] ? DIVERGING : STOPS, t, out, o);
+}
+
+export interface FieldSource {
+  sG: Float32Array;
+  uG: Float32Array;
+  sL: Float32Array;
+  uL: Float32Array;
+}
+
+export function nodeSource(d: ResultData, ci: number): FieldSource {
+  return { sG: d.nodes.sG, uG: d.nodes.uG, sL: d.nodes.cases[ci].sL, uL: d.nodes.cases[ci].uL };
+}
+export function displaySource(d: ResultData, ci: number): FieldSource {
+  return { sG: d.display.sG, uG: d.display.uG, sL: d.display.cases[ci].sL, uL: d.display.cases[ci].uL };
+}
+
+/** Automatic colour range: over evaluated nodes for stresses (robust), over all nodes for displacements. */
+export function autoRange(d: ResultData, ci: number, field: Field, f: Factors, c: FieldContext): [number, number] {
+  if (field === 'safety') return [0, 1];
+  const src = nodeSource(d, ci);
+  const isDisp = field === 'disp' || field === 'ux' || field === 'uy' || field === 'uz';
+  const s = new Float64Array(6), u = new Float64Array(3);
+  let lo = 0, hi = 0;
+  const n = d.nodes.candidate.length;
+  for (let i = 0; i < n; i++) {
+    if (!isDisp && !d.nodes.candidate[i]) continue;
+    stressAt(src.sG, src.sL, i, f, s);
+    dispAt(src.uG, src.uL, i, f, u);
+    const v = fieldValue(field, s, u, c);
+    if (v < lo) lo = v;
+    if (v > hi) hi = v;
+  }
+  if (SIGNED[field]) {
+    const m = Math.max(-lo, hi) || 1;
+    return [-m, m];
+  }
+  return [0, hi || 1];
 }
 
 /** Vertex colours and displacement vectors of the display surface. */
-export function surfaceView(d: ResultData, f: Factors, s: ColorScale): { colors: Float32Array; disp: Float32Array } {
-  const { q, uG, uL } = d.display;
-  const n = q.length / 3;
+export function surfaceView(d: ResultData, ci: number, f: Factors, c: FieldContext, sc: ColorScale): { colors: Float32Array; disp: Float32Array } {
+  const src = displaySource(d, ci);
+  const n = d.display.positions.length / 3;
   const colors = new Float32Array(n * 3);
   const disp = new Float32Array(n * 3);
+  const s = new Float64Array(6), u = new Float64Array(3);
   for (let i = 0; i < n; i++) {
-    for (let k = 0; k < 3; k++) disp[i * 3 + k] = (f.rhoScale * uG[i * 3 + k] + f.lambda * uL[i * 3 + k]) * f.eScale;
-    colorize(s, vmFromQ(q, i, f), Math.hypot(disp[i * 3], disp[i * 3 + 1], disp[i * 3 + 2]), colors, i * 3);
+    stressAt(src.sG, src.sL, i, f, s);
+    dispAt(src.uG, src.uL, i, f, u);
+    disp[i * 3] = u[0]; disp[i * 3 + 1] = u[1]; disp[i * 3 + 2] = u[2];
+    colorize(sc, fieldValue(sc.field, s, u, c), colors, i * 3);
   }
   return { colors, disp };
 }
@@ -84,42 +186,51 @@ export interface Section {
  * Cut through the voxel model perpendicular to `axis` at coordinate `at`: one quad per voxel that the
  * plane passes through, with node values interpolated linearly between the two voxel layers.
  */
-export function sectionView(d: ResultData, lookup: Int32Array, axis: Axis, at: number, f: Factors, s: ColorScale): Section {
+export function sectionView(
+  d: ResultData, lookup: Int32Array, axis: Axis, at: number, ci: number, f: Factors, c: FieldContext, sc: ColorScale,
+): Section {
   const { nx, ny, nz, h, origin, occ } = d.grid;
   const dims = [nx, ny, nz];
   const rel = (at - origin[axis]) / h;
-  let k = Math.floor(rel);
+  const k = Math.floor(rel);
   if (k < 0 || k >= dims[axis]) return { positions: new Float32Array(0), colors: new Float32Array(0) };
   const t = rel - k;
   const a1 = ((axis + 1) % 3) as Axis, a2 = ((axis + 2) % 3) as Axis;
   const gx = nx + 1, gy = ny + 1;
-  const gIdx = (c: number[]) => c[0] + gx * (c[1] + gy * c[2]);
+  const gIdx = (q: number[]) => q[0] + gx * (q[1] + gy * q[2]);
+  const src = nodeSource(d, ci);
+  const s0 = new Float64Array(6), s1 = new Float64Array(6), u0 = new Float64Array(3), u1 = new Float64Array(3);
+  const cache = new Map<number, number | null>();
+  const corner = (uu: number, vv: number): number | null => {
+    const key = uu + (dims[a1] + 1) * vv;
+    if (cache.has(key)) return cache.get(key)!;
+    const q = [0, 0, 0];
+    q[axis] = k; q[a1] = uu; q[a2] = vv;
+    const n0 = lookup[gIdx(q)];
+    q[axis] = k + 1;
+    const n1 = lookup[gIdx(q)];
+    let val: number | null = null;
+    if (n0 >= 0 && n1 >= 0) {
+      stressAt(src.sG, src.sL, n0, f, s0); stressAt(src.sG, src.sL, n1, f, s1);
+      dispAt(src.uG, src.uL, n0, f, u0); dispAt(src.uG, src.uL, n1, f, u1);
+      for (let i = 0; i < 6; i++) s0[i] = (1 - t) * s0[i] + t * s1[i];
+      for (let i = 0; i < 3; i++) u0[i] = (1 - t) * u0[i] + t * u1[i];
+      val = fieldValue(sc.field, s0, u0, c);
+    }
+    cache.set(key, val);
+    return val;
+  };
   const pos: number[] = [];
   const col: number[] = [];
   const tmp = new Float32Array(3);
-  const { q, uG, uL } = d.nodes;
-  // value at an in-plane grid point (u, v) = mix of the nodes at layer k and k+1
-  const corner = (u: number, v: number): { vm: number; dm: number } | null => {
-    const c = [0, 0, 0];
-    c[axis] = k; c[a1] = u; c[a2] = v;
-    const n0 = lookup[gIdx(c)];
-    c[axis] = k + 1;
-    const n1 = lookup[gIdx(c)];
-    if (n0 < 0 || n1 < 0) return null;
-    // interpolate stress tensor quadratic form approximately via vm, displacement via vectors
-    const vm = (1 - t) * vmFromQ(q, n0, f) + t * vmFromQ(q, n1, f);
-    const dm = (1 - t) * dispFrom(uG, uL, n0, f) + t * dispFrom(uG, uL, n1, f);
-    return { vm, dm };
-  };
-  const cell = (c: number[]) => occ[c[0] + nx * (c[1] + ny * c[2])];
   for (let v = 0; v < dims[a2]; v++)
     for (let u = 0; u < dims[a1]; u++) {
-      const c = [0, 0, 0];
-      c[axis] = k; c[a1] = u; c[a2] = v;
-      if (!cell(c)) continue;
+      const q = [0, 0, 0];
+      q[axis] = k; q[a1] = u; q[a2] = v;
+      if (!occ[q[0] + nx * (q[1] + ny * q[2])]) continue;
       const corners = [[u, v], [u + 1, v], [u + 1, v + 1], [u, v + 1]];
       const vals = corners.map(([cu, cv]) => corner(cu, cv));
-      if (vals.some((x) => !x)) continue;
+      if (vals.some((x) => x === null)) continue;
       const pts = corners.map(([cu, cv]) => {
         const p = [0, 0, 0];
         p[axis] = at; p[a1] = origin[a1] + cu * h; p[a2] = origin[a2] + cv * h;
@@ -127,7 +238,7 @@ export function sectionView(d: ResultData, lookup: Int32Array, axis: Axis, at: n
       });
       for (const i of [0, 1, 2, 0, 2, 3]) {
         pos.push(...pts[i]);
-        colorize(s, vals[i]!.vm, vals[i]!.dm, tmp, 0);
+        colorize(sc, vals[i]!, tmp, 0);
         col.push(tmp[0], tmp[1], tmp[2]);
       }
     }
@@ -138,4 +249,38 @@ export function sectionView(d: ResultData, lookup: Int32Array, axis: Axis, at: n
 export function axisRange(d: ResultData, axis: Axis): [number, number] {
   const n = [d.grid.nx, d.grid.ny, d.grid.nz][axis];
   return [d.grid.origin[axis], d.grid.origin[axis] + n * d.grid.h];
+}
+
+export interface Probe {
+  id: number;
+  /** display vertex indices and barycentric weights of the picked point */
+  verts: [number, number, number];
+  bary: [number, number, number];
+  pos: Vec3;
+}
+
+export interface ProbeValues {
+  vm: number;
+  s1: number;
+  s3: number;
+  disp: number;
+  layer: number | null;
+  sf: number;
+}
+
+export function probeValues(d: ResultData, ci: number, p: Probe, f: Factors, c: FieldContext): ProbeValues {
+  const src = displaySource(d, ci);
+  const s = new Float64Array(6), u = new Float64Array(3), ts = new Float64Array(6), tu = new Float64Array(3);
+  for (let k = 0; k < 3; k++) {
+    stressAt(src.sG, src.sL, p.verts[k], f, ts);
+    dispAt(src.uG, src.uL, p.verts[k], f, tu);
+    for (let i = 0; i < 6; i++) s[i] += p.bary[k] * ts[i];
+    for (let i = 0; i < 3; i++) u[i] += p.bary[k] * tu[i];
+  }
+  const pr = principal3(s);
+  return {
+    vm: vonMises6(s), s1: pr[0], s3: pr[2], disp: Math.hypot(u[0], u[1], u[2]),
+    layer: c.printDir ? layerEquivalent(s, 0, c.printDir) : null,
+    sf: localSafety(s, c),
+  };
 }

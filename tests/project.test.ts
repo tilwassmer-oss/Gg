@@ -33,7 +33,7 @@ describe('project file', () => {
     expect(q.mesh.indices).toEqual(m.indices);
     expect(q.supports).toEqual(p.supports);
     expect(q.loads).toEqual(p.loads);
-    expect(q.result!.data.display.q).toEqual(pub.data.display.q);
+    expect(q.result!.data.display.sG).toEqual(pub.data.display.sG);
     expect(q.result!.holdsKg).toBe(pub.holdsKg);
     const ev = evaluateScenario(q.result!.data, { kg: 2, material: DEFAULT_MATERIALS[0], limits: DEFAULT_LIMITS });
     expect(ev.maxStress).toBe(r.maxStress);

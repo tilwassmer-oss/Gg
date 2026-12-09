@@ -1,52 +1,108 @@
-/** Result screen: rating, "what if" load slider, material comparison, view modes and section plane. */
-import { useMemo } from 'preact/hooks';
+/** Result screen: rating, "what if" load slider, material comparison, advanced tabs, view toolbar. */
+import { useMemo, useState } from 'preact/hooks';
 import type { Limits } from '../core/evaluate';
 import type { Material } from '../core/materials';
-import { compareMaterials, type Evaluation } from '../core/whatif';
+import { G_N_PER_KG } from '../core/materials';
+import type { Vec3 } from '../core/mesh';
+import { compareMaterials, factors, reactionsFor, type CaseSel, type Evaluation, type Stiffness } from '../core/whatif';
 import { fmt, t, type Key } from '../i18n';
 import type { PublicResult } from '../worker/analysis.worker';
 import { Info } from './Info';
-import type { Axis, ViewMode } from './resultView';
+import {
+  ADVANCED_FIELDS, BASIC_FIELDS, SIGNED, UNIT, probeValues,
+  type Axis, type Field, type FieldContext, type Probe,
+} from './resultView';
+
+export type ForceUnit = 'kg' | 'N';
 
 export interface ViewState {
-  kg: number;
-  mode: ViewMode;
+  /** load factor of the selected case (1 = as computed) */
+  factor: number;
+  caseSel: CaseSel;
+  field: Field;
   deformed: boolean;
   section: { axis: Axis; at: number } | null;
+  /** manual colour range, null = automatic */
+  scale: { min: number; max: number } | null;
+  sfBelow: number | null;
+  probeMode: boolean;
 }
 
-const fmtKg = (kg: number) => fmt(kg, kg < 10 ? 2 : 1);
+export const initialView = (): ViewState => ({
+  factor: 1, caseSel: 0, field: 'vm', deformed: false, section: null, scale: null, sfBelow: null, probeMode: false,
+});
+
+export interface Convergence {
+  status: 'running' | 'done' | 'error';
+  fraction: number;
+  voxels?: number;
+  ev?: Evaluation;
+  message?: string;
+}
+
 const fmtSf = (sf: number) => (Number.isFinite(sf) ? fmt(sf, 2) : '∞');
-
-function sliderMax(res: PublicResult): number {
-  const kg0 = res.data.base.totalKg;
-  const holds = res.holdsKg;
-  const m = Math.max(2 * kg0, holds !== null && Number.isFinite(holds) ? 2 * holds : 0);
-  return m > 0 ? m : 1;
+export function fmtForce(kg: number, unit: ForceUnit): string {
+  if (unit === 'N') {
+    const n = kg * G_N_PER_KG;
+    return `${fmt(n, n < 100 ? 1 : 0)} N`;
+  }
+  return `${fmt(kg, kg < 10 ? 2 : 1)} kg`;
 }
+function fmtStiffness(k: Stiffness): string {
+  if (!k) return '–';
+  if (k.kind === 'force') return `${fmt(k.NPerMm, k.NPerMm < 10 ? 2 : 0)} N/mm`;
+  return `${fmt(k.NmPerDeg, k.NmPerDeg < 1 ? 3 : 2)} N·m/°`;
+}
+const pct = (a: number, b: number) => (b !== 0 && Number.isFinite(a) && Number.isFinite(b) ? `${a >= b ? '+' : ''}${fmt(((a - b) / b) * 100, 1)} %` : '–');
 
 export function ResultPanel(props: {
   result: PublicResult;
   ev: Evaluation;
   view: ViewState;
   onView: (v: ViewState) => void;
+  advanced: boolean;
+  unit: ForceUnit;
   material: Material;
   materials: Material[];
   limits: Limits;
+  printDir: Axis | null;
+  printVec: Vec3 | null;
+  onPrintDir: (a: Axis | null) => void;
+  supportNames: string[];
+  probes: Probe[];
+  onProbes: (p: Probe[]) => void;
+  fieldContext: FieldContext;
+  displayCase: number;
+  conv: Convergence | null;
+  onConvergence: () => void;
   onMaterial: (id: string) => void;
   onBack: () => void;
   onSave: () => void;
   onImage: () => void;
+  onCsv: () => void;
 }) {
-  const { result: res, ev, view } = props;
-  const kg0 = res.data.base.totalKg;
-  const rows = useMemo(
-    () => compareMaterials(res.data, props.materials, view.kg, props.limits),
-    [res, props.materials, view.kg, props.limits],
-  );
-  const max = sliderMax(res);
-  const step = Math.max(max / 400, 0.001);
-  const setKg = (kg: number) => props.onView({ ...view, kg: Math.max(0, kg) });
+  const { result: res, ev, view, advanced, unit } = props;
+  const d = res.data;
+  const cases = d.base.cases;
+  const sel = view.caseSel;
+  const caseInfo = cases[typeof sel === 'number' ? sel : ev.caseIndex];
+  // the slider shows kg/N for pure force cases, otherwise a factor in %
+  const inForce = sel !== 'envelope' && caseInfo.hasLoad && caseInfo.totalKg > 0 && caseInfo.torqueNmm === 0;
+  const anyLoad = cases.some((c) => c.hasLoad);
+  const [tab, setTab] = useState<'values' | 'probes' | 'reactions' | 'details'>('values');
+  const scen = { limits: props.limits, caseIndex: sel, factor: view.factor, printDir: props.printVec };
+  const rows = useMemo(() => compareMaterials(d, props.materials, scen), [res, props.materials, view.factor, sel, props.limits, props.printVec]);
+  const hf = ev.holdsFactor;
+  const maxF = Math.max(2, hf !== null && Number.isFinite(hf) ? 2 * hf : 0);
+  const setFactor = (f: number) => props.onView({ ...view, factor: Math.max(0, f) });
+  const total = inForce ? caseInfo.totalKg : 1;
+
+  const holdsText = () => {
+    if (hf === null) return null;
+    if (!Number.isFinite(hf)) return t('result.holdsInf');
+    if (ev.holdsKg !== null && inForce) return t('result.holdsForce', { v: fmtForce(ev.holdsKg, unit) });
+    return t('result.holdsFactor', { v: fmt(hf * 100, 0) });
+  };
 
   return (
     <div class="result-panel">
@@ -54,6 +110,16 @@ export function ResultPanel(props: {
         <button class="back" onClick={props.onBack}>← {t('result.back')}</button>
         <Info label={t('disclaimer.badge')} text={t('disclaimer')} class="badge-warn" align="right" />
       </div>
+
+      {cases.length > 1 && (
+        <div class="seg cases" role="group" aria-label={t('cases.title')}>
+          {cases.map((c, i) => (
+            <button class={sel === i ? 'on' : ''} onClick={() => props.onView({ ...view, caseSel: i })}>{t('cases.short', { n: c.name })}</button>
+          ))}
+          <button class={sel === 'envelope' ? 'on' : ''} onClick={() => props.onView({ ...view, caseSel: 'envelope' })}>{t('cases.envelope')}</button>
+          <Info text={t('cases.help')} align="right" />
+        </div>
+      )}
 
       <section class={`verdict ${ev.rating}`}>
         <div class="light">
@@ -69,63 +135,121 @@ export function ResultPanel(props: {
           </div>
         </div>
         {ev.failsUnderOwnWeight && <p class="error">{t('result.ownWeight')}</p>}
-        {ev.holdsKg !== null && !ev.failsUnderOwnWeight && (
-          <p class="holds">
-            {Number.isFinite(ev.holdsKg) ? t('result.holds', { kg: fmtKg(ev.holdsKg) }) : t('result.holdsInf')}{' '}
-            <Info text={t('result.holdsHelp')} />
-          </p>
+        {hf !== null && !ev.failsUnderOwnWeight && (
+          <p class="holds">{holdsText()} <Info text={t('result.holdsHelp')} /></p>
         )}
+        {sel === 'envelope' && <p class="muted">{t('cases.governing', { n: cases[ev.caseIndex].name })}</p>}
+        {ev.governing === 'layer' && <p class="warn">{t('layer.governs')}</p>}
         {res.warnings.map((w) => <p class="warn">{t(`warn.${w}` as Key)}</p>)}
       </section>
 
-      {kg0 > 0 && (
+      {anyLoad && (
         <section class="whatif">
-          <h3>
-            {t('whatif.title')} <Info text={t('whatif.help')} />
-          </h3>
+          <h3>{t('whatif.title')} <Info text={t('whatif.help')} /></h3>
           <div class="row">
-            <input class="kg-slider" type="range" min={0} max={max} step={step} value={Math.min(view.kg, max)}
-              aria-label={t('whatif.title')}
-              onInput={(e) => setKg(+(e.target as HTMLInputElement).value)} />
+            <input class="kg-slider" type="range" min={0} max={maxF} step={maxF / 400} value={Math.min(view.factor, maxF)}
+              aria-label={t('whatif.title')} onInput={(e) => setFactor(+(e.target as HTMLInputElement).value)} />
           </div>
           <div class="row">
-            <input class="kg-input" type="number" min={0} step={0.1} value={+view.kg.toFixed(3)}
-              onChange={(e) => setKg(+(e.target as HTMLInputElement).value || 0)} />
-            <span>{t('bc.kg')}</span>
-            {Math.abs(view.kg - kg0) > 1e-9 && (
-              <button class="small" onClick={() => setKg(kg0)}>↺ {t('whatif.reset', { kg: fmtKg(kg0) })}</button>
+            {inForce ? (
+              <>
+                <input class="kg-input" type="number" min={0} step={0.1}
+                  value={+(view.factor * total * (unit === 'N' ? G_N_PER_KG : 1)).toFixed(3)}
+                  onChange={(e) => setFactor((+(e.target as HTMLInputElement).value || 0) / (unit === 'N' ? G_N_PER_KG : 1) / total)} />
+                <span>{unit === 'N' ? 'N' : t('bc.kg')}</span>
+              </>
+            ) : (
+              <>
+                <input class="kg-input" type="number" min={0} step={5} value={+(view.factor * 100).toFixed(1)}
+                  onChange={(e) => setFactor((+(e.target as HTMLInputElement).value || 0) / 100)} />
+                <span>%</span>
+              </>
+            )}
+            {Math.abs(view.factor - 1) > 1e-9 && (
+              <button class="small" onClick={() => setFactor(1)}>↺ {inForce ? fmtForce(total, unit) : '100 %'}</button>
             )}
           </div>
         </section>
       )}
 
-      <section>
-        <table class="values">
-          <tbody>
-            <tr><td>{t('result.maxStress')}</td><td>{fmt(ev.maxStress, 2)} MPa</td></tr>
-            <tr><td>{t('result.allowable')} <Info text={t('material.reductionHelp')} /></td><td>{fmt(ev.allowable, 1)} MPa</td></tr>
-            <tr><td>{t('result.disp')}</td><td>{fmt(ev.maxDisplacement, 3)} mm</td></tr>
-            <tr><td>{t('result.mass')}</td><td>{fmt(ev.massG, 1)} g</td></tr>
-          </tbody>
-        </table>
-        <p class="hint"><span class="dot" /> {t('result.weak')} <Info text={t('result.weakHelp')} /></p>
-      </section>
+      {advanced && (
+        <section>
+          <h3>{t('layer.title')} <Info text={t('layer.help')} /></h3>
+          <PrintDirSelect value={props.printDir} onChange={props.onPrintDir} />
+        </section>
+      )}
+
+      {advanced && (
+        <div class="tabs" role="tablist">
+          {(['values', 'probes', 'reactions', 'details'] as const).map((k) => (
+            <button role="tab" class={tab === k ? 'on' : ''} aria-selected={tab === k} onClick={() => setTab(k)}>{t(`tab.${k}` as Key)}</button>
+          ))}
+        </div>
+      )}
+
+      {(!advanced || tab === 'values') && (
+        <section>
+          <table class="values">
+            <tbody>
+              <tr><td>{t('result.maxStress')}</td><td>{fmt(ev.maxStress, 2)} MPa</td></tr>
+              <tr><td>{t('result.allowable')} <Info text={t('material.reductionHelp')} /></td><td>{fmt(ev.allowable, 1)} MPa</td></tr>
+              {ev.maxLayerStress !== null && (
+                <tr><td>{t('layer.stress')}</td><td>{fmt(ev.maxLayerStress, 2)} / {fmt(ev.layerAllowable!, 1)} MPa</td></tr>
+              )}
+              <tr><td>{t('result.disp')}</td><td>{fmt(ev.maxDisplacement, 3)} mm</td></tr>
+              {advanced && <tr><td>{t('result.stiffness')} <Info text={t('result.stiffnessHelp')} /></td><td>{fmtStiffness(ev.stiffness)}</td></tr>}
+              <tr><td>{t('result.mass')}</td><td>{fmt(ev.massG, 1)} g</td></tr>
+            </tbody>
+          </table>
+          <p class="hint"><span class="dot" /> {t('result.weak')} <Info text={t('result.weakHelp')} /></p>
+        </section>
+      )}
+
+      {advanced && tab === 'probes' && (
+        <ProbeTab {...props} />
+      )}
+
+      {advanced && tab === 'reactions' && (
+        <ReactionTab {...props} />
+      )}
+
+      {advanced && tab === 'details' && (
+        <section>
+          <table class="values">
+            <tbody>
+              <tr><td>{t('details.voxels')}</td><td>{res.voxels.toLocaleString()}</td></tr>
+              <tr><td>{t('details.size')}</td><td>{fmt(res.voxelSize, 3)} mm</td></tr>
+              <tr><td>{t('details.dofs')}</td><td>{res.dofs.toLocaleString()}</td></tr>
+              <tr><td>{t('details.iterations')}</td><td>{res.iterations}</td></tr>
+              <tr><td>{t('details.time')}</td><td>{fmt(res.seconds, 1)} s</td></tr>
+            </tbody>
+          </table>
+          <h3>{t('conv.title')} <Info text={t('conv.help')} /></h3>
+          {props.conv?.status === 'running' ? (
+            <div class="progress"><div class="bar"><div style={{ width: `${Math.round(props.conv.fraction * 100)}%` }} /></div></div>
+          ) : (
+            <button onClick={props.onConvergence}>{t('conv.run')}</button>
+          )}
+          {props.conv?.status === 'error' && <p class="error">{props.conv.message}</p>}
+          {props.conv?.status === 'done' && props.conv.ev && (
+            <ConvTable a={ev} b={props.conv.ev} va={res.voxels} vb={props.conv.voxels!} unit={unit} />
+          )}
+        </section>
+      )}
 
       <section>
-        <h3>
-          {t('compare.title')} <Info text={t('compare.help')} />
-        </h3>
+        <h3>{t('compare.title')} <Info text={t('compare.help')} /></h3>
         <table class="compare">
           <thead>
             <tr><th>{t('material.name')}</th><th>{t('compare.sf')}</th><th>{t('compare.holds')}</th><th>{t('compare.disp')}</th></tr>
           </thead>
           <tbody>
             {rows.map((r) => (
-              <tr class={`${r.material.id === props.material.id ? 'current' : ''}`}
-                title={t('compare.pick')} onClick={() => props.onMaterial(r.material.id)}>
+              <tr class={`${r.material.id === props.material.id ? 'current' : ''}`} title={t('compare.pick')} onClick={() => props.onMaterial(r.material.id)}>
                 <td><span class={`chip ${r.rating}`} />{r.material.name}</td>
                 <td>{fmtSf(r.safetyFactor)}</td>
-                <td>{r.holdsKg === null ? '–' : r.failsUnderOwnWeight ? '0' : Number.isFinite(r.holdsKg) ? `${fmtKg(r.holdsKg)} kg` : '∞'}</td>
+                <td>{r.holdsFactor === null ? '–' : r.failsUnderOwnWeight ? '0' : !Number.isFinite(r.holdsFactor) ? '∞'
+                  : r.holdsKg !== null && inForce ? fmtForce(r.holdsKg, unit) : `${fmt(r.holdsFactor * 100, 0)} %`}</td>
                 <td>{fmt(r.maxDisplacement, 2)} mm</td>
               </tr>
             ))}
@@ -144,28 +268,145 @@ export function ResultPanel(props: {
   );
 }
 
-/** Toolbar over the 3D view: view mode, deformed shape, section plane, legend. */
+function ConvTable(p: { a: Evaluation; b: Evaluation; va: number; vb: number; unit: ForceUnit }) {
+  const ds = Math.abs((p.b.maxStress - p.a.maxStress) / (p.a.maxStress || 1));
+  const verdict = ds < 0.05 ? 'good' : ds < 0.15 ? 'ok' : 'bad';
+  return (
+    <>
+      <table class="compare conv">
+        <thead><tr><th /><th>{fmt(p.va / 1000, 0)}k</th><th>{fmt(p.vb / 1000, 0)}k</th><th>Δ</th></tr></thead>
+        <tbody>
+          <tr><td>{t('result.maxStress')}</td><td>{fmt(p.a.maxStress, 2)}</td><td>{fmt(p.b.maxStress, 2)}</td><td>{pct(p.b.maxStress, p.a.maxStress)}</td></tr>
+          <tr><td>{t('result.disp')}</td><td>{fmt(p.a.maxDisplacement, 3)}</td><td>{fmt(p.b.maxDisplacement, 3)}</td><td>{pct(p.b.maxDisplacement, p.a.maxDisplacement)}</td></tr>
+          <tr><td>{t('result.sf')}</td><td>{fmtSf(p.a.safetyFactor)}</td><td>{fmtSf(p.b.safetyFactor)}</td><td>{pct(p.b.safetyFactor, p.a.safetyFactor)}</td></tr>
+        </tbody>
+      </table>
+      <p class={verdict === 'bad' ? 'warn' : 'muted'}>{t(`conv.${verdict}` as Key)}</p>
+    </>
+  );
+}
+
+function ProbeTab(props: {
+  result: PublicResult; view: ViewState; onView: (v: ViewState) => void; probes: Probe[]; onProbes: (p: Probe[]) => void;
+  fieldContext: FieldContext; displayCase: number; material: Material; printVec: Vec3 | null; onCsv: () => void;
+}) {
+  const d = props.result.data;
+  const f = probeFactors(props);
+  return (
+    <section>
+      <div class="row">
+        <button class={props.view.probeMode ? 'active-tool' : ''} onClick={() => props.onView({ ...props.view, probeMode: !props.view.probeMode })}>
+          ⌖ {props.view.probeMode ? t('probe.stop') : t('probe.add')}
+        </button>
+        <Info text={t('probe.help')} />
+      </div>
+      {props.probes.length === 0 ? (
+        <p class="muted">{t('probe.none')}</p>
+      ) : (
+        <>
+          <table class="compare probes">
+            <thead><tr><th>#</th><th>{t('probe.vm')}</th><th>σ₁ / σ₃</th><th>|u|</th><th>{t('compare.sf')}</th><th /></tr></thead>
+            <tbody>
+              {props.probes.map((p, i) => {
+                const v = probeValues(d, props.displayCase, p, f, props.fieldContext);
+                return (
+                  <tr title={`x ${fmt(p.pos[0], 1)}  y ${fmt(p.pos[1], 1)}  z ${fmt(p.pos[2], 1)} mm`}>
+                    <td>{i + 1}</td>
+                    <td>{fmt(v.vm, 2)}</td>
+                    <td>{fmt(v.s1, 1)} / {fmt(v.s3, 1)}</td>
+                    <td>{fmt(v.disp, 3)}</td>
+                    <td>{fmtSf(v.sf)}</td>
+                    <td><button class="icon" title={t('bc.remove')} onClick={() => props.onProbes(props.probes.filter((q) => q !== p))}>✕</button></td>
+                  </tr>
+                );
+              })}
+            </tbody>
+          </table>
+          <small class="muted">{t('probe.units')}</small>
+          <div class="row">
+            <button class="small" onClick={props.onCsv}>⬇ CSV</button>
+            <button class="small" onClick={() => props.onProbes([])}>{t('probe.clear')}</button>
+          </div>
+        </>
+      )}
+    </section>
+  );
+}
+
+function probeFactors(p: { result: PublicResult; view: ViewState; displayCase: number; material: Material }) {
+  return factors(p.result.data, { material: p.material, caseIndex: p.displayCase, factor: p.view.factor });
+}
+
+function ReactionTab(props: {
+  result: PublicResult; view: ViewState; displayCase: number; material: Material; limits: Limits; supportNames: string[];
+}) {
+  const R = reactionsFor(props.result.data, { material: props.material, limits: props.limits, caseIndex: props.displayCase, factor: props.view.factor });
+  const sum = [0, 1, 2].map((k) => R.reduce((a, r) => a + r[k], 0));
+  const f1 = (v: number) => fmt(Math.abs(v) < 5e-4 ? 0 : v, Math.abs(v) < 100 ? 2 : 0);
+  return (
+    <section>
+      <table class="compare reactions">
+        <thead><tr><th>{t('reaction.support')}</th><th>Fx</th><th>Fy</th><th>Fz</th><th>|F|</th></tr></thead>
+        <tbody>
+          {R.map((r, i) => (
+            <tr><td>{props.supportNames[i] ?? `${i + 1}`}</td><td>{f1(r[0])}</td><td>{f1(r[1])}</td><td>{f1(r[2])}</td><td><b>{f1(Math.hypot(...r))}</b></td></tr>
+          ))}
+          <tr class="sum"><td>{t('reaction.sum')}</td><td>{f1(sum[0])}</td><td>{f1(sum[1])}</td><td>{f1(sum[2])}</td><td><b>{f1(Math.hypot(...sum))}</b></td></tr>
+        </tbody>
+      </table>
+      <small class="muted">{t('reaction.help')}</small>
+    </section>
+  );
+}
+
+export function PrintDirSelect(p: { value: Axis | null; onChange: (a: Axis | null) => void }) {
+  return (
+    <div class="seg" role="group" aria-label={t('layer.title')}>
+      <button class={p.value === null ? 'on' : ''} onClick={() => p.onChange(null)}>{t('layer.off')}</button>
+      {([2, 0, 1] as Axis[]).map((a) => (
+        <button class={p.value === a ? 'on' : ''} onClick={() => p.onChange(a)}>{'XYZ'[a]}</button>
+      ))}
+    </div>
+  );
+}
+
+/** Toolbar over the 3D view: field, deformed shape, section plane, probes, legend. */
 export function ViewBar(props: {
   view: ViewState;
   onView: (v: ViewState) => void;
   ev: Evaluation;
   limits: Limits;
-  range: (axis: Axis) => [number, number];
+  advanced: boolean;
+  layerActive: boolean;
+  range: [number, number];
+  axisRange: (axis: Axis) => [number, number];
 }) {
-  const { view, ev } = props;
+  const { view, advanced } = props;
   const set = (p: Partial<ViewState>) => props.onView({ ...view, ...p });
-  const modes: ViewMode[] = ['stress', 'disp', 'safety'];
   const axes: Axis[] = [0, 1, 2];
   const sec = view.section;
-  const [lo, hi] = sec ? props.range(sec.axis) : [0, 1];
+  const [lo, hi] = sec ? props.axisRange(sec.axis) : [0, 1];
+  const fields = (advanced ? ADVANCED_FIELDS : BASIC_FIELDS).filter((f) => f !== 'layer' || props.layerActive);
+  const [min, max] = view.scale ? [view.scale.min, view.scale.max] : props.range;
+  const unit = UNIT[view.field];
+  const dec = (v: number) => (Math.abs(v) >= 100 ? 0 : Math.abs(v) >= 1 ? 1 : 3);
   return (
     <>
       <div class="viewbar">
-        <div class="seg" role="group" aria-label={t('view.mode')}>
-          {modes.map((m) => (
-            <button class={view.mode === m ? 'on' : ''} onClick={() => set({ mode: m })}>{t(`view.${m}` as Key)}</button>
-          ))}
-        </div>
+        {advanced ? (
+          <label class="seg field-select">
+            <span class="seg-label">{t('view.mode')}</span>
+            <select value={view.field} onChange={(e) => set({ field: (e.target as HTMLSelectElement).value as Field, scale: null })}>
+              {fields.map((f) => <option value={f}>{t(`field.${f}` as Key)}</option>)}
+            </select>
+          </label>
+        ) : (
+          <div class="seg" role="group" aria-label={t('view.mode')}>
+            {fields.map((m) => (
+              <button class={view.field === m ? 'on' : ''} onClick={() => set({ field: m })}>{t(`view.${m === 'vm' ? 'stress' : m}` as Key)}</button>
+            ))}
+          </div>
+        )}
         <label class="check">
           <input type="checkbox" checked={view.deformed} onChange={(e) => set({ deformed: (e.target as HTMLInputElement).checked })} />
           {t('result.showDeformed')}
@@ -176,7 +417,7 @@ export function ViewBar(props: {
           {axes.map((a) => (
             <button class={sec?.axis === a ? 'on' : ''}
               onClick={() => {
-                const [l, h] = props.range(a);
+                const [l, h] = props.axisRange(a);
                 set({ section: { axis: a, at: (l + h) / 2 } });
               }}>
               {'XYZ'[a]}
@@ -189,23 +430,51 @@ export function ViewBar(props: {
             aria-label={t('view.sectionPos')}
             onInput={(e) => set({ section: { ...sec, at: +(e.target as HTMLInputElement).value } })} />
         )}
+        {advanced && (
+          <button class={`seg probe-btn ${view.probeMode ? 'on' : ''}`} onClick={() => set({ probeMode: !view.probeMode })}>
+            ⌖ {t('probe.tool')}
+          </button>
+        )}
       </div>
       <div class="legend-box">
-        {view.mode === 'safety' ? (
-          <div class="legend safety">
-            <span><span class="chip green" />{t('legend.safe', { v: fmt(props.limits.green, 1) })}</span>
-            <span><span class="chip yellow" />{t('legend.tight', { a: fmt(props.limits.yellow, 1), b: fmt(props.limits.green, 1) })}</span>
-            <span><span class="chip red" />{t('legend.critical', { v: fmt(props.limits.yellow, 1) })}</span>
-          </div>
+        {view.field === 'safety' ? (
+          <>
+            <div class="legend safety">
+              <span><span class="chip green" />{t('legend.safe', { v: fmt(props.limits.green, 1) })}</span>
+              <span><span class="chip yellow" />{t('legend.tight', { a: fmt(props.limits.yellow, 1), b: fmt(props.limits.green, 1) })}</span>
+              <span><span class="chip red" />{t('legend.critical', { v: fmt(props.limits.yellow, 1) })}</span>
+            </div>
+            {advanced && (
+              <label class="legend-opt">
+                <input type="checkbox" checked={view.sfBelow !== null} onChange={(e) => set({ sfBelow: (e.target as HTMLInputElement).checked ? props.limits.green : null })} />
+                {t('legend.sfBelow')}
+                {view.sfBelow !== null && (
+                  <input type="number" step={0.1} min={0.1} value={view.sfBelow} onChange={(e) => set({ sfBelow: Math.max(0.1, +(e.target as HTMLInputElement).value || 1) })} />
+                )}
+              </label>
+            )}
+          </>
         ) : (
-          <div class="legend">
-            <span>0</span>
-            <div class="ramp" />
-            <span>
-              {view.mode === 'stress' ? `${fmt(ev.maxStress, 1)} MPa` : `${fmt(ev.maxDisplacement, 3)} mm`}
-            </span>
-            <Info text={t(view.mode === 'stress' ? 'legend.stressHelp' : 'legend.dispHelp')} align="right" />
-          </div>
+          <>
+            <div class="legend">
+              <span>{fmt(min, dec(min))}</span>
+              <div class={`ramp ${SIGNED[view.field] ? 'diverging' : ''}`} />
+              <span>{fmt(max, dec(max))} {unit}</span>
+              <Info text={t(view.field === 'vm' ? 'legend.stressHelp' : view.field === 'disp' ? 'legend.dispHelp' : `field.${view.field}Help` as Key)} align="right" />
+            </div>
+            {advanced && (
+              <div class="legend-opt">
+                <label><input type="checkbox" checked={view.scale === null} onChange={(e) => set({ scale: (e.target as HTMLInputElement).checked ? null : { min, max } })} /> {t('legend.auto')}</label>
+                {view.scale && (
+                  <>
+                    <input type="number" aria-label="min" value={+view.scale.min.toPrecision(4)} onChange={(e) => set({ scale: { ...view.scale!, min: +(e.target as HTMLInputElement).value } })} />
+                    <span>…</span>
+                    <input type="number" aria-label="max" value={+view.scale.max.toPrecision(4)} onChange={(e) => set({ scale: { ...view.scale!, max: +(e.target as HTMLInputElement).value } })} />
+                  </>
+                )}
+              </div>
+            )}
+          </>
         )}
       </div>
     </>

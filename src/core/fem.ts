@@ -178,6 +178,12 @@ function kernelFor(K1: Float64Array): Kernel {
   return k;
 }
 
+/** y = K_el x: internal elastic forces without supports and without Dirichlet masking. */
+export function elasticForce(L: Level, x: Float64Array, y: Float64Array): void {
+  y.fill(0);
+  kernelFor(L.K1)(L.elNodes, L.elW, L.nEl, L.scale, x, y);
+}
+
 /** y = K x (fixed DOFs: x assumed 0, y set to 0). */
 export function matvec(L: Level, x: Float64Array, y: Float64Array): void {
   y.fill(0);

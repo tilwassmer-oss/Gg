@@ -64,7 +64,7 @@ await page.getByRole('button', { name: 'Sicherheit' }).click();
 await page.waitForTimeout(200);
 await page.screenshot({ path: `${out}/safety.png` });
 await page.getByRole('button', { name: 'Spannung' }).click();
-await page.locator('.seg button', { hasText: /^Y$/ }).click();
+await page.getByRole('group', { name: 'Schnitt' }).getByRole('button', { name: 'Y' }).click();
 await page.waitForTimeout(300);
 await page.screenshot({ path: `${out}/section.png` });
 

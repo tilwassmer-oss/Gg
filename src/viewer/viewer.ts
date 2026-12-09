@@ -11,6 +11,15 @@ export interface ArrowSpec {
   origin: Vec3;
   dir: Vec3;
   color: string;
+  /** optional connection line from `origin` to this point (remote loads) */
+  link?: Vec3;
+  /** draw a ring around the arrow (moment / torque) */
+  ring?: boolean;
+}
+
+export interface ProbeMarker {
+  pos: Vec3;
+  label: string;
 }
 
 export interface ResultView {
@@ -88,6 +97,10 @@ export class Viewer {
   onGrid: ((step: number) => void) | null = null;
   onPick: ((tri: number) => void) | null = null;
   pickEnabled = false;
+  /** probe picking on the result surface */
+  onResultPick: ((verts: [number, number, number], bary: [number, number, number], point: Vec3) => void) | null = null;
+  resultPickEnabled = false;
+  private probes = new THREE.Group();
 
   constructor(private container: HTMLElement) {
     this.renderer = new THREE.WebGLRenderer({ antialias: true, preserveDrawingBuffer: true });
@@ -107,6 +120,7 @@ export class Viewer {
     this.scene.add(this.camera);
     this.scene.add(this.overlay);
     this.scene.add(this.floor);
+    this.scene.add(this.probes);
 
     let down: { x: number; y: number } | null = null;
     const el = this.renderer.domElement;
@@ -118,7 +132,8 @@ export class Viewer {
       if (moved < 5) this.handleClick(e);
     });
     el.addEventListener('pointermove', (e) => {
-      el.style.cursor = this.pickEnabled && this.pickAt(e) >= 0 ? 'pointer' : 'grab';
+      const hit = this.resultPickEnabled ? !!this.resultHit(e) : this.pickEnabled && this.pickAt(e) >= 0;
+      el.style.cursor = hit ? 'crosshair' : 'grab';
     });
     const ro = new ResizeObserver(() => this.resize());
     ro.observe(container);
@@ -158,7 +173,31 @@ export class Viewer {
     return hit?.faceIndex ?? -1;
   }
 
+  private resultHit(e: PointerEvent | MouseEvent) {
+    if (!this.resultObject) return null;
+    const r = this.renderer.domElement.getBoundingClientRect();
+    const ndc = new THREE.Vector2(((e.clientX - r.left) / r.width) * 2 - 1, -((e.clientY - r.top) / r.height) * 2 + 1);
+    this.raycaster.setFromCamera(ndc, this.camera);
+    const hits = this.raycaster.intersectObject(this.resultObject, false);
+    // ignore parts removed by the section plane
+    return hits.find((h) => this.clip.every((pl) => pl.distanceToPoint(h.point) >= 0)) ?? null;
+  }
+
   private handleClick(e: PointerEvent) {
+    if (this.resultPickEnabled && this.onResultPick) {
+      const hit = this.resultHit(e);
+      if (!hit || !hit.face) return;
+      const pos = this.resultObject!.geometry.getAttribute('position') as THREE.BufferAttribute;
+      const { a, b, c } = hit.face;
+      const A = new THREE.Vector3().fromBufferAttribute(pos, a), B = new THREE.Vector3().fromBufferAttribute(pos, b), C = new THREE.Vector3().fromBufferAttribute(pos, c);
+      const bc = new THREE.Vector3();
+      THREE.Triangle.getBarycoord(hit.point, A, B, C, bc);
+      // undeformed position of the picked point
+      const rp = this.result!.positions;
+      const p: Vec3 = [0, 1, 2].map((d) => bc.x * rp[a * 3 + d] + bc.y * rp[b * 3 + d] + bc.z * rp[c * 3 + d]) as Vec3;
+      this.onResultPick([a, b, c], [bc.x, bc.y, bc.z], p);
+      return;
+    }
     if (!this.pickEnabled || !this.onPick) return;
     const tri = this.pickAt(e);
     if (tri >= 0) this.onPick(tri);
@@ -286,9 +325,27 @@ export class Viewer {
     for (const a of arrows) {
       const len = this.size * 0.25;
       const dir = new THREE.Vector3(...a.dir).normalize();
-      const origin = new THREE.Vector3(...a.origin).addScaledVector(dir, -len);
+      const origin = new THREE.Vector3(...a.origin).addScaledVector(dir, a.ring ? 0 : -len);
       const arrow = new THREE.ArrowHelper(dir, origin, len, a.color, len * 0.3, len * 0.15);
       this.overlay.add(arrow);
+      if (a.link) {
+        const g = new THREE.BufferGeometry().setFromPoints([new THREE.Vector3(...a.origin), new THREE.Vector3(...a.link)]);
+        const line = new THREE.Line(g, new THREE.LineDashedMaterial({ color: a.color, dashSize: len * 0.08, gapSize: len * 0.05 }));
+        line.computeLineDistances();
+        this.overlay.add(line);
+        const dot = new THREE.Mesh(new THREE.SphereGeometry(len * 0.04, 16, 12), new THREE.MeshBasicMaterial({ color: a.color }));
+        dot.position.set(...a.origin);
+        this.overlay.add(dot);
+      }
+      if (a.ring) {
+        const ring = new THREE.Mesh(
+          new THREE.TorusGeometry(len * 0.3, len * 0.02, 8, 48, Math.PI * 1.6),
+          new THREE.MeshBasicMaterial({ color: a.color }),
+        );
+        ring.position.copy(new THREE.Vector3(...a.origin).addScaledVector(dir, len * 0.5));
+        ring.quaternion.setFromUnitVectors(new THREE.Vector3(0, 0, 1), dir);
+        this.overlay.add(ring);
+      }
     }
     this.addWeakMarker();
   }
@@ -437,6 +494,45 @@ export class Viewer {
       }
     }
     col.needsUpdate = true;
+  }
+
+  /** Numbered probe markers on the result. */
+  setProbes(list: ProbeMarker[]): void {
+    for (const c of [...this.probes.children]) {
+      this.probes.remove(c);
+      c.traverse((o) => {
+        const m = o as THREE.Mesh | THREE.Sprite;
+        m.geometry?.dispose();
+        const mat = m.material as THREE.SpriteMaterial | undefined;
+        mat?.map?.dispose();
+        mat?.dispose();
+      });
+    }
+    const r = this.size * 0.012;
+    for (const p of list) {
+      const g = new THREE.Group();
+      const dot = new THREE.Mesh(new THREE.SphereGeometry(r, 16, 12), new THREE.MeshBasicMaterial({ color: '#111827', depthTest: false }));
+      dot.renderOrder = 11;
+      const canvas = document.createElement('canvas');
+      canvas.width = canvas.height = 64;
+      const ctx = canvas.getContext('2d')!;
+      ctx.fillStyle = '#111827';
+      ctx.beginPath();
+      ctx.arc(32, 32, 30, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = '#fff';
+      ctx.font = 'bold 34px system-ui, sans-serif';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(p.label, 32, 34);
+      const sprite = new THREE.Sprite(new THREE.SpriteMaterial({ map: new THREE.CanvasTexture(canvas), depthTest: false }));
+      sprite.scale.setScalar(r * 5);
+      sprite.position.set(r * 3, r * 3, r * 3);
+      sprite.renderOrder = 12;
+      g.add(dot, sprite);
+      g.position.set(...p.pos);
+      this.probes.add(g);
+    }
   }
 
   screenshot(): string {

@@ -31,7 +31,7 @@ describe('what-if evaluation', () => {
 
   it('switching material (same Poisson ratio) equals re-running with that material', () => {
     const r2 = runAnalysis({ ...base, material: ABS });
-    const row = compareMaterials(r.data, [ABS], 3, DEFAULT_LIMITS)[0];
+    const row = compareMaterials(r.data, [ABS], { kg: 3, limits: DEFAULT_LIMITS })[0];
     expect(relErr(row.maxStress, r2.maxStress)).toBeLessThan(1e-6);
     expect(relErr(row.holdsKg!, r2.holdsKg!)).toBeLessThan(1e-6);
     expect(relErr(row.maxDisplacement, r2.maxDisplacement)).toBeLessThan(1e-5);

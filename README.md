@@ -17,9 +17,36 @@ und wo es zuerst versagt. Läuft komplett im Browser – keine Installation, kei
 Erklärtexte und der Hinweis zur Genauigkeit liegen hinter den ⓘ-Knöpfen; ein Bodenraster
 (Maßstab unten links) und ein XYZ-Achsenkreuz helfen bei der Orientierung.
 
-> ⚠️ Abschätzung: Das Teil wird als massiv und isotrop angenommen. Druckrichtung, Schichthaftung,
-> Infill und Wände werden (noch) nicht berücksichtigt – dafür gibt es den konservativen
-> Abminderungsfaktor in der Materialtabelle.
+### Essential / Advanced
+
+Oben rechts schaltet **Essential ↔ Advanced** um (wird gespeichert). Essential bleibt genau so einfach
+wie bisher; Advanced blendet zusätzliche Zeilen direkt an Ort und Stelle ein. Beim Zurückschalten
+bleiben aktive erweiterte Einstellungen wirksam – ein Hinweis-Chip „N erweiterte Einstellung(en)
+aktiv“ zeigt sie an (*anzeigen* / *zurücksetzen*). Daneben: Lasteinheit **kg ↔ N**.
+
+**Eingaben (Advanced)**
+- Lastarten: *Kraft* (Richtung als Preset oder freier Vektor), *Fernlast* (Kraft an einem Punkt
+  außerhalb, mit Hebelarm – RBE3-artig verteilt), *Lagerlast* (Bolzen drückt cosinusverteilt auf die
+  Bohrungshälfte), *Drehmoment* (N·m um die Flächen- bzw. Bohrungsachse)
+- Feste Lagerung je Achse X/Y/Z sperrbar (Symmetrie, einachsige Führung)
+- Freie Auflösung (5 k – 600 k Würfel)
+- Mehrere **Lastfälle** (LF 1, LF 2, …) und die Hüllkurve *Ungünstigster*
+- **Druckrichtung** (isotrop / Z / X / Y) + **Schichthaftung**: Normal- und Schubspannung in der
+  Schichtfuge werden gegen σ_zul × Schichtfaktor geprüft (PLA 0,6, PETG 0,7, ABS/ASA 0,5; in der
+  Materialtabelle änderbar). Umschalten ohne Neurechnung.
+
+**Auswertung (Advanced)**
+- Ansichten σ₁, σ₃, σx/σy/σz, Dehnung, ux/uy/uz, Schichtbeanspruchung; manuelle Farbskala und
+  „nur SF unter x“
+- **Prüfpunkte**: Klick aufs Modell → von Mises, σ₁/σ₃, |u|, lokaler SF; CSV-Export
+- **Lagerkräfte** je Lagerung (Fx, Fy, Fz, Summe = Last + Eigengewicht)
+- **Steifigkeit** (N/mm bzw. N·m/°) aus der Nachgiebigkeit f·u
+- **Details**: Würfelzahl, -größe, Freiheitsgrade, Iterationen, Rechenzeit und **Konvergenz prüfen**
+  (Rechnung mit ≈ 2,5× Würfeln, Tabelle mit Abweichungen und Bewertung)
+
+> ⚠️ Abschätzung: Das Teil wird als massiv angenommen; Infill und Wände werden nicht berücksichtigt –
+> dafür gibt es den konservativen Abminderungsfaktor in der Materialtabelle. Ohne Druckrichtung
+> (Essential) wird isotrop gerechnet.
 
 ## Entwicklung
 
@@ -29,7 +56,8 @@ npm run dev        # Entwicklungsserver
 npm test           # Rechenkern-Tests inkl. Handrechnungen (~1 min)
 npm run build      # statische Seite nach dist/
 npm run preview    # gebaute Seite lokal ansehen
-node e2e/smoke.mjs http://localhost:4173/ /tmp   # Browser-End-to-End-Test (Playwright)
+node e2e/smoke.mjs http://localhost:4173/ /tmp      # Browser-End-to-End-Test (Playwright)
+node e2e/advanced.mjs http://localhost:4173/ /tmp   # dto. für den Advanced-Modus
 ```
 
 Deployment: GitHub Actions (`.github/workflows/ci.yml`) testet jeden Push und veröffentlicht den
@@ -43,7 +71,10 @@ Default-Branch auf GitHub Pages (Repo-Einstellung *Pages → Source: GitHub Acti
 | Element | 8-Knoten-Hexaeder mit inkompatiblen Moden (Wilson/Taylor), statisch kondensiert – kein Shear-Locking bei Biegung. Alle Voxel gleich ⇒ eine Elementmatrix | `src/core/hex8.ts` |
 | Randbedingungen | markierte Dreiecke → freie Voxel-Flächen (Abstand + Normalenrichtung); Last flächengewichtet verteilt; Eigengewicht auf exaktes CAD-Volumen normiert | `src/core/bc.ts` |
 | Lagerungen | *Fest*: alle Knoten-Freiheitsgrade gesperrt. *Gleitend* / *Bolzen*: Penalty-Federn k·n nᵀ je Knoten (Flächennormale bzw. radial + axial zur per Eigenwertzerlegung bestimmten Bohrungsachse), matrixfrei und im Multigrid mitvergröbert. Vorab Starrkörper-Check (Rang der 6×6-Gram-Matrix je Bauteil) → klare Meldung bei unzureichender Lagerung | `src/core/supports.ts` |
-| Was wäre wenn | linear ⇒ je Knoten werden die Koeffizienten von vM² = ρ²Q_GG + 2ρλQ_GL + λ²Q_LL und die Verschiebungen u_G, u_L gespeichert; Last λ, Dichte ρ und E-Modul lassen sich so exakt umrechnen (gleiches ν vorausgesetzt) | `src/core/whatif.ts` |
+| Was wäre wenn | linear ⇒ je Knoten werden Spannungstensor und Verschiebung für Eigengewicht und jeden Lastfall gespeichert: σ = ρσ_G + λσ_c. Last λ, Dichte ρ, E-Modul und Druckrichtung lassen sich so exakt umrechnen (gleiches ν vorausgesetzt) | `src/core/whatif.ts` |
+| Lasten | Kraft flächengewichtet; Fernlast/Drehmoment RBE3-artig (f_i = w_i·θ×r_i, θ = I⁻¹M); Lagerlast cosinusgewichtet max(0, −n·d) | `src/core/loads.ts` |
+| Lagerkräfte | gesperrte Freiheitsgrade: f − K·u; Penalty-Lager: S·u – Summe = Gesamtlast | `src/core/analysis.ts` |
+| Schichthaftung | Normal-/Schubspannung auf der Schichtebene: √(max(σn,0)² + τ²) ≤ σ_zul·Schichtfaktor | `src/core/tensor.ts` |
 | Löser | matrixfreies CG, vorkonditioniert mit geometrischem Multigrid (V-Zyklus, Chebyshev-Glätter, dichte Cholesky auf grobem Gitter); Element-Kernel zur Laufzeit generiert | `src/core/fem.ts` |
 | Spannungen | Gauß-Punkt-Spannungen auf Knoten extrapoliert und gemittelt, tangentiale Glättung an der Oberfläche (entfernt Treppenstufen-Artefakte) | `src/core/analysis.ts` |
 | Bewertung | von Mises; Zone von 2 „Schnell“-Voxeln um Einspannungen/Lastflächen wird ausgeklammert (Singularitäten); σ_zul = Festigkeit × Abminderung; „hält bis“ löst vM(σ_G + λσ_L) = σ_zul | `src/core/evaluate.ts` |
@@ -69,6 +100,13 @@ CAD-Geometrie):
 | Balken auf zwei Bolzen (Querbohrungen), Mittellast | Durchbiegung, Biegespannung | 0,5 % / 0,4 % |
 | Zugstab auf drei gleitenden Flächen | σ = F/A, Verlängerung (exakt einachsig) | < 1 % |
 | Was wäre wenn | Laständerung bzw. Materialwechsel PLA→ABS vs. echte Neurechnung | < 10⁻⁶ |
+| Lagerkräfte | Summe = Last + Eigengewicht; zwei Bolzen tragen je die Hälfte | < 0,5 % |
+| Steifigkeit | F/δ vs. Balkentheorie | 1,0 % |
+| Torsion Vierkantstab | τ_max, Verdrehwinkel vs. Saint-Venant | 0,6 % / 0,3 % |
+| Fernlast / Lagerlast | Momentenverhältnis, nur untere Bohrungshälfte belastet, Gesamtkraft exakt | < 1 % |
+| achsweise Sperrung | exakter einachsiger Zug; nur eine Achse ⇒ „nicht ausreichend gelagert“ | < 1 % |
+| Lastfälle | jeder Lastfall = Einzelrechnung, Hüllkurve = ungünstigster | < 10⁻⁶ |
+| Schichthaftung | maßgebend quer zu den Schichten, wirkungslos längs | – |
 
 Dazu Element-Tests (Symmetrie, Starrkörpermoden, Patch-Test), Voxelisierung, Import,
 Fehlerfälle (u. a. nur ein Bolzen / nur eine Auflage ⇒ „nicht ausreichend gelagert“),
@@ -86,11 +124,12 @@ Projektdatei-Round-Trip und Vollständigkeit der Übersetzungen (DE/EN).
   dadurch auch das Kippen und wirkt teilweise wie eine Einspannung – für eine echte „gelenkige“
   Lagerung den Bolzen verwenden.
 - Materialvergleich und Was-wäre-wenn vernachlässigen Unterschiede in der Querkontraktionszahl ν.
+- Schichthaftung: einfaches Festigkeitskriterium mit Pauschalfaktor; die Steifigkeit bleibt isotrop.
 - Laufzeit (Desktop): Schnell ≈ 5 s, Genau ≈ 30–60 s.
 
-## Nicht in Version 1
-Druckeinflüsse (Druckrichtung, Schichthaftung, Infill, Wände – wichtigste Erweiterung für v2),
-Kontakt/Abheben, Baugruppen, Knicken, Ermüdung, Plastizität, TPU.
+## Noch nicht enthalten
+Infill und Wände, anisotrope Steifigkeit, Kontakt/Abheben, Baugruppen, Knicken, Ermüdung,
+Plastizität, TPU, STEP-/Bericht-Export der Ergebnisse.
 
 ## Lizenzen
 three.js (MIT), Preact (MIT), occt-import-js (LGPL-2.1, OpenCascade) – siehe `node_modules/*/LICENSE`.

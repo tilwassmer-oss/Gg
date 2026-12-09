@@ -207,3 +207,42 @@ table.compare tr.current { background: #e8eefb; font-weight: 600; }
   .legend-box { position: static; margin: 6px; }
   .viewbar { position: static; padding: 6px; }
 }
+
+/* ---- v1.2: essential / advanced ---- */
+.mode-switch button { font-weight: 600; }
+.header-right .seg { box-shadow: none; border: 1px solid var(--line); }
+.adv-chip {
+  margin: 10px 0 0; padding: 6px 10px; border-radius: 8px; background: #eef3fd; border: 1px solid #c9d8f6;
+  font-size: 0.82rem; display: flex; gap: 8px; align-items: center; flex-wrap: wrap;
+}
+.adv-chip .link { padding: 0; }
+.adv-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-top: 10px; font-size: 0.88rem; flex-wrap: wrap; }
+.adv-row .seg, .result-panel .seg { box-shadow: none; border: 1px solid var(--line); background: #f7f8fa; }
+.load-card { border: 1px solid var(--line); border-radius: 8px; padding: 4px 8px; margin: 6px 0; }
+.load-card .load { margin: 4px 0; }
+.load-card .load .icon { margin-left: auto; }
+.load-card select.kind { max-width: 170px; }
+.load.vec input[type='number'] { width: 62px; }
+.small { font-size: 0.78rem; }
+.axes { display: inline-flex; gap: 2px; }
+.axis { padding: 1px 6px; font-size: 0.75rem; border-radius: 4px; color: var(--muted); }
+.axis.on { background: #2f6fdb; color: white; border-color: #2f6fdb; }
+.cases-row { margin: 8px 0; }
+.seg.cases { margin: 4px 0 8px; flex-wrap: wrap; }
+.tabs { display: flex; gap: 2px; border-bottom: 1px solid var(--line); margin-top: 10px; }
+.tabs button { border: none; border-bottom: 2px solid transparent; border-radius: 0; background: none; padding: 6px 8px; font-size: 0.85rem; color: var(--muted); }
+.tabs button.on { border-bottom-color: var(--accent); color: var(--text); font-weight: 600; }
+.active-tool { background: #e8eefb; border-color: var(--accent); font-weight: 600; }
+table.compare tr.sum td { border-top: 2px solid var(--line); font-weight: 600; }
+table.compare.probes td, table.compare.reactions td, table.compare.conv td { font-size: 0.8rem; }
+table.compare.probes tbody tr, table.compare.reactions tbody tr, table.compare.conv tbody tr { cursor: default; }
+.field-select select { border: none; background: none; font-weight: 600; padding: 3px 4px; }
+.probe-btn { border: none; font-size: 0.85rem; padding: 6px 10px; cursor: pointer; }
+.probe-btn.on { background: var(--accent); color: white; }
+.probe-hint {
+  position: absolute; left: 50%; bottom: 60px; transform: translateX(-50%); background: #1f2633; color: white;
+  padding: 6px 12px; border-radius: 8px; font-size: 0.85rem; pointer-events: none;
+}
+.legend-opt { display: flex; gap: 6px; align-items: center; font-size: 0.75rem; color: var(--muted); margin-top: 6px; }
+.legend-opt input[type='number'] { width: 74px; font-size: 0.75rem; padding: 2px 4px; }
+.ramp.diverging { background: linear-gradient(90deg, #264dcc, #eeeeee, #d92626); }

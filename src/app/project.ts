@@ -7,6 +7,8 @@
  */
 import type { Limits } from '../core/evaluate';
 import type { Material } from '../core/materials';
+import type { LoadKind } from '../core/loads';
+import type { Vec3 } from '../core/mesh';
 import type { SupportType } from '../core/supports';
 import type { PublicResult } from '../worker/analysis.worker';
 
@@ -21,8 +23,13 @@ export interface ProjectData {
   limits: Limits;
   mode: 'fast' | 'accurate';
   selfWeight: boolean;
-  supports: { type: SupportType; triangles: number[] }[];
-  loads: { triangles: number[]; kg: number; dir: string }[];
+  supports: { type: SupportType; triangles: number[]; axes?: [boolean, boolean, boolean] }[];
+  loads: {
+    triangles: number[]; kg: number; dir: string;
+    kind?: LoadKind; vec?: Vec3; point?: Vec3; torqueNm?: number; case?: number;
+  }[];
+  /** advanced settings (absent in files of version 1.1) */
+  settings?: { mode?: string; voxelTarget?: number; printDir?: 0 | 1 | 2 | null; caseNames?: string[] };
   result: PublicResult | null;
 }
 
@@ -143,6 +150,7 @@ export async function decodeProject(bytes: Uint8Array): Promise<ProjectData> {
     selfWeight: !!doc.selfWeight,
     supports: (doc.supports ?? []).map((s) => ({ type: s.type, triangles: Array.from(s.triangles) })),
     loads: (doc.loads ?? []).map((l) => ({ ...l, triangles: Array.from(l.triangles) })),
+    settings: doc.settings,
     result: doc.result ?? null,
   };
 }

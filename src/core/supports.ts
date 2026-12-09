@@ -14,6 +14,8 @@ export type SupportType = 'fixed' | 'slide' | 'pin';
 export interface SupportInput {
   triangles: number[];
   type: SupportType;
+  /** fixed only: which displacement components are locked (default all three) */
+  axes?: [boolean, boolean, boolean];
 }
 
 /** Penalty stiffness factor relative to element stiffness (E·area/h). */
