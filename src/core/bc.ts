@@ -56,10 +56,22 @@ export function pointTriangleDist2(
  * Returns, per grid node, the attributed surface area (mm²).
  */
 export function surfaceNodeWeights(g: VoxelGrid, m: TriMesh, tris: Iterable<number>): Map<number, number> {
+  return surfaceNodeData(g, m, tris).weights;
+}
+
+export interface SurfaceNodeData {
+  /** attributed surface area per grid node (mm²) */
+  weights: Map<number, number>;
+  /** area-weighted sum of the generating triangles' unit normals per grid node (not normalised) */
+  normals: Map<number, Vec3>;
+}
+
+/** Like surfaceNodeWeights, additionally with the surface normals of the selected triangles. */
+export function surfaceNodeData(g: VoxelGrid, m: TriMesh, tris: Iterable<number>): SurfaceNodeData {
   const { nx, ny, nz, h, origin, occ } = g;
   const dmax = 0.87 * h;
   const dmax2 = dmax * dmax;
-  const faces = new Set<number>();
+  const faces = new Map<number, Vec3>();
   const n: Vec3 = [0, 0, 0];
   const a: Vec3 = [0, 0, 0], b: Vec3 = [0, 0, 0], c: Vec3 = [0, 0, 0];
   const p = m.positions, ix = m.indices;
@@ -94,14 +106,15 @@ export function surfaceNodeWeights(g: VoxelGrid, m: TriMesh, tris: Iterable<numb
             const fx = origin[0] + (i + 0.5 + 0.5 * dx) * h;
             const fy = origin[1] + (j + 0.5 + 0.5 * dy) * h;
             const fz = origin[2] + (k + 0.5 + 0.5 * dz) * h;
-            if (pointTriangleDist2(fx, fy, fz, a, b, c) <= dmax2) faces.add(key);
+            if (pointTriangleDist2(fx, fy, fz, a, b, c) <= dmax2) faces.set(key, [n[0], n[1], n[2]]);
           }
         }
   }
 
   const weights = new Map<number, number>();
+  const normals = new Map<number, Vec3>();
   const q = (h * h) / 4;
-  for (const key of faces) {
+  for (const [key, fn] of faces) {
     const f = key % 6;
     const cell = (key - f) / 6;
     const i = cell % nx, j = ((cell - i) / nx) % ny, k = Math.floor(cell / (nx * ny));
@@ -117,7 +130,10 @@ export function surfaceNodeWeights(g: VoxelGrid, m: TriMesh, tris: Iterable<numb
         nn[v] += dv;
         const gi = gridNodeIndex(g, nn[0], nn[1], nn[2]);
         weights.set(gi, (weights.get(gi) ?? 0) + q);
+        let nn3 = normals.get(gi);
+        if (!nn3) normals.set(gi, (nn3 = [0, 0, 0]));
+        nn3[0] += q * fn[0]; nn3[1] += q * fn[1]; nn3[2] += q * fn[2];
       }
   }
-  return weights;
+  return { weights, normals };
 }

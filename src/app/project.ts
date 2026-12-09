@@ -1,0 +1,160 @@
+/**
+ * Project file (.printcheck): model, supports, loads, material, settings and (optionally) the result.
+ *
+ * Layout before compression: "PCHK" | u32 header length | header JSON (UTF-8) | padding to 8 |
+ * binary blobs (8-byte aligned). Typed arrays in the object tree are replaced by {"$ta": index}
+ * referring to an entry in header.blobs. The whole file is gzip-compressed.
+ */
+import type { Limits } from '../core/evaluate';
+import type { Material } from '../core/materials';
+import type { SupportType } from '../core/supports';
+import type { PublicResult } from '../worker/analysis.worker';
+
+export const PROJECT_VERSION = 1;
+export const PROJECT_EXT = '.printcheck';
+
+export interface ProjectData {
+  name: string;
+  mesh: { positions: Float64Array; indices: Uint32Array };
+  bodies: number;
+  material: Material;
+  limits: Limits;
+  mode: 'fast' | 'accurate';
+  selfWeight: boolean;
+  supports: { type: SupportType; triangles: number[] }[];
+  loads: { triangles: number[]; kg: number; dir: string }[];
+  result: PublicResult | null;
+}
+
+type TA = Float64Array | Float32Array | Int32Array | Uint32Array | Uint8Array | Uint16Array | Int16Array;
+const CTORS = { Float64Array, Float32Array, Int32Array, Uint32Array, Uint8Array, Uint16Array, Int16Array } as const;
+type CtorName = keyof typeof CTORS;
+interface Blob { type: CtorName; offset: number; length: number }
+
+export class ProjectError extends Error {
+  constructor(public code: 'format' | 'version') {
+    super(code);
+  }
+}
+
+const align8 = (n: number) => (n + 7) & ~7;
+
+/** Serialize an object tree containing typed arrays into one binary buffer (uncompressed). */
+export function packBinary(root: unknown): Uint8Array {
+  const arrays: TA[] = [];
+  const blobs: Blob[] = [];
+  let offset = 0;
+  const json = JSON.stringify(root, function (this: unknown, _k, v) {
+    if (ArrayBuffer.isView(v) && !(v instanceof DataView)) {
+      const a = v as TA;
+      const type = a.constructor.name as CtorName;
+      if (!(type in CTORS)) throw new Error(`unsupported array ${type}`);
+      blobs.push({ type, offset, length: a.length });
+      arrays.push(a);
+      offset = align8(offset + a.byteLength);
+      return { $ta: blobs.length - 1 };
+    }
+    if (typeof v === 'number' && !Number.isFinite(v)) return { $num: String(v) };
+    return v;
+  });
+  const header = new TextEncoder().encode(JSON.stringify({ blobs, root: '__ROOT__' }).replace('"__ROOT__"', json));
+  const start = align8(8 + header.length);
+  const out = new Uint8Array(start + offset);
+  out.set([0x50, 0x43, 0x48, 0x4b]); // "PCHK"
+  new DataView(out.buffer).setUint32(4, header.length, true);
+  out.set(header, 8);
+  for (let i = 0; i < arrays.length; i++) {
+    const a = arrays[i];
+    out.set(new Uint8Array(a.buffer, a.byteOffset, a.byteLength), start + blobs[i].offset);
+  }
+  return out;
+}
+
+export function unpackBinary(bytes: Uint8Array): unknown {
+  if (bytes.length < 8 || String.fromCharCode(...bytes.subarray(0, 4)) !== 'PCHK') throw new ProjectError('format');
+  const hl = new DataView(bytes.buffer, bytes.byteOffset).getUint32(4, true);
+  if (8 + hl > bytes.length) throw new ProjectError('format');
+  let head: { blobs: Blob[]; root: unknown };
+  try {
+    head = JSON.parse(new TextDecoder().decode(bytes.subarray(8, 8 + hl)));
+  } catch {
+    throw new ProjectError('format');
+  }
+  const start = align8(8 + hl);
+  const revive = (v: unknown): unknown => {
+    if (Array.isArray(v)) return v.map(revive);
+    if (v && typeof v === 'object') {
+      const o = v as Record<string, unknown>;
+      if (typeof o.$ta === 'number') {
+        const b = head.blobs[o.$ta];
+        const C = CTORS[b.type];
+        if (!C) throw new ProjectError('format');
+        const n = b.length * C.BYTES_PER_ELEMENT;
+        if (start + b.offset + n > bytes.length) throw new ProjectError('format');
+        // copy into a fresh, aligned buffer
+        const copy = new Uint8Array(n);
+        copy.set(bytes.subarray(start + b.offset, start + b.offset + n));
+        return new C(copy.buffer);
+      }
+      if (typeof o.$num === 'string') return Number(o.$num);
+      const out: Record<string, unknown> = {};
+      for (const k of Object.keys(o)) out[k] = revive(o[k]);
+      return out;
+    }
+    return v;
+  };
+  return revive(head.root);
+}
+
+async function pipe(bytes: Uint8Array, stream: CompressionStream | DecompressionStream): Promise<Uint8Array> {
+  const s = new Blob([bytes as BlobPart]).stream().pipeThrough(stream);
+  return new Uint8Array(await new Response(s).arrayBuffer());
+}
+
+export async function encodeProject(p: ProjectData): Promise<Uint8Array> {
+  const doc = {
+    format: 'printcheck',
+    version: PROJECT_VERSION,
+    ...p,
+    supports: p.supports.map((s) => ({ type: s.type, triangles: Int32Array.from(s.triangles) })),
+    loads: p.loads.map((l) => ({ ...l, triangles: Int32Array.from(l.triangles) })),
+  };
+  return pipe(packBinary(doc), new CompressionStream('gzip'));
+}
+
+export async function decodeProject(bytes: Uint8Array): Promise<ProjectData> {
+  let raw: Uint8Array;
+  try {
+    raw = await pipe(bytes, new DecompressionStream('gzip'));
+  } catch {
+    throw new ProjectError('format');
+  }
+  const doc = unpackBinary(raw) as Record<string, unknown> & ProjectData & { format: string; version: number };
+  if (doc.format !== 'printcheck') throw new ProjectError('format');
+  if (typeof doc.version !== 'number' || doc.version > PROJECT_VERSION) throw new ProjectError('version');
+  if (!(doc.mesh?.positions instanceof Float64Array) || !(doc.mesh?.indices instanceof Uint32Array)) throw new ProjectError('format');
+  return {
+    name: String(doc.name ?? 'model'),
+    mesh: doc.mesh,
+    bodies: doc.bodies ?? 1,
+    material: doc.material,
+    limits: doc.limits,
+    mode: doc.mode === 'accurate' ? 'accurate' : 'fast',
+    selfWeight: !!doc.selfWeight,
+    supports: (doc.supports ?? []).map((s) => ({ type: s.type, triangles: Array.from(s.triangles) })),
+    loads: (doc.loads ?? []).map((l) => ({ ...l, triangles: Array.from(l.triangles) })),
+    result: doc.result ?? null,
+  };
+}
+
+/** Trigger a download in the browser. */
+export function download(bytes: Uint8Array, filename: string): void {
+  const url = URL.createObjectURL(new Blob([bytes as BlobPart], { type: 'application/octet-stream' }));
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}

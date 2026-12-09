@@ -14,13 +14,31 @@ export interface ArrowSpec {
 }
 
 export interface ResultView {
-  /** display surface, 9 floats per triangle */
+  /** indexed display surface */
   positions: Float32Array;
-  /** per display vertex value in [0,1] */
-  vertexValue: Float32Array;
-  vertexDisp: Float32Array;
+  indices: Uint32Array;
+  /** rgb per vertex */
+  colors: Float32Array;
+  /** displacement vector per vertex (mm) */
+  disp: Float32Array;
+  /** exaggeration factor for the deformed shape (0 = undeformed) */
   dispScale: number;
   weakPoint: Vec3 | null;
+}
+
+export interface SectionView {
+  axis: 0 | 1 | 2;
+  at: number;
+  /** cut face triangles (9 floats each) and their vertex colours */
+  positions: Float32Array;
+  colors: Float32Array;
+}
+
+/** "Nice" grid spacing (1, 5, 10, 50 … mm) for a model of the given size. */
+export function gridStep(size: number): number {
+  const steps = [0.1, 0.5, 1, 5, 10, 50, 100, 500, 1000];
+  for (const s of steps) if (size / s <= 25) return s;
+  return 1000;
 }
 
 const BASE = new THREE.Color('#c9ced6');
@@ -61,7 +79,13 @@ export class Viewer {
   private result: ResultView | null = null;
   private pulse: THREE.Mesh | null = null;
   private resultObject: THREE.Mesh | null = null;
+  private resultKey: { positions: Float32Array; indices: Uint32Array } | null = null;
+  private floor = new THREE.Group();
+  private sectionObject: THREE.Mesh | null = null;
+  private clip: THREE.Plane[] = [];
   private disposed = false;
+  /** called with the floor grid spacing in mm whenever the model changes */
+  onGrid: ((step: number) => void) | null = null;
   onPick: ((tri: number) => void) | null = null;
   pickEnabled = false;
 
@@ -69,6 +93,7 @@ export class Viewer {
     this.renderer = new THREE.WebGLRenderer({ antialias: true, preserveDrawingBuffer: true });
     this.renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
     this.renderer.setClearColor('#f4f5f7');
+    this.renderer.localClippingEnabled = true;
     container.appendChild(this.renderer.domElement);
     this.camera = new THREE.PerspectiveCamera(40, 1, 0.1, 1e5);
     this.camera.up.set(0, 0, 1);
@@ -81,6 +106,7 @@ export class Viewer {
     this.camera.add(dl);
     this.scene.add(this.camera);
     this.scene.add(this.overlay);
+    this.scene.add(this.floor);
 
     let down: { x: number; y: number } | null = null;
     const el = this.renderer.domElement;
@@ -175,9 +201,56 @@ export class Viewer {
     const eg = new THREE.EdgesGeometry(g, 30);
     this.edges = new THREE.LineSegments(eg, new THREE.LineBasicMaterial({ color: '#4a5060', transparent: true, opacity: 0.35 }));
     this.scene.add(this.edges);
+    this.buildFloor(m);
     this.fit();
     this.repaint();
   }
+
+  /** Floor grid in the XY plane at the lowest point of the model, plus a small XYZ axis cross. */
+  private buildFloor(m: TriMesh) {
+    for (const c of [...this.floor.children]) {
+      this.floor.remove(c);
+      (c as THREE.Mesh).geometry?.dispose();
+    }
+    const p = m.positions;
+    const min = [Infinity, Infinity, Infinity], max = [-Infinity, -Infinity, -Infinity];
+    for (let i = 0; i < p.length; i += 3)
+      for (let d = 0; d < 3; d++) {
+        min[d] = Math.min(min[d], p[i + d]);
+        max[d] = Math.max(max[d], p[i + d]);
+      }
+    const size = Math.max(max[0] - min[0], max[1] - min[1], max[2] - min[2]) || 1;
+    const step = gridStep(size);
+    const major = step * 5 <= size ? step * 5 : step * 10;
+    const pad = size * 0.6;
+    const x0 = Math.floor((min[0] - pad) / major) * major, x1 = Math.ceil((max[0] + pad) / major) * major;
+    const y0 = Math.floor((min[1] - pad) / major) * major, y1 = Math.ceil((max[1] + pad) / major) * major;
+    const z = min[2] - size * 0.002;
+    const minor: number[] = [], majorL: number[] = [];
+    const eps = step * 1e-6;
+    for (let x = x0; x <= x1 + eps; x += step) {
+      const isMajor = Math.abs(x / major - Math.round(x / major)) < 1e-6;
+      (isMajor ? majorL : minor).push(x, y0, z, x, y1, z);
+    }
+    for (let y = y0; y <= y1 + eps; y += step) {
+      const isMajor = Math.abs(y / major - Math.round(y / major)) < 1e-6;
+      (isMajor ? majorL : minor).push(x0, y, z, x1, y, z);
+    }
+    const lines = (arr: number[], color: string, opacity: number) => {
+      const g = new THREE.BufferGeometry();
+      g.setAttribute('position', new THREE.Float32BufferAttribute(arr, 3));
+      return new THREE.LineSegments(g, new THREE.LineBasicMaterial({ color, transparent: true, opacity, depthWrite: false }));
+    };
+    this.floor.add(lines(minor, '#9aa3b2', 0.35), lines(majorL, '#6b7486', 0.6));
+    // small axis cross next to the lower front corner of the model
+    const L = step * 2;
+    const o = new THREE.Vector3(min[0] - step * 3, min[1] - step * 3, z);
+    const ax = (dir: [number, number, number], color: string) =>
+      new THREE.ArrowHelper(new THREE.Vector3(...dir), o, L, color, L * 0.25, L * 0.12);
+    this.floor.add(ax([1, 0, 0], '#e03131'), ax([0, 1, 0], '#2f9e44'), ax([0, 0, 1], '#2f6fdb'));
+    this.onGrid?.(step);
+  }
+
 
   /** Screen (client) coordinates of a world point. */
   project(p: Vec3): { x: number; y: number } {
@@ -222,33 +295,42 @@ export class Viewer {
 
   setResult(r: ResultView | null): void {
     this.result = r;
-    if (this.resultObject) {
+    const same = r && this.resultObject && this.resultKey &&
+      this.resultKey.positions === r.positions && this.resultKey.indices === r.indices;
+    if (!same && this.resultObject) {
       this.scene.remove(this.resultObject);
       this.resultObject.geometry.dispose();
       this.resultObject = null;
+      this.resultKey = null;
     }
     if (r && this.object) {
       const n = r.positions.length / 3;
-      const pos = new Float32Array(r.positions.length);
-      for (let i = 0; i < pos.length; i++) pos[i] = r.positions[i] + r.dispScale * r.vertexDisp[i];
-      const col = new Float32Array(n * 3);
-      const c = new THREE.Color();
-      for (let i = 0; i < n; i++) {
-        stressColor(r.vertexValue[i], c);
-        col[i * 3] = c.r; col[i * 3 + 1] = c.g; col[i * 3 + 2] = c.b;
+      if (!this.resultObject) {
+        const g = new THREE.BufferGeometry();
+        g.setAttribute('position', new THREE.BufferAttribute(new Float32Array(n * 3), 3));
+        g.setAttribute('color', new THREE.BufferAttribute(new Float32Array(n * 3), 3));
+        g.setIndex(new THREE.BufferAttribute(r.indices, 1));
+        this.resultObject = new THREE.Mesh(
+          g,
+          new THREE.MeshStandardMaterial({
+            vertexColors: true, metalness: 0.05, roughness: 0.75, flatShading: true,
+            polygonOffset: true, polygonOffsetFactor: 1, polygonOffsetUnits: 1,
+            clippingPlanes: this.clip, side: THREE.DoubleSide,
+          }),
+        );
+        this.resultKey = { positions: r.positions, indices: r.indices };
+        this.scene.add(this.resultObject);
       }
-      const g = new THREE.BufferGeometry();
-      g.setAttribute('position', new THREE.BufferAttribute(pos, 3));
-      g.setAttribute('color', new THREE.BufferAttribute(col, 3));
+      const g = this.resultObject.geometry;
+      const pos = g.getAttribute('position') as THREE.BufferAttribute;
+      const pa = pos.array as Float32Array;
+      for (let i = 0; i < pa.length; i++) pa[i] = r.positions[i] + r.dispScale * r.disp[i];
+      pos.needsUpdate = true;
+      const col = g.getAttribute('color') as THREE.BufferAttribute;
+      (col.array as Float32Array).set(r.colors);
+      col.needsUpdate = true;
       g.computeVertexNormals();
-      this.resultObject = new THREE.Mesh(
-        g,
-        new THREE.MeshStandardMaterial({
-          vertexColors: true, metalness: 0.05, roughness: 0.75, flatShading: true,
-          polygonOffset: true, polygonOffsetFactor: 1, polygonOffsetUnits: 1,
-        }),
-      );
-      this.scene.add(this.resultObject);
+      g.computeBoundingSphere();
     }
     // The original mesh stays as a neutral backing surface (hides seams of the subdivided result
     // mesh); it is hidden when the deformed shape is shown.
@@ -257,8 +339,38 @@ export class Viewer {
       this.repaint();
     }
     if (this.edges) this.edges.visible = !(r && r.dispScale !== 0);
+    if (!r) this.setSection(null);
     this.clearOverlay(true);
     this.addWeakMarker();
+  }
+
+  /** Cut the result open: everything beyond the plane is hidden, the cut face is coloured. */
+  setSection(sec: SectionView | null): void {
+    if (this.sectionObject) {
+      this.scene.remove(this.sectionObject);
+      this.sectionObject.geometry.dispose();
+      this.sectionObject = null;
+    }
+    this.clip.length = 0;
+    if (sec) {
+      // keep the half that is farther from the camera, so the cut face looks towards the viewer
+      // (tiny offset so the cut face itself is not clipped)
+      const s = this.camera.position.getComponent(sec.axis) > sec.at ? -1 : 1;
+      const n = new THREE.Vector3();
+      n.setComponent(sec.axis, s);
+      this.clip.push(new THREE.Plane(n, -s * sec.at + 1e-4 * this.size));
+      const g = new THREE.BufferGeometry();
+      g.setAttribute('position', new THREE.BufferAttribute(sec.positions, 3));
+      g.setAttribute('color', new THREE.BufferAttribute(sec.colors, 3));
+      this.sectionObject = new THREE.Mesh(g, new THREE.MeshBasicMaterial({ vertexColors: true, side: THREE.DoubleSide }));
+      this.scene.add(this.sectionObject);
+    }
+    for (const o of [this.object, this.edges, this.resultObject]) {
+      if (!o) continue;
+      const m = o.material as THREE.Material;
+      m.clippingPlanes = this.clip.length ? this.clip : null;
+      m.needsUpdate = true;
+    }
   }
 
   private clearOverlay(onlyMarker = false) {
@@ -301,7 +413,7 @@ export class Viewer {
       const d = (q[v * 3] - p[0]) ** 2 + (q[v * 3 + 1] - p[1]) ** 2 + (q[v * 3 + 2] - p[2]) ** 2;
       if (d < bd) { bd = d; best = v; }
     }
-    return [0, 1, 2].map((d) => p[d] + r.dispScale * r.vertexDisp[best * 3 + d]) as Vec3;
+    return [0, 1, 2].map((d) => p[d] + r.dispScale * r.disp[best * 3 + d]) as Vec3;
   }
 
   private repaint() {

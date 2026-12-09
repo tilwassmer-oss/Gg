@@ -259,16 +259,55 @@ export function floodSelect(m: TriMesh, adj: Int32Array, seed: number, tolDeg: n
 }
 
 /**
- * Non-indexed triangle soup for result display: every triangle is uniformly subdivided so that
- * no edge is longer than maxEdge (approximately). The total triangle count is capped.
+ * Flood fill that follows smoothly curved surfaces (e.g. the wall of a hole): a neighbour is added
+ * when its normal deviates by at most tolDeg from the normal of the triangle it is reached from.
  */
-export function subdivideForDisplay(m: TriMesh, maxEdge: number, maxTriangles = 400_000): Float32Array {
+export function floodSelectSmooth(m: TriMesh, adj: Int32Array, seed: number, tolDeg: number): number[] {
+  const cosTol = Math.cos((tolDeg * Math.PI) / 180);
+  const nT = m.indices.length / 3;
+  const normals = new Float64Array(nT * 3);
+  const tmp: Vec3 = [0, 0, 0];
+  const getN = (t: number) => {
+    if (normals[t * 3] === 0 && normals[t * 3 + 1] === 0 && normals[t * 3 + 2] === 0) {
+      triangleNormal(m, t, tmp);
+      normals[t * 3] = tmp[0]; normals[t * 3 + 1] = tmp[1]; normals[t * 3 + 2] = tmp[2];
+    }
+    return t * 3;
+  };
+  const visited = new Uint8Array(nT);
+  const stack = [seed];
+  visited[seed] = 1;
+  const out: number[] = [];
+  while (stack.length) {
+    const t = stack.pop()!;
+    out.push(t);
+    const a = getN(t);
+    for (let e = 0; e < 3; e++) {
+      const o = adj[t * 3 + e];
+      if (o < 0 || visited[o]) continue;
+      const b = getN(o);
+      if (normals[a] * normals[b] + normals[a + 1] * normals[b + 1] + normals[a + 2] * normals[b + 2] >= cosTol) {
+        visited[o] = 1;
+        stack.push(o);
+      }
+    }
+  }
+  return out;
+}
+
+/**
+ * Indexed surface for result display: every triangle is uniformly subdivided so that no edge is
+ * longer than maxEdge (approximately); coincident vertices are shared. The triangle count is capped.
+ */
+export function subdivideForDisplay(
+  m: TriMesh, maxEdge: number, maxTriangles = 300_000,
+): { positions: Float32Array; indices: Uint32Array } {
   const p = m.positions, ix = m.indices;
   const nTri = ix.length / 3;
   const len = (a: number, b: number) => Math.hypot(p[a] - p[b], p[a + 1] - p[b + 1], p[a + 2] - p[b + 2]);
   const levels = new Uint16Array(nTri);
   let edge = maxEdge;
-  for (let attempt = 0; attempt < 20; attempt++) {
+  for (let attempt = 0; attempt < 30; attempt++) {
     let total = 0;
     for (let t = 0; t < nTri; t++) {
       const a = ix[t * 3] * 3, b = ix[t * 3 + 1] * 3, c = ix[t * 3 + 2] * 3;
@@ -278,27 +317,34 @@ export function subdivideForDisplay(m: TriMesh, maxEdge: number, maxTriangles = 
       total += n * n;
     }
     if (total <= maxTriangles) break;
-    edge *= 1.5;
+    edge *= 1.4;
   }
-  let total = 0;
-  for (let t = 0; t < nTri; t++) total += levels[t] * levels[t];
-  const out = new Float32Array(total * 9);
-  let o = 0;
-  const P = (a: number, b: number, c: number, i: number, j: number, n: number, d: number) =>
-    p[a + d] + ((p[b + d] - p[a + d]) * i) / n + ((p[c + d] - p[a + d]) * j) / n;
+  const bb = meshBBox(m);
+  const tol = (Math.hypot(bb.max[0] - bb.min[0], bb.max[1] - bb.min[1], bb.max[2] - bb.min[2]) || 1) * 1e-7;
+  const map = new Map<string, number>();
+  const pos: number[] = [];
+  const idx: number[] = [];
   for (let t = 0; t < nTri; t++) {
     const a = ix[t * 3] * 3, b = ix[t * 3 + 1] * 3, c = ix[t * 3 + 2] * 3;
     const n = levels[t];
-    const put = (i: number, j: number) => {
-      for (let d = 0; d < 3; d++) out[o++] = P(a, b, c, i, j, n, d);
+    const vid = (i: number, j: number): number => {
+      const x = p[a] + ((p[b] - p[a]) * i) / n + ((p[c] - p[a]) * j) / n;
+      const y = p[a + 1] + ((p[b + 1] - p[a + 1]) * i) / n + ((p[c + 1] - p[a + 1]) * j) / n;
+      const z = p[a + 2] + ((p[b + 2] - p[a + 2]) * i) / n + ((p[c + 2] - p[a + 2]) * j) / n;
+      const key = `${Math.round(x / tol)},${Math.round(y / tol)},${Math.round(z / tol)}`;
+      let v = map.get(key);
+      if (v === undefined) {
+        v = pos.length / 3;
+        pos.push(x, y, z);
+        map.set(key, v);
+      }
+      return v;
     };
     for (let j = 0; j < n; j++)
       for (let i = 0; i + j < n; i++) {
-        put(i, j); put(i + 1, j); put(i, j + 1);
-        if (i + j + 1 < n) {
-          put(i + 1, j); put(i + 1, j + 1); put(i, j + 1);
-        }
+        idx.push(vid(i, j), vid(i + 1, j), vid(i, j + 1));
+        if (i + j + 1 < n) idx.push(vid(i + 1, j), vid(i + 1, j + 1), vid(i, j + 1));
       }
   }
-  return out;
+  return { positions: new Float32Array(pos), indices: new Uint32Array(idx) };
 }

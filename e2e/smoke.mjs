@@ -1,5 +1,6 @@
 // End-to-end smoke test: node e2e/smoke.mjs [url] [screenshotDir]
-// Loads the example bracket, clamps the wall face, puts 5 kg on the arm, runs "fast" and checks the result.
+// Loads the example bracket, clamps the wall face, puts 5 kg on the arm, runs "fast", then exercises the result
+// screen (what-if slider, material comparison, view modes, section, project save/reopen) and STEP import.
 import { createRequire } from 'node:module';
 const require = createRequire(import.meta.url);
 const { chromium } = require('playwright');
@@ -34,21 +35,62 @@ await page.locator('.load input[type=number]').fill('5');
 await page.screenshot({ path: `${out}/setup.png` });
 const t0 = Date.now();
 await page.getByRole('button', { name: 'Berechnen' }).click();
-await page.locator('.result').waitFor({ timeout: 120000 });
+await page.locator('.result-panel').waitFor({ timeout: 120000 });
 const secs = (Date.now() - t0) / 1000;
 await page.waitForTimeout(500);
 await page.screenshot({ path: `${out}/result.png` });
-const text = await page.locator('.result').innerText();
+const text = await page.locator('.result-panel').innerText();
 console.log(text.replace(/\n+/g, ' | '));
 console.log(`wall time ${secs.toFixed(1)} s`);
+const verdictClass = async () => (await page.locator('.verdict').getAttribute('class')).replace('verdict', '').trim();
+const rating0 = await verdictClass();
+
+// what if: much higher load -> red
+await page.locator('.kg-input').fill('500');
+await page.locator('.kg-input').press('Enter');
+await page.waitForTimeout(300);
+const ratingHigh = await verdictClass();
+console.log(`rating at 5 kg: ${rating0}, at 500 kg: ${ratingHigh}`);
+await page.screenshot({ path: `${out}/whatif.png` });
+await page.getByRole('button', { name: /↺/ }).click();
+
+// material comparison: pick ABS
+await page.locator('table.compare tr', { hasText: 'ABS' }).click();
+const current = await page.locator('table.compare tr.current').innerText();
+console.log('current material row:', current.replace(/\s+/g, ' '));
+
+// view modes and section
+await page.getByRole('button', { name: 'Sicherheit' }).click();
+await page.waitForTimeout(200);
+await page.screenshot({ path: `${out}/safety.png` });
+await page.getByRole('button', { name: 'Spannung' }).click();
+await page.locator('.seg button', { hasText: /^Y$/ }).click();
+await page.waitForTimeout(300);
+await page.screenshot({ path: `${out}/section.png` });
+
+// save project, load something else, reopen the project
+const [dl] = await Promise.all([page.waitForEvent('download'), page.locator('.result-panel').getByRole('button', { name: /Projekt speichern/ }).click()]);
+const projPath = `${out}/bracket.printcheck`;
+await dl.saveAs(projPath);
+await page.getByRole('button', { name: /Bearbeiten/ }).click();
+await page.getByText('Beispiel laden').click();
+await page.waitForTimeout(300);
+const noResultBefore = (await page.locator('.result-panel').count()) === 0;
+await page.locator('input[type=file]').setInputFiles(projPath);
+await page.locator('.result-panel').waitFor({ timeout: 20000 });
+const reopened = await page.locator('.result-panel').innerText();
+console.log('reopened:', reopened.split('\n').slice(0, 6).join(' | '));
+await page.screenshot({ path: `${out}/reopened.png` });
+
 // language switch
 await page.getByRole('button', { name: 'English' }).click();
-const en = await page.locator('.result h2').innerText();
-console.log('EN title:', en);
+const en = (await page.locator('.back').innerText()).replace('←', '').trim();
+console.log('EN back button:', en);
 await page.screenshot({ path: `${out}/result-en.png` });
+await page.getByRole('button', { name: 'Deutsch' }).click();
+await page.getByRole('button', { name: /Bearbeiten/ }).click();
 
 // STEP import (OpenCascade WASM in a worker)
-await page.getByRole('button', { name: 'Deutsch' }).click();
 const stepPath = new URL('./fixtures/bracket.step', import.meta.url).pathname;
 await page.locator('input[type=file]').setInputFiles(stepPath);
 await page.getByText(/bracket\.step:/).waitFor({ timeout: 60000 });
@@ -64,4 +106,12 @@ if (errors.length) {
   console.error('page errors:', errors);
   process.exit(1);
 }
-if (!/Sicherheitsfaktor/.test(text) || en !== 'Result') process.exit(1);
+const checks = {
+  sfShown: /Sicherheitsfaktor/.test(text),
+  redAtHighLoad: ratingHigh === 'red',
+  absSelected: /ABS/.test(current),
+  reopened: noResultBefore && /Sicherheitsfaktor/.test(reopened),
+  english: en === 'Edit',
+};
+console.log(checks);
+if (Object.values(checks).some((v) => !v)) process.exit(1);

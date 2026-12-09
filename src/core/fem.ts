@@ -37,6 +37,29 @@ export interface Level {
   pW?: Float64Array;
   /** dense Cholesky factor (coarsest level only) */
   chol?: Float64Array;
+  /** penalty springs: node ids and symmetric 3x3 blocks (xx, yy, zz, xy, yz, zx) */
+  penNode: Int32Array;
+  penS: Float64Array;
+}
+
+/** Set penalty springs from a node -> 6-component block map. */
+export function setPenalty(L: Level, blocks: Map<number, Float64Array>): void {
+  const ids = [...blocks.keys()].sort((a, b) => a - b);
+  L.penNode = Int32Array.from(ids);
+  L.penS = new Float64Array(ids.length * 6);
+  ids.forEach((n, i) => L.penS.set(blocks.get(n)!, i * 6));
+}
+
+/** y += S x for all penalty blocks. */
+function applyPenalty(L: Level, x: Float64Array, y: Float64Array): void {
+  const { penNode, penS } = L;
+  for (let i = 0; i < penNode.length; i++) {
+    const n3 = penNode[i] * 3, o = i * 6;
+    const x0 = x[n3], x1 = x[n3 + 1], x2 = x[n3 + 2];
+    y[n3] += penS[o] * x0 + penS[o + 3] * x1 + penS[o + 5] * x2;
+    y[n3 + 1] += penS[o + 3] * x0 + penS[o + 1] * x1 + penS[o + 4] * x2;
+    y[n3 + 2] += penS[o + 5] * x0 + penS[o + 4] * x1 + penS[o + 2] * x2;
+  }
 }
 
 /** Build a level from per-cell weights (0 = empty). */
@@ -81,6 +104,7 @@ export function buildLevel(
     nx, ny, nz, h, nEl, elNodes, elW, elCell, nNodes,
     nodeGrid: Int32Array.from(nodeGridList), gridToNode,
     fixed: new Uint8Array(nNodes * 3), Ke, K1: Ke1, scale: E * h, diag: new Float64Array(nNodes * 3), lmax: 4,
+    penNode: new Int32Array(0), penS: new Float64Array(0),
   };
 }
 
@@ -97,6 +121,8 @@ export function computeDiag(L: Level): void {
       }
     }
   }
+  for (let i = 0; i < L.penNode.length; i++)
+    for (let d = 0; d < 3; d++) diag[L.penNode[i] * 3 + d] += L.penS[i * 6 + d];
   for (let i = 0; i < diag.length; i++) if (fixed[i] || diag[i] === 0) diag[i] = 1;
 }
 
@@ -156,6 +182,7 @@ function kernelFor(K1: Float64Array): Kernel {
 export function matvec(L: Level, x: Float64Array, y: Float64Array): void {
   y.fill(0);
   kernelFor(L.K1)(L.elNodes, L.elW, L.nEl, L.scale, x, y);
+  if (L.penNode.length) applyPenalty(L, x, y);
   const fixed = L.fixed;
   for (let i = 0; i < y.length; i++) if (fixed[i]) y[i] = 0;
 }
@@ -180,6 +207,10 @@ export function coarsen(fine: Level, Ke1: Float64Array, E: number): Level {
   const idx: number[] = [];
   const wts: number[] = [];
   const I = [0, 0], Wi = [0, 0], J = [0, 0], Wj = [0, 0], K = [0, 0], Wk = [0, 0];
+  // penalty blocks are lumped onto coarse nodes with the interpolation weights (row-sum lumping)
+  const penOf = new Int32Array(fine.nNodes).fill(-1);
+  for (let i = 0; i < fine.penNode.length; i++) penOf[fine.penNode[i]] = i;
+  const coarsePen = new Map<number, Float64Array>();
   const split = (f: number, out: number[], w: number[]): number => {
     if ((f & 1) === 0) { out[0] = f >> 1; w[0] = 1; return 1; }
     out[0] = (f - 1) >> 1; out[1] = (f + 1) >> 1; w[0] = 0.5; w[1] = 0.5; return 2;
@@ -198,12 +229,20 @@ export function coarsen(fine: Level, Ke1: Float64Array, E: number): Level {
           idx.push(cn);
           wts.push(Wi[a] * Wj[b] * Wk[c]);
           for (let d = 0; d < 3; d++) if (fixedHere[d]) coarse.fixed[cn * 3 + d] = 1;
+          const pi = penOf[n];
+          if (pi >= 0) {
+            let blk = coarsePen.get(cn);
+            if (!blk) coarsePen.set(cn, (blk = new Float64Array(6)));
+            const w = Wi[a] * Wj[b] * Wk[c];
+            for (let q = 0; q < 6; q++) blk[q] += w * fine.penS[pi * 6 + q];
+          }
         }
     pPtr[n + 1] = idx.length;
   }
   fine.pPtr = pPtr;
   fine.pIdx = Int32Array.from(idx);
   fine.pW = Float64Array.from(wts);
+  setPenalty(coarse, coarsePen);
   computeDiag(coarse);
   return coarse;
 }
@@ -224,6 +263,15 @@ export function factorCoarsest(L: Level): void {
         A[ga * n + gb] += w * Ke[a * 24 + b];
       }
     }
+  }
+  const SI = [[0, 3, 5], [3, 1, 4], [5, 4, 2]];
+  for (let i = 0; i < L.penNode.length; i++) {
+    const n3 = L.penNode[i] * 3;
+    for (let a = 0; a < 3; a++)
+      for (let b = 0; b < 3; b++) {
+        if (fixed[n3 + a] || fixed[n3 + b]) continue;
+        A[(n3 + a) * n + n3 + b] += L.penS[i * 6 + SI[a][b]];
+      }
   }
   let maxd = 0;
   for (let i = 0; i < n; i++) maxd = Math.max(maxd, A[i * n + i]);

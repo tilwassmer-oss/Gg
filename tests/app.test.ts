@@ -36,7 +36,7 @@ describe('i18n', () => {
     const keys = [
       ...['voxelize', 'setup', 'solveLoad', 'solveWeight', 'post'].map((s) => `stage.${s}`),
       ...['floatingRemoved', 'thinWalls', 'notConverged', 'loadOnRemoved'].map((s) => `warn.${s}`),
-      ...['noFixed', 'noLoad', 'empty', 'fixedNotOnPart'].map((s) => `error.${s}`),
+      ...['noFixed', 'noLoad', 'empty', 'fixedNotOnPart', 'underconstrained'].map((s) => `error.${s}`),
       ...['down', 'up', '+x', '-x', '+y', '-y', 'normal'].map((s) => `dir.${s}`),
       ...['green', 'yellow', 'red'].map((s) => `result.${s}`),
     ];

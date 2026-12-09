@@ -23,7 +23,10 @@ ctx.onmessage = (ev: MessageEvent<WorkerIn>) => {
       ctx.postMessage({ type: 'progress', stage, fraction } satisfies WorkerOut);
     });
     const { fe: _fe, ...pub } = res;
-    ctx.postMessage({ type: 'done', result: pub } satisfies WorkerOut, [pub.vertexStress.buffer, pub.vertexDisp.buffer, pub.displayPositions.buffer]);
+    const d = pub.data;
+    const buffers = [d.grid.occ, d.nodes.grid, d.nodes.q, d.nodes.uG, d.nodes.uL, d.nodes.candidate,
+      d.display.positions, d.display.indices, d.display.q, d.display.uG, d.display.uL].map((a) => a.buffer as ArrayBuffer);
+    ctx.postMessage({ type: 'done', result: pub } satisfies WorkerOut, [...new Set(buffers)]);
   } catch (e) {
     const code = e instanceof AnalysisError ? e.code : 'generic';
     ctx.postMessage({ type: 'error', code, message: String((e as Error)?.message ?? e) } satisfies WorkerOut);

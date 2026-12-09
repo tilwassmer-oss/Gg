@@ -18,7 +18,7 @@ export function rate(sf: number, limits: Limits = DEFAULT_LIMITS): Rating {
 }
 
 /** Quadratic form of von Mises squared: Q(a,b) with vm(s)^2 = Q(s,s). */
-function vmBilinear(a: ArrayLike<number>, ao: number, b: ArrayLike<number>, bo: number): number {
+export function vmBilinear(a: ArrayLike<number>, ao: number, b: ArrayLike<number>, bo: number): number {
   const a0 = a[ao], a1 = a[ao + 1], a2 = a[ao + 2];
   const b0 = b[bo], b1 = b[bo + 1], b2 = b[bo + 2];
   return (

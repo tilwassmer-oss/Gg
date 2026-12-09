@@ -3,9 +3,19 @@
 Web-App, mit der Maker ohne FEM-Kenntnisse prüfen können, ob ein 3D-Druckteil eine Last aushält
 und wo es zuerst versagt. Läuft komplett im Browser – keine Installation, kein Server, keine Uploads.
 
-**Bedienung:** Modell laden (STL/STEP/OBJ/3MF, mm) → Material wählen → Fläche(n) *fest einspannen* →
-Fläche(n) mit *Last in kg* belegen → *Berechnen*. Ergebnis: Ampel, Sicherheitsfaktor,
-„Hält bis ca. X kg“ und die markierte Schwachstelle.
+**Bedienung:** Modell laden (STL/STEP/OBJ/3MF, mm) → Material wählen → Lagerung(en) setzen
+(📌 *Fest*, ↔ *Gleitend* oder ⚙ *Bolzen* in einer Bohrung) → Fläche(n) mit *Last in kg* belegen →
+*Berechnen*. Danach öffnet sich der **Ergebnis-Screen**:
+
+- Ampel, Sicherheitsfaktor, „Hält bis ca. X kg“, markierte Schwachstelle
+- **Was wäre wenn:** Last-Regler – Ampel, Werte und Farben ändern sich live, ohne neu zu rechnen
+- **Materialvergleich** PLA/PETG/ABS/ASA (Klick übernimmt das Material, ebenfalls ohne Neurechnung)
+- Ansichten **Spannung / Verformung / Sicherheit**, überhöhte Verformung, **Schnittebene** X/Y/Z
+- **Projekt speichern** als `.printcheck` (Modell, Lagerungen, Lasten, Material, Ergebnis) – beim
+  Öffnen erscheint das Ergebnis sofort; außerdem „Bild speichern“
+
+Erklärtexte und der Hinweis zur Genauigkeit liegen hinter den ⓘ-Knöpfen; ein Bodenraster
+(Maßstab unten links) und ein XYZ-Achsenkreuz helfen bei der Orientierung.
 
 > ⚠️ Abschätzung: Das Teil wird als massiv und isotrop angenommen. Druckrichtung, Schichthaftung,
 > Infill und Wände werden (noch) nicht berücksichtigt – dafür gibt es den konservativen
@@ -32,6 +42,8 @@ Default-Branch auf GitHub Pages (Repo-Einstellung *Pages → Source: GitHub Acti
 | Voxelisierung | Strahl-Paritätstest je Gitter-Säule; Voxelgröße aus Zielanzahl (Schnell ≈ 25 k, Genau ≈ 200 k), an die dünnste Abmessung angepasst | `src/core/voxelize.ts` |
 | Element | 8-Knoten-Hexaeder mit inkompatiblen Moden (Wilson/Taylor), statisch kondensiert – kein Shear-Locking bei Biegung. Alle Voxel gleich ⇒ eine Elementmatrix | `src/core/hex8.ts` |
 | Randbedingungen | markierte Dreiecke → freie Voxel-Flächen (Abstand + Normalenrichtung); Last flächengewichtet verteilt; Eigengewicht auf exaktes CAD-Volumen normiert | `src/core/bc.ts` |
+| Lagerungen | *Fest*: alle Knoten-Freiheitsgrade gesperrt. *Gleitend* / *Bolzen*: Penalty-Federn k·n nᵀ je Knoten (Flächennormale bzw. radial + axial zur per Eigenwertzerlegung bestimmten Bohrungsachse), matrixfrei und im Multigrid mitvergröbert. Vorab Starrkörper-Check (Rang der 6×6-Gram-Matrix je Bauteil) → klare Meldung bei unzureichender Lagerung | `src/core/supports.ts` |
+| Was wäre wenn | linear ⇒ je Knoten werden die Koeffizienten von vM² = ρ²Q_GG + 2ρλQ_GL + λ²Q_LL und die Verschiebungen u_G, u_L gespeichert; Last λ, Dichte ρ und E-Modul lassen sich so exakt umrechnen (gleiches ν vorausgesetzt) | `src/core/whatif.ts` |
 | Löser | matrixfreies CG, vorkonditioniert mit geometrischem Multigrid (V-Zyklus, Chebyshev-Glätter, dichte Cholesky auf grobem Gitter); Element-Kernel zur Laufzeit generiert | `src/core/fem.ts` |
 | Spannungen | Gauß-Punkt-Spannungen auf Knoten extrapoliert und gemittelt, tangentiale Glättung an der Oberfläche (entfernt Treppenstufen-Artefakte) | `src/core/analysis.ts` |
 | Bewertung | von Mises; Zone von 2 „Schnell“-Voxeln um Einspannungen/Lastflächen wird ausgeklammert (Singularitäten); σ_zul = Festigkeit × Abminderung; „hält bis“ löst vM(σ_G + λσ_L) = σ_zul | `src/core/evaluate.ts` |
@@ -54,9 +66,13 @@ CAD-Geometrie):
 | Rundstab (Treppenstufen-Oberfläche) | σ = F/A, Verlängerung, Maximum | < 5 % |
 | um 30° gedrehter Kragbalken | Durchbiegung, Maximum | < 5 % |
 | Netzkonvergenz | 3 Voxelgrößen, Änderung der feinsten zwei | < 2 % |
+| Balken auf zwei Bolzen (Querbohrungen), Mittellast | Durchbiegung, Biegespannung | 0,5 % / 0,4 % |
+| Zugstab auf drei gleitenden Flächen | σ = F/A, Verlängerung (exakt einachsig) | < 1 % |
+| Was wäre wenn | Laständerung bzw. Materialwechsel PLA→ABS vs. echte Neurechnung | < 10⁻⁶ |
 
 Dazu Element-Tests (Symmetrie, Starrkörpermoden, Patch-Test), Voxelisierung, Import,
-Fehlerfälle und Vollständigkeit der Übersetzungen (DE/EN).
+Fehlerfälle (u. a. nur ein Bolzen / nur eine Auflage ⇒ „nicht ausreichend gelagert“),
+Projektdatei-Round-Trip und Vollständigkeit der Übersetzungen (DE/EN).
 
 ## Bekannte Grenzen
 - **Scharfe Innenecken** (ohne Radius) sind mathematische Spannungssingularitäten: die Spitzenspannung
@@ -66,11 +82,15 @@ Fehlerfälle und Vollständigkeit der Übersetzungen (DE/EN).
   werden gewarnt.
 - Feste Einspannung ist ideal starr (Querdehnung behindert) → leicht erhöhte Spannungen direkt an der
   Einspannung; diese Zone wird bei der Bewertung ausgeklammert.
+- *Gleitend* ist beidseitig (kein Abheben) und reibungsfrei. Eine breite Auflagefläche verhindert
+  dadurch auch das Kippen und wirkt teilweise wie eine Einspannung – für eine echte „gelenkige“
+  Lagerung den Bolzen verwenden.
+- Materialvergleich und Was-wäre-wenn vernachlässigen Unterschiede in der Querkontraktionszahl ν.
 - Laufzeit (Desktop): Schnell ≈ 5 s, Genau ≈ 30–60 s.
 
 ## Nicht in Version 1
 Druckeinflüsse (Druckrichtung, Schichthaftung, Infill, Wände – wichtigste Erweiterung für v2),
-Schraubenlöcher als Lager, lose Auflage, Kontakt, Baugruppen, Knicken, Ermüdung, Plastizität, TPU.
+Kontakt/Abheben, Baugruppen, Knicken, Ermüdung, Plastizität, TPU.
 
 ## Lizenzen
 three.js (MIT), Preact (MIT), occt-import-js (LGPL-2.1, OpenCascade) – siehe `node_modules/*/LICENSE`.
