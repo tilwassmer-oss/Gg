@@ -1,0 +1,434 @@
+/**
+ * Matrix-free voxel FEM: grid levels, multigrid V-cycle preconditioner and PCG solver.
+ * All elements of a level are identical cubes, so a single 24x24 element matrix is used.
+ */
+
+export interface Level {
+  /** cell dims and edge length */
+  nx: number;
+  ny: number;
+  nz: number;
+  h: number;
+  nEl: number;
+  /** 8 node ids per element (local order as in hex8.NODE_SIGNS) */
+  elNodes: Int32Array;
+  /** stiffness weight per element (fill fraction on coarse levels), null = all 1 */
+  elW: Float64Array | null;
+  /** grid cell index of each element */
+  elCell: Int32Array;
+  nNodes: number;
+  /** grid node index of each node */
+  nodeGrid: Int32Array;
+  /** grid node index -> node id, -1 if inactive */
+  gridToNode: Int32Array;
+  /** 1 = Dirichlet (zero displacement), per DOF */
+  fixed: Uint8Array;
+  /** scaled element matrix (E*h*K1) */
+  Ke: Float64Array;
+  diag: Float64Array;
+  /** estimate of the largest eigenvalue of D^-1 K (for the Chebyshev smoother) */
+  lmax: number;
+  /** prolongation from the next coarser level to this one (CSR over this level's nodes) */
+  pPtr?: Int32Array;
+  pIdx?: Int32Array;
+  pW?: Float64Array;
+  /** dense Cholesky factor (coarsest level only) */
+  chol?: Float64Array;
+}
+
+/** Build a level from per-cell weights (0 = empty). */
+export function buildLevel(
+  nx: number, ny: number, nz: number, h: number,
+  cellW: Float64Array | Uint8Array, Ke1: Float64Array, E: number, weighted: boolean,
+): Level {
+  const gx = nx + 1, gy = ny + 1;
+  const gridToNode = new Int32Array(gx * gy * (nz + 1)).fill(-1);
+  let nEl = 0;
+  for (let c = 0; c < cellW.length; c++) if (cellW[c] > 0) nEl++;
+  const elNodes = new Int32Array(nEl * 8);
+  const elCell = new Int32Array(nEl);
+  const elW = weighted ? new Float64Array(nEl) : null;
+  const nodeGridList: number[] = [];
+  let e = 0;
+  const offs = [0, 1, 1 + gx, gx, gx * gy, 1 + gx * gy, 1 + gx + gx * gy, gx + gx * gy];
+  for (let k = 0; k < nz; k++)
+    for (let j = 0; j < ny; j++)
+      for (let i = 0; i < nx; i++) {
+        const c = i + nx * (j + ny * k);
+        if (!(cellW[c] > 0)) continue;
+        const base = i + gx * (j + gy * k);
+        for (let a = 0; a < 8; a++) {
+          const gn = base + offs[a];
+          let nid = gridToNode[gn];
+          if (nid < 0) {
+            nid = nodeGridList.length;
+            gridToNode[gn] = nid;
+            nodeGridList.push(gn);
+          }
+          elNodes[e * 8 + a] = nid;
+        }
+        elCell[e] = c;
+        if (elW) elW[e] = cellW[c];
+        e++;
+      }
+  const nNodes = nodeGridList.length;
+  const Ke = new Float64Array(576);
+  for (let i = 0; i < 576; i++) Ke[i] = Ke1[i] * E * h;
+  return {
+    nx, ny, nz, h, nEl, elNodes, elW, elCell, nNodes,
+    nodeGrid: Int32Array.from(nodeGridList), gridToNode,
+    fixed: new Uint8Array(nNodes * 3), Ke, diag: new Float64Array(nNodes * 3), lmax: 4,
+  };
+}
+
+export function computeDiag(L: Level): void {
+  const { Ke, elNodes, elW, nEl, diag, fixed } = L;
+  diag.fill(0);
+  for (let e = 0; e < nEl; e++) {
+    const w = elW ? elW[e] : 1;
+    for (let a = 0; a < 8; a++) {
+      const n = elNodes[e * 8 + a];
+      for (let d = 0; d < 3; d++) {
+        const r = a * 3 + d;
+        diag[n * 3 + d] += w * Ke[r * 24 + r];
+      }
+    }
+  }
+  for (let i = 0; i < diag.length; i++) if (fixed[i] || diag[i] === 0) diag[i] = 1;
+}
+
+/** y = K x (fixed DOFs: x assumed 0, y set to 0). */
+export function matvec(L: Level, x: Float64Array, y: Float64Array): void {
+  const { Ke, elNodes, elW, nEl, fixed } = L;
+  y.fill(0);
+  const xe = new Float64Array(24);
+  const dof = new Int32Array(24);
+  for (let e = 0; e < nEl; e++) {
+    const o = e * 8;
+    for (let a = 0; a < 8; a++) {
+      const n3 = elNodes[o + a] * 3;
+      dof[a * 3] = n3; dof[a * 3 + 1] = n3 + 1; dof[a * 3 + 2] = n3 + 2;
+      xe[a * 3] = x[n3]; xe[a * 3 + 1] = x[n3 + 1]; xe[a * 3 + 2] = x[n3 + 2];
+    }
+    const w = elW ? elW[e] : 1;
+    for (let r = 0; r < 24; r++) {
+      const row = r * 24;
+      let s = 0;
+      for (let c = 0; c < 24; c++) s += Ke[row + c] * xe[c];
+      y[dof[r]] += w * s;
+    }
+  }
+  for (let i = 0; i < y.length; i++) if (fixed[i]) y[i] = 0;
+}
+
+/** Coarsen a level by 2 in each direction; sets the prolongation on `fine` and coarse fixed DOFs. */
+export function coarsen(fine: Level, Ke1: Float64Array, E: number): Level {
+  const cx = Math.ceil(fine.nx / 2), cy = Math.ceil(fine.ny / 2), cz = Math.ceil(fine.nz / 2);
+  const cellW = new Float64Array(cx * cy * cz);
+  const fnx = fine.nx, fny = fine.ny;
+  for (let e = 0; e < fine.nEl; e++) {
+    const c = fine.elCell[e];
+    const i = c % fnx, j = Math.floor(c / fnx) % fny, k = Math.floor(c / (fnx * fny));
+    const cc = (i >> 1) + cx * ((j >> 1) + cy * (k >> 1));
+    cellW[cc] += (fine.elW ? fine.elW[e] : 1) / 8;
+  }
+  const coarse = buildLevel(cx, cy, cz, fine.h * 2, cellW, Ke1, E, true);
+
+  // Prolongation: trilinear interpolation of coarse nodes onto fine nodes
+  const fgx = fine.nx + 1, fgy = fine.ny + 1;
+  const cgx = cx + 1, cgy = cy + 1;
+  const pPtr = new Int32Array(fine.nNodes + 1);
+  const idx: number[] = [];
+  const wts: number[] = [];
+  const I = [0, 0], Wi = [0, 0], J = [0, 0], Wj = [0, 0], K = [0, 0], Wk = [0, 0];
+  const split = (f: number, out: number[], w: number[]): number => {
+    if ((f & 1) === 0) { out[0] = f >> 1; w[0] = 1; return 1; }
+    out[0] = (f - 1) >> 1; out[1] = (f + 1) >> 1; w[0] = 0.5; w[1] = 0.5; return 2;
+  };
+  for (let n = 0; n < fine.nNodes; n++) {
+    const g = fine.nodeGrid[n];
+    const i = g % fgx, j = Math.floor(g / fgx) % fgy, k = Math.floor(g / (fgx * fgy));
+    const ni = split(i, I, Wi), nj = split(j, J, Wj), nk = split(k, K, Wk);
+    const fixedHere = [fine.fixed[n * 3], fine.fixed[n * 3 + 1], fine.fixed[n * 3 + 2]];
+    for (let c = 0; c < nk; c++)
+      for (let b = 0; b < nj; b++)
+        for (let a = 0; a < ni; a++) {
+          const cg = I[a] + cgx * (J[b] + cgy * K[c]);
+          const cn = coarse.gridToNode[cg];
+          if (cn < 0) throw new Error('coarsen: missing coarse node');
+          idx.push(cn);
+          wts.push(Wi[a] * Wj[b] * Wk[c]);
+          for (let d = 0; d < 3; d++) if (fixedHere[d]) coarse.fixed[cn * 3 + d] = 1;
+        }
+    pPtr[n + 1] = idx.length;
+  }
+  fine.pPtr = pPtr;
+  fine.pIdx = Int32Array.from(idx);
+  fine.pW = Float64Array.from(wts);
+  computeDiag(coarse);
+  return coarse;
+}
+
+/** Dense Cholesky of the coarsest level (singular pivots are pinned). */
+export function factorCoarsest(L: Level): void {
+  const n = L.nNodes * 3;
+  const A = new Float64Array(n * n);
+  const { Ke, elNodes, elW, nEl, fixed } = L;
+  for (let e = 0; e < nEl; e++) {
+    const w = elW ? elW[e] : 1;
+    for (let a = 0; a < 24; a++) {
+      const ga = elNodes[e * 8 + ((a / 3) | 0)] * 3 + (a % 3);
+      if (fixed[ga]) continue;
+      for (let b = 0; b < 24; b++) {
+        const gb = elNodes[e * 8 + ((b / 3) | 0)] * 3 + (b % 3);
+        if (fixed[gb]) continue;
+        A[ga * n + gb] += w * Ke[a * 24 + b];
+      }
+    }
+  }
+  let maxd = 0;
+  for (let i = 0; i < n; i++) maxd = Math.max(maxd, A[i * n + i]);
+  for (let i = 0; i < n; i++) if (fixed[i] || A[i * n + i] === 0) A[i * n + i] = maxd || 1;
+  // in-place lower Cholesky
+  for (let j = 0; j < n; j++) {
+    let s = A[j * n + j];
+    for (let k = 0; k < j; k++) s -= A[j * n + k] * A[j * n + k];
+    if (s <= 1e-10 * maxd) {
+      // rigid / mechanism mode: pin it
+      s = maxd;
+      for (let k = 0; k < j; k++) A[j * n + k] = 0;
+    }
+    const d = Math.sqrt(s);
+    A[j * n + j] = d;
+    for (let i = j + 1; i < n; i++) {
+      let t = A[i * n + j];
+      for (let k = 0; k < j; k++) t -= A[i * n + k] * A[j * n + k];
+      A[i * n + j] = t / d;
+    }
+  }
+  L.chol = A;
+}
+
+function cholSolve(L: Level, b: Float64Array, x: Float64Array): void {
+  const A = L.chol!;
+  const n = b.length;
+  for (let i = 0; i < n; i++) {
+    let s = b[i];
+    for (let k = 0; k < i; k++) s -= A[i * n + k] * x[k];
+    x[i] = s / A[i * n + i];
+  }
+  for (let i = n - 1; i >= 0; i--) {
+    let s = x[i];
+    for (let k = i + 1; k < n; k++) s -= A[k * n + i] * x[k];
+    x[i] = s / A[i * n + i];
+  }
+  for (let i = 0; i < n; i++) if (L.fixed[i]) x[i] = 0;
+}
+
+export const COARSEST_MAX_DOFS = 900;
+const DENSE_MAX_DOFS = 2400;
+
+/** Build the multigrid hierarchy from a fine level whose `fixed` is already set. */
+export function buildHierarchy(fine: Level, Ke1: Float64Array, E: number): Level[] {
+  computeDiag(fine);
+  const levels = [fine];
+  let cur = fine;
+  while (cur.nNodes * 3 > COARSEST_MAX_DOFS && levels.length < 12) {
+    if (cur.nx <= 1 && cur.ny <= 1 && cur.nz <= 1) break;
+    const next = coarsen(cur, Ke1, E);
+    if (next.nNodes >= cur.nNodes) break;
+    levels.push(next);
+    cur = next;
+  }
+  for (const L of levels) L.lmax = estimateLmax(L);
+  if (cur.nNodes * 3 <= DENSE_MAX_DOFS) factorCoarsest(cur);
+  return levels;
+}
+
+const CHEB_DEGREE = 3;
+
+/** Power iteration estimate of the largest eigenvalue of D^-1 K. */
+export function estimateLmax(L: Level, iters = 12): number {
+  const n = L.nNodes * 3;
+  const x = new Float64Array(n), y = new Float64Array(n);
+  let seed = 12345;
+  for (let i = 0; i < n; i++) {
+    seed = (seed * 1103515245 + 12345) & 0x7fffffff;
+    x[i] = L.fixed[i] ? 0 : seed / 0x7fffffff - 0.5;
+  }
+  let lam = 1;
+  for (let it = 0; it < iters; it++) {
+    let nx = 0;
+    for (let i = 0; i < n; i++) nx += x[i] * x[i];
+    nx = Math.sqrt(nx);
+    if (nx === 0) return 1;
+    for (let i = 0; i < n; i++) x[i] /= nx;
+    matvec(L, x, y);
+    let num = 0;
+    for (let i = 0; i < n; i++) {
+      y[i] /= L.diag[i];
+      num += y[i] * x[i] * L.diag[i];
+    }
+    // Rayleigh quotient in the D-inner product
+    let den = 0;
+    for (let i = 0; i < n; i++) den += x[i] * x[i] * L.diag[i];
+    lam = num / den;
+    x.set(y);
+  }
+  return lam;
+}
+interface Work {
+  r: Float64Array;
+  t: Float64Array;
+  d: Float64Array;
+  z: Float64Array;
+  rc?: Float64Array;
+  ec?: Float64Array;
+}
+
+function makeWork(levels: Level[]): Work[] {
+  return levels.map((L, l) => ({
+    r: new Float64Array(L.nNodes * 3),
+    t: new Float64Array(L.nNodes * 3),
+    d: new Float64Array(L.nNodes * 3),
+    z: new Float64Array(L.nNodes * 3),
+    rc: l + 1 < levels.length ? new Float64Array(levels[l + 1].nNodes * 3) : undefined,
+    ec: l + 1 < levels.length ? new Float64Array(levels[l + 1].nNodes * 3) : undefined,
+  }));
+}
+
+/**
+ * Chebyshev smoother for D^-1 K on [lmax/30, 1.1 lmax]. Improves x towards K^-1 b.
+ * If zeroStart, x is overwritten (treated as 0).
+ */
+function chebyshev(L: Level, W: Work, b: Float64Array, x: Float64Array, degree: number, zeroStart: boolean) {
+  const { diag, fixed } = L;
+  const n = x.length;
+  const hi = 1.1 * L.lmax, lo = hi / 30;
+  const theta = (hi + lo) / 2, delta = (hi - lo) / 2;
+  const sigma = theta / delta;
+  let rho = 1 / sigma;
+  const r = W.z, d = W.d, t = W.t;
+  if (zeroStart) {
+    x.fill(0);
+    for (let i = 0; i < n; i++) r[i] = fixed[i] ? 0 : b[i] / diag[i];
+  } else {
+    matvec(L, x, t);
+    for (let i = 0; i < n; i++) r[i] = fixed[i] ? 0 : (b[i] - t[i]) / diag[i];
+  }
+  for (let i = 0; i < n; i++) d[i] = r[i] / theta;
+  for (let k = 1; k <= degree; k++) {
+    for (let i = 0; i < n; i++) x[i] += d[i];
+    if (k === degree) break;
+    matvec(L, d, t);
+    for (let i = 0; i < n; i++) r[i] -= fixed[i] ? 0 : t[i] / diag[i];
+    const rhoNew = 1 / (2 * sigma - rho);
+    const c1 = rhoNew * rho, c2 = (2 * rhoNew) / delta;
+    for (let i = 0; i < n; i++) d[i] = c1 * d[i] + c2 * r[i];
+    rho = rhoNew;
+  }
+}
+
+/** Symmetric V-cycle: x ≈ K^-1 b on level l. */
+function vcycle(levels: Level[], work: Work[], l: number, b: Float64Array, x: Float64Array): void {
+  const L = levels[l];
+  const W = work[l];
+  if (l === levels.length - 1) {
+    if (L.chol) {
+      cholSolve(L, b, x);
+    } else {
+      chebyshev(L, W, b, x, 12, true);
+    }
+    return;
+  }
+  chebyshev(L, W, b, x, CHEB_DEGREE, true);
+  // residual
+  matvec(L, x, W.t);
+  const r = W.r;
+  for (let i = 0; i < r.length; i++) r[i] = L.fixed[i] ? 0 : b[i] - W.t[i];
+  // restrict: rc = P^T r
+  const C = levels[l + 1];
+  const rc = W.rc!, ec = W.ec!;
+  rc.fill(0);
+  const { pPtr, pIdx, pW } = L;
+  for (let n = 0; n < L.nNodes; n++) {
+    const r0 = r[n * 3], r1 = r[n * 3 + 1], r2 = r[n * 3 + 2];
+    for (let q = pPtr![n]; q < pPtr![n + 1]; q++) {
+      const c3 = pIdx![q] * 3, w = pW![q];
+      rc[c3] += w * r0; rc[c3 + 1] += w * r1; rc[c3 + 2] += w * r2;
+    }
+  }
+  for (let i = 0; i < rc.length; i++) if (C.fixed[i]) rc[i] = 0;
+  vcycle(levels, work, l + 1, rc, ec);
+  // prolongate correction
+  for (let n = 0; n < L.nNodes; n++) {
+    let e0 = 0, e1 = 0, e2 = 0;
+    for (let q = pPtr![n]; q < pPtr![n + 1]; q++) {
+      const c3 = pIdx![q] * 3, w = pW![q];
+      e0 += w * ec[c3]; e1 += w * ec[c3 + 1]; e2 += w * ec[c3 + 2];
+    }
+    const n3 = n * 3;
+    if (!L.fixed[n3]) x[n3] += e0;
+    if (!L.fixed[n3 + 1]) x[n3 + 1] += e1;
+    if (!L.fixed[n3 + 2]) x[n3 + 2] += e2;
+  }
+  // post-smoothing (same polynomial keeps the preconditioner symmetric)
+  chebyshev(L, W, b, x, CHEB_DEGREE, false);
+}
+
+export interface SolveResult {
+  u: Float64Array;
+  iterations: number;
+  relResidual: number;
+  converged: boolean;
+}
+
+export interface SolveOptions {
+  tol?: number;
+  maxIter?: number;
+  onIteration?: (it: number, relRes: number) => void;
+}
+
+/** Preconditioned CG on the finest level with multigrid V-cycle preconditioner. */
+export function solvePCG(levels: Level[], f: Float64Array, opts: SolveOptions = {}): SolveResult {
+  const tol = opts.tol ?? 1e-8;
+  const maxIter = opts.maxIter ?? 2000;
+  const L = levels[0];
+  const n = L.nNodes * 3;
+  const work = makeWork(levels);
+  const u = new Float64Array(n);
+  const r = Float64Array.from(f);
+  for (let i = 0; i < n; i++) if (L.fixed[i]) r[i] = 0;
+  const z = new Float64Array(n), p = new Float64Array(n), q = new Float64Array(n);
+  const dot = (a: Float64Array, b: Float64Array) => {
+    let s = 0;
+    for (let i = 0; i < n; i++) s += a[i] * b[i];
+    return s;
+  };
+  const bnorm = Math.sqrt(dot(r, r));
+  if (bnorm === 0) return { u, iterations: 0, relResidual: 0, converged: true };
+  vcycle(levels, work, 0, r, z);
+  p.set(z);
+  let rz = dot(r, z);
+  let rel = 1;
+  let it = 0;
+  for (it = 1; it <= maxIter; it++) {
+    matvec(L, p, q);
+    const pq = dot(p, q);
+    if (!(pq > 0)) break; // breakdown (singular system)
+    const alpha = rz / pq;
+    for (let i = 0; i < n; i++) {
+      u[i] += alpha * p[i];
+      r[i] -= alpha * q[i];
+    }
+    rel = Math.sqrt(dot(r, r)) / bnorm;
+    opts.onIteration?.(it, rel);
+    if (rel < tol) break;
+    vcycle(levels, work, 0, r, z);
+    const rzNew = dot(r, z);
+    const beta = rzNew / rz;
+    rz = rzNew;
+    for (let i = 0; i < n; i++) p[i] = z[i] + beta * p[i];
+  }
+  return { u, iterations: Math.min(it, maxIter), relResidual: rel, converged: rel < tol };
+}

@@ -1,0 +1,464 @@
+/**
+ * Full analysis pipeline: mesh + boundary conditions + material -> safety assessment.
+ * Units: mm, N, MPa, t/mm³.
+ */
+import { gridNodeIndex, surfaceNodeWeights } from './bc';
+import { failureLoadFactor, maxVonMises, rate, DEFAULT_LIMITS, type Limits, type Rating } from './evaluate';
+import { buildHierarchy, buildLevel, solvePCG, type Level } from './fem';
+import { buildHex8, vonMises, type Hex8 } from './hex8';
+import { allowableStress, densityToTonPerMm3, G_MM_S2, G_N_PER_KG, type Material } from './materials';
+import { meshBBox, meshVolume, type TriMesh, type Vec3 } from './mesh';
+import { countSolid, voxelize, voxelSizeForTarget, type VoxelGrid } from './voxelize';
+
+export type Mode = 'fast' | 'accurate';
+
+/** Target number of solid voxels per mode. */
+export const MODE_TARGET: Record<Mode, number> = { fast: 25_000, accurate: 200_000 };
+
+export interface LoadInput {
+  triangles: number[];
+  kg: number;
+  /** direction (normalised internally); default gravity (0,0,-1) */
+  dir?: Vec3;
+}
+
+export interface AnalysisInput {
+  mesh: TriMesh;
+  material: Material;
+  mode?: Mode;
+  /** explicit voxel size in mm (overrides mode) */
+  voxelSize?: number;
+  fixed: number[];
+  loads: LoadInput[];
+  selfWeight: boolean;
+  gravity?: Vec3;
+  limits?: Limits;
+  tol?: number;
+  /** smoothing passes of the nodal stress for evaluation (default SMOOTH_PASSES) */
+  smoothPasses?: number;
+}
+
+export const SMOOTH_PASSES = 2;
+/** Radius of the zone around clamps and load patches excluded from the evaluation, in fast-mode voxels. */
+export const EXCLUDE_FAST_VOXELS = 2;
+
+export type Stage = 'voxelize' | 'setup' | 'solveLoad' | 'solveWeight' | 'post';
+export type ProgressFn = (stage: Stage, fraction: number) => void;
+
+export type WarningCode = 'floatingRemoved' | 'thinWalls' | 'notConverged' | 'loadOnRemoved' | 'coarse';
+
+export class AnalysisError extends Error {
+  constructor(public code: 'noFixed' | 'noLoad' | 'empty' | 'fixedNotOnPart') {
+    super(code);
+  }
+}
+
+export interface AnalysisResult {
+  voxelSize: number;
+  voxels: number;
+  dofs: number;
+  iterations: number;
+  seconds: number;
+  /** part mass, g */
+  massG: number;
+  /** allowable stress = strength × reduction, MPa */
+  allowable: number;
+  /** robust max von Mises under the applied loads (+ self weight), MPa */
+  maxStress: number;
+  safetyFactor: number;
+  rating: Rating;
+  /** total user load that leads to failure (SF = 1), kg; null if no user load; Infinity if unbounded */
+  holdsKg: number | null;
+  failsUnderOwnWeight: boolean;
+  weakPoint: Vec3 | null;
+  maxDisplacement: number;
+  warnings: WarningCode[];
+  /** per mesh vertex: von Mises (MPa) and displacement (mm) of the combined case */
+  vertexStress: Float32Array;
+  vertexDisp: Float32Array;
+  /** internals, used by tests */
+  fe: FEData;
+}
+
+export interface FEData {
+  grid: VoxelGrid;
+  level: Level;
+  /** node coordinates, 3 per node */
+  coords: Float64Array;
+  /** displacement of combined case, 3 per node */
+  u: Float64Array;
+  /** nodal (averaged) stress of combined case, 6 per node */
+  stress: Float64Array;
+  candidate: Uint8Array;
+}
+
+let hexCache: Hex8 | null = null;
+function hexFor(nu: number): Hex8 {
+  if (!hexCache || hexCache.nu !== nu) hexCache = buildHex8(nu);
+  return hexCache;
+}
+
+/** Keep only face-connected voxel components that touch a fixed node. */
+function filterComponents(g: VoxelGrid, fixedGridNodes: Iterable<number>): { occ: Uint8Array; removed: number } {
+  const { nx, ny, nz } = g;
+  const occ = g.occ;
+  const label = new Int32Array(occ.length).fill(-1);
+  const stack: number[] = [];
+  const compHasFixed: boolean[] = [];
+  const fixedSet = new Uint8Array((nx + 1) * (ny + 1) * (nz + 1));
+  for (const gn of fixedGridNodes) fixedSet[gn] = 1;
+  let comp = 0;
+  for (let c0 = 0; c0 < occ.length; c0++) {
+    if (!occ[c0] || label[c0] >= 0) continue;
+    let hasFixed = false;
+    label[c0] = comp;
+    stack.push(c0);
+    while (stack.length) {
+      const c = stack.pop()!;
+      const i = c % nx, j = Math.floor(c / nx) % ny, k = Math.floor(c / (nx * ny));
+      if (!hasFixed) {
+        for (let a = 0; a < 8 && !hasFixed; a++)
+          if (fixedSet[gridNodeIndex(g, i + (a & 1), j + ((a >> 1) & 1), k + (a >> 2))]) hasFixed = true;
+      }
+      const nb = [
+        i > 0 ? c - 1 : -1, i < nx - 1 ? c + 1 : -1,
+        j > 0 ? c - nx : -1, j < ny - 1 ? c + nx : -1,
+        k > 0 ? c - nx * ny : -1, k < nz - 1 ? c + nx * ny : -1,
+      ];
+      for (const d of nb) {
+        if (d >= 0 && occ[d] && label[d] < 0) {
+          label[d] = comp;
+          stack.push(d);
+        }
+      }
+    }
+    compHasFixed.push(hasFixed);
+    comp++;
+  }
+  const out = new Uint8Array(occ.length);
+  let removed = 0;
+  for (let c = 0; c < occ.length; c++) {
+    if (!occ[c]) continue;
+    if (compHasFixed[label[c]]) out[c] = 1;
+    else removed++;
+  }
+  return { occ: out, removed };
+}
+
+/** Averaged nodal stresses (6 per node) from nodal displacements. */
+export function nodalStress(L: Level, hex: Hex8, E: number, u: Float64Array): Float64Array {
+  const s = new Float64Array(L.nNodes * 6);
+  const cnt = new Float64Array(L.nNodes);
+  const ue = new Float64Array(24);
+  const f = E / L.h;
+  const S = hex.Snode;
+  for (let e = 0; e < L.nEl; e++) {
+    for (let a = 0; a < 8; a++) {
+      const n3 = L.elNodes[e * 8 + a] * 3;
+      ue[a * 3] = u[n3]; ue[a * 3 + 1] = u[n3 + 1]; ue[a * 3 + 2] = u[n3 + 2];
+    }
+    for (let k = 0; k < 8; k++) {
+      const n = L.elNodes[e * 8 + k];
+      const base = k * 144;
+      for (let r = 0; r < 6; r++) {
+        let v = 0;
+        const row = base + r * 24;
+        for (let c = 0; c < 24; c++) v += S[row + c] * ue[c];
+        s[n * 6 + r] += f * v;
+      }
+      cnt[n]++;
+    }
+  }
+  for (let n = 0; n < L.nNodes; n++) for (let r = 0; r < 6; r++) s[n * 6 + r] /= cnt[n];
+  return s;
+}
+
+/**
+ * Smooth nodal stress tensors by averaging each node with its face-adjacent active neighbours
+ * (`passes` times). Surface nodes are averaged only with neighbouring surface nodes (tangential
+ * smoothing), so bending stresses at flat surfaces are not pulled towards the interior.
+ * This removes the artificial peaks at re-entrant voxel corners of staircase surfaces.
+ */
+export function smoothNodal(L: Level, g: VoxelGrid, occ: Uint8Array, s: Float64Array, passes: number): Float64Array {
+  if (passes <= 0) return s;
+  const gx = g.nx + 1, gy = g.ny + 1, gz = g.nz + 1;
+  const { nx, ny, nz } = g;
+  const surface = new Uint8Array(L.nNodes);
+  for (let n = 0; n < L.nNodes; n++) {
+    const gn = L.nodeGrid[n];
+    const i = gn % gx, j = Math.floor(gn / gx) % gy, k = Math.floor(gn / (gx * gy));
+    for (let a = 0; a < 8 && !surface[n]; a++) {
+      const ci = i - 1 + (a & 1), cj = j - 1 + ((a >> 1) & 1), ck = k - 1 + (a >> 2);
+      if (ci < 0 || cj < 0 || ck < 0 || ci >= nx || cj >= ny || ck >= nz || !occ[ci + nx * (cj + ny * ck)]) surface[n] = 1;
+    }
+  }
+  let cur = s;
+  for (let p = 0; p < passes; p++) {
+    const out = new Float64Array(cur.length);
+    for (let n = 0; n < L.nNodes; n++) {
+      const gn = L.nodeGrid[n];
+      const i = gn % gx, j = Math.floor(gn / gx) % gy, k = Math.floor(gn / (gx * gy));
+      let cnt = 1;
+      for (let r = 0; r < 6; r++) out[n * 6 + r] = cur[n * 6 + r];
+      const nb = [
+        i > 0 ? gn - 1 : -1, i < gx - 1 ? gn + 1 : -1,
+        j > 0 ? gn - gx : -1, j < gy - 1 ? gn + gx : -1,
+        k > 0 ? gn - gx * gy : -1, k < gz - 1 ? gn + gx * gy : -1,
+      ];
+      for (const q of nb) {
+        if (q < 0) continue;
+        const m = L.gridToNode[q];
+        if (m < 0 || (surface[n] && !surface[m])) continue;
+        cnt++;
+        for (let r = 0; r < 6; r++) out[n * 6 + r] += cur[m * 6 + r];
+      }
+      for (let r = 0; r < 6; r++) out[n * 6 + r] /= cnt;
+    }
+    cur = out;
+  }
+  return cur;
+}
+
+export function nodeCoords(L: Level, g: VoxelGrid): Float64Array {
+  const c = new Float64Array(L.nNodes * 3);
+  const gx = g.nx + 1, gy = g.ny + 1;
+  for (let n = 0; n < L.nNodes; n++) {
+    const gn = L.nodeGrid[n];
+    const i = gn % gx, j = Math.floor(gn / gx) % gy, k = Math.floor(gn / (gx * gy));
+    c[n * 3] = g.origin[0] + i * g.h;
+    c[n * 3 + 1] = g.origin[1] + j * g.h;
+    c[n * 3 + 2] = g.origin[2] + k * g.h;
+  }
+  return c;
+}
+
+/** Interpolate nodal fields onto mesh vertices (nearest active grid nodes, inverse-distance). */
+function sampleAtVertices(
+  mesh: TriMesh, g: VoxelGrid, L: Level, fields: { data: Float64Array; comps: number }[],
+): Float32Array[] {
+  const nv = mesh.positions.length / 3;
+  const outs = fields.map((f) => new Float32Array(nv * f.comps));
+  const gx = g.nx + 1, gy = g.ny + 1, gz = g.nz + 1;
+  const p = mesh.positions;
+  for (let v = 0; v < nv; v++) {
+    const fx = (p[v * 3] - g.origin[0]) / g.h;
+    const fy = (p[v * 3 + 1] - g.origin[1]) / g.h;
+    const fz = (p[v * 3 + 2] - g.origin[2]) / g.h;
+    let wsum = 0;
+    const acc = fields.map((f) => new Float64Array(f.comps));
+    for (let r = 1; r <= 3 && wsum === 0; r++) {
+      const i0 = Math.floor(fx) - r + 1, j0 = Math.floor(fy) - r + 1, k0 = Math.floor(fz) - r + 1;
+      for (let k = k0; k <= k0 + 2 * r - 1; k++) {
+        if (k < 0 || k >= gz) continue;
+        for (let j = j0; j <= j0 + 2 * r - 1; j++) {
+          if (j < 0 || j >= gy) continue;
+          for (let i = i0; i <= i0 + 2 * r - 1; i++) {
+            if (i < 0 || i >= gx) continue;
+            const n = L.gridToNode[i + gx * (j + gy * k)];
+            if (n < 0) continue;
+            const d = Math.hypot(i - fx, j - fy, k - fz);
+            const w = 1 / (d + 1e-3);
+            wsum += w;
+            fields.forEach((f, fi) => {
+              for (let c = 0; c < f.comps; c++) acc[fi][c] += w * f.data[n * f.comps + c];
+            });
+          }
+        }
+      }
+    }
+    if (wsum > 0)
+      fields.forEach((f, fi) => {
+        for (let c = 0; c < f.comps; c++) outs[fi][v * f.comps + c] = acc[fi][c] / wsum;
+      });
+  }
+  return outs;
+}
+
+function normalize(d: Vec3): Vec3 {
+  const l = Math.hypot(d[0], d[1], d[2]) || 1;
+  return [d[0] / l, d[1] / l, d[2] / l];
+}
+
+export function runAnalysis(inp: AnalysisInput, progress: ProgressFn = () => {}): AnalysisResult {
+  const t0 = performance.now();
+  const { mesh, material } = inp;
+  const limits = inp.limits ?? DEFAULT_LIMITS;
+  const tol = inp.tol ?? 1e-8;
+  const warnings: WarningCode[] = [];
+  const volume = Math.abs(meshVolume(mesh));
+  if (!(volume > 0)) throw new AnalysisError('empty');
+  if (inp.fixed.length === 0) throw new AnalysisError('noFixed');
+  const totalKg = inp.loads.reduce((s, l) => s + Math.max(0, l.kg), 0);
+  if (totalKg <= 0 && !inp.selfWeight) throw new AnalysisError('noLoad');
+
+  progress('voxelize', 0);
+  const h = inp.voxelSize ?? voxelSizeForTarget(volume, MODE_TARGET[inp.mode ?? 'fast'], meshBBox(mesh));
+  const grid = voxelize(mesh, h);
+  const nSolid0 = countSolid(grid);
+  if (nSolid0 === 0) throw new AnalysisError('empty');
+
+  progress('setup', 0);
+  const fixedW = surfaceNodeWeights(grid, mesh, inp.fixed);
+  if (fixedW.size === 0) throw new AnalysisError('fixedNotOnPart');
+  const { occ, removed } = filterComponents(grid, fixedW.keys());
+  if (removed > 0) warnings.push('floatingRemoved');
+  const hex = hexFor(material.nu);
+  const E = material.E;
+  const L0 = buildLevel(grid.nx, grid.ny, grid.nz, h, occ, hex.K, E, false);
+  if (L0.nEl === 0) throw new AnalysisError('fixedNotOnPart');
+  for (const gn of fixedW.keys()) {
+    const n = L0.gridToNode[gn];
+    if (n >= 0) L0.fixed.fill(1, n * 3, n * 3 + 3);
+  }
+  const nDof = L0.nNodes * 3;
+
+  // User loads
+  const fL = new Float64Array(nDof);
+  const loadGridNodes: number[] = [];
+  for (const ld of inp.loads) {
+    if (!(ld.kg > 0) || ld.triangles.length === 0) continue;
+    const w = surfaceNodeWeights(grid, mesh, ld.triangles);
+    let wsum = 0;
+    for (const [gn, wt] of w) if (L0.gridToNode[gn] >= 0) wsum += wt;
+    if (wsum === 0) {
+      warnings.push('loadOnRemoved');
+      continue;
+    }
+    const F = ld.kg * G_N_PER_KG;
+    const dir = normalize(ld.dir ?? inp.gravity ?? [0, 0, -1]);
+    for (const [gn, wt] of w) {
+      const n = L0.gridToNode[gn];
+      if (n < 0) continue;
+      loadGridNodes.push(gn);
+      for (let d = 0; d < 3; d++) fL[n * 3 + d] += (F * wt * dir[d]) / wsum;
+    }
+  }
+  // Self weight (mass normalised to the exact mesh volume)
+  const rho = densityToTonPerMm3(material.density);
+  let fG: Float64Array | null = null;
+  if (inp.selfWeight) {
+    fG = new Float64Array(nDof);
+    const g = normalize(inp.gravity ?? [0, 0, -1]);
+    const massPerVoxel = (rho * volume) / nSolid0; // t
+    const fn = (massPerVoxel * G_MM_S2) / 8; // N per node
+    for (let e = 0; e < L0.nEl; e++)
+      for (let a = 0; a < 8; a++) {
+        const n3 = L0.elNodes[e * 8 + a] * 3;
+        fG[n3] += fn * g[0];
+        fG[n3 + 1] += fn * g[1];
+        fG[n3 + 2] += fn * g[2];
+      }
+  }
+  const levels = buildHierarchy(L0, hex.K, E);
+
+  const logTol = Math.log(tol);
+  let iterations = 0;
+  const solve = (f: Float64Array, stage: Stage) => {
+    const r = solvePCG(levels, f, {
+      tol,
+      onIteration: (_it, rel) => progress(stage, Math.min(1, Math.log(Math.max(rel, tol)) / logTol)),
+    });
+    iterations += r.iterations;
+    if (!r.converged) warnings.push('notConverged');
+    return r.u;
+  };
+  let hasUserLoad = false;
+  for (let i = 0; i < nDof; i++) if (fL[i] !== 0) { hasUserLoad = true; break; }
+  const uL = hasUserLoad ? solve(fL, 'solveLoad') : null;
+  const uG = fG ? solve(fG, 'solveWeight') : null;
+
+  progress('post', 0);
+  const passes = inp.smoothPasses ?? SMOOTH_PASSES;
+  const sL = uL ? smoothNodal(L0, grid, occ, nodalStress(L0, hex, E, uL), passes) : null;
+  const sG = uG ? smoothNodal(L0, grid, occ, nodalStress(L0, hex, E, uG), passes) : null;
+  const u = new Float64Array(nDof);
+  if (uL) for (let i = 0; i < nDof; i++) u[i] += uL[i];
+  if (uG) for (let i = 0; i < nDof; i++) u[i] += uG[i];
+  const s = new Float64Array(L0.nNodes * 6);
+  if (sL) for (let i = 0; i < s.length; i++) s[i] += sL[i];
+  if (sG) for (let i = 0; i < s.length; i++) s[i] += sG[i];
+
+  // Candidate nodes for evaluation: exclude singular spots next to clamps and load patches
+  const gx = grid.nx + 1, gy = grid.ny + 1, gz = grid.nz + 1;
+  const excluded = new Uint8Array(gx * gy * gz);
+  // Size of the excluded zone in mm is mesh independent (2 voxels of the "fast" grid), so that
+  // fast and accurate mode evaluate the same region and the singular clamp edges cannot dominate.
+  const hFast = voxelSizeForTarget(volume, MODE_TARGET.fast, meshBBox(mesh));
+  const R = Math.max(1, Math.floor((EXCLUDE_FAST_VOXELS * hFast) / h + 1e-9));
+  const markAround = (gn: number) => {
+    const i = gn % gx, j = Math.floor(gn / gx) % gy, k = Math.floor(gn / (gx * gy));
+    for (let dk = -R; dk <= R; dk++)
+      for (let dj = -R; dj <= R; dj++)
+        for (let di = -R; di <= R; di++) {
+          const a = i + di, b = j + dj, c = k + dk;
+          if (a < 0 || b < 0 || c < 0 || a >= gx || b >= gy || c >= gz) continue;
+          excluded[a + gx * (b + gy * c)] = 1;
+        }
+  };
+  for (const gn of new Set([...fixedW.keys(), ...loadGridNodes])) markAround(gn);
+  const candidate = new Uint8Array(L0.nNodes);
+  let nCand = 0;
+  for (let n = 0; n < L0.nNodes; n++) if (!excluded[L0.nodeGrid[n]]) { candidate[n] = 1; nCand++; }
+  if (nCand === 0) candidate.fill(1);
+
+  const allowable = allowableStress(material);
+  const mx = maxVonMises(s, candidate);
+  const safetyFactor = mx.value > 0 ? allowable / mx.value : Infinity;
+  let holdsKg: number | null = null;
+  let failsUnderOwnWeight = false;
+  if (sL && totalKg > 0) {
+    const fl = failureLoadFactor(sG, sL, allowable, candidate);
+    holdsKg = fl.lambda * totalKg;
+    failsUnderOwnWeight = fl.lambda === 0;
+  } else if (sG && mx.value >= allowable) {
+    failsUnderOwnWeight = true;
+  }
+  const coords = nodeCoords(L0, grid);
+  const weakPoint: Vec3 | null =
+    mx.node >= 0 ? [coords[mx.node * 3], coords[mx.node * 3 + 1], coords[mx.node * 3 + 2]] : null;
+  let maxDisplacement = 0;
+  for (let n = 0; n < L0.nNodes; n++)
+    maxDisplacement = Math.max(maxDisplacement, Math.hypot(u[n * 3], u[n * 3 + 1], u[n * 3 + 2]));
+
+  const vm = new Float64Array(L0.nNodes);
+  for (let n = 0; n < L0.nNodes; n++) vm[n] = vonMises(s, n * 6);
+  const [vertexStress, vertexDisp] = sampleAtVertices(mesh, grid, L0, [
+    { data: vm, comps: 1 },
+    { data: u, comps: 3 },
+  ]);
+
+  // Thin-wall heuristic: share of voxels with fewer than 2 solid voxels in some axis direction
+  let thin = 0;
+  const { nx, ny } = grid;
+  for (let e = 0; e < L0.nEl; e++) {
+    const c = L0.elCell[e];
+    const i = c % nx, j = Math.floor(c / nx) % ny, k = Math.floor(c / (nx * ny));
+    const sol = (a: number, b: number, cc: number) =>
+      a >= 0 && b >= 0 && cc >= 0 && a < nx && b < ny && cc < grid.nz && occ[a + nx * (b + ny * cc)] === 1;
+    if ((!sol(i - 1, j, k) && !sol(i + 1, j, k)) || (!sol(i, j - 1, k) && !sol(i, j + 1, k)) || (!sol(i, j, k - 1) && !sol(i, j, k + 1)))
+      thin++;
+  }
+  if (thin > 0.05 * L0.nEl) warnings.push('thinWalls');
+
+  progress('post', 1);
+  return {
+    voxelSize: h,
+    voxels: L0.nEl,
+    dofs: nDof,
+    iterations,
+    seconds: (performance.now() - t0) / 1000,
+    massG: rho * volume * 1e6,
+    allowable,
+    maxStress: mx.value,
+    safetyFactor,
+    rating: rate(safetyFactor, limits),
+    holdsKg,
+    failsUnderOwnWeight,
+    weakPoint,
+    maxDisplacement,
+    warnings: [...new Set(warnings)],
+    vertexStress,
+    vertexDisp,
+    fe: { grid, level: L0, coords, u, stress: s, candidate },
+  };
+}
