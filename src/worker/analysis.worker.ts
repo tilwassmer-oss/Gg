@@ -23,7 +23,7 @@ ctx.onmessage = (ev: MessageEvent<WorkerIn>) => {
       ctx.postMessage({ type: 'progress', stage, fraction } satisfies WorkerOut);
     });
     const { fe: _fe, ...pub } = res;
-    ctx.postMessage({ type: 'done', result: pub } satisfies WorkerOut, [pub.vertexStress.buffer, pub.vertexDisp.buffer]);
+    ctx.postMessage({ type: 'done', result: pub } satisfies WorkerOut, [pub.vertexStress.buffer, pub.vertexDisp.buffer, pub.displayPositions.buffer]);
   } catch (e) {
     const code = e instanceof AnalysisError ? e.code : 'generic';
     ctx.postMessage({ type: 'error', code, message: String((e as Error)?.message ?? e) } satisfies WorkerOut);

@@ -24,7 +24,7 @@ describe('Hex8 with incompatible modes', () => {
     }
   });
 
-  it('is positive definite apart from 6 rigid body modes (diagonal positive, energy > 0 for strain)', () => {
+  it('has a positive diagonal', () => {
     for (let i = 0; i < 24; i++) expect(hex.K[i * 24 + i]).toBeGreaterThan(0);
   });
 

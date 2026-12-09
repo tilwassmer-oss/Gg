@@ -25,6 +25,9 @@ export interface Level {
   fixed: Uint8Array;
   /** scaled element matrix (E*h*K1) */
   Ke: Float64Array;
+  /** unit element matrix and its scale E*h */
+  K1: Float64Array;
+  scale: number;
   diag: Float64Array;
   /** estimate of the largest eigenvalue of D^-1 K (for the Chebyshev smoother) */
   lmax: number;
@@ -77,7 +80,7 @@ export function buildLevel(
   return {
     nx, ny, nz, h, nEl, elNodes, elW, elCell, nNodes,
     nodeGrid: Int32Array.from(nodeGridList), gridToNode,
-    fixed: new Uint8Array(nNodes * 3), Ke, diag: new Float64Array(nNodes * 3), lmax: 4,
+    fixed: new Uint8Array(nNodes * 3), Ke, K1: Ke1, scale: E * h, diag: new Float64Array(nNodes * 3), lmax: 4,
   };
 }
 
@@ -97,27 +100,63 @@ export function computeDiag(L: Level): void {
   for (let i = 0; i < diag.length; i++) if (fixed[i] || diag[i] === 0) diag[i] = 1;
 }
 
+type Kernel = (en: Int32Array, w: Float64Array | null, nEl: number, scale: number, x: Float64Array, y: Float64Array) => void;
+
+const kernelCache = new WeakMap<Float64Array, Kernel>();
+
+/**
+ * Element-by-element product with the shared unit element matrix K1, fully unrolled with the
+ * matrix entries as constants (about 3x faster than a generic loop). Falls back to a loop if
+ * runtime code generation is not allowed (CSP).
+ */
+function kernelFor(K1: Float64Array): Kernel {
+  let k = kernelCache.get(K1);
+  if (k) return k;
+  try {
+    const lines: string[] = ['for (let e = 0; e < nEl; e++) {', ' const o = e * 8;'];
+    for (let a = 0; a < 8; a++) lines.push(` const n${a} = en[o + ${a}] * 3;`);
+    for (let a = 0; a < 8; a++) for (let d = 0; d < 3; d++) lines.push(` const x${a * 3 + d} = x[n${a} + ${d}];`);
+    lines.push(' const s = w === null ? scale : scale * w[e];');
+    for (let r = 0; r < 24; r++) {
+      const terms: string[] = [];
+      for (let c = 0; c < 24; c++) {
+        const v = K1[r * 24 + c];
+        if (v !== 0) terms.push(`${v.toPrecision(17)} * x${c}`);
+      }
+      lines.push(` y[n${(r / 3) | 0} + ${r % 3}] += s * (${terms.join(' + ') || '0'});`);
+    }
+    lines.push('}');
+    k = new Function('en', 'w', 'nEl', 'scale', 'x', 'y', lines.join('\n')) as Kernel;
+  } catch {
+    k = (en, w, nEl, scale, x, y) => {
+      const xe = new Float64Array(24);
+      const dof = new Int32Array(24);
+      for (let e = 0; e < nEl; e++) {
+        for (let a = 0; a < 8; a++) {
+          const n3 = en[e * 8 + a] * 3;
+          for (let d = 0; d < 3; d++) {
+            dof[a * 3 + d] = n3 + d;
+            xe[a * 3 + d] = x[n3 + d];
+          }
+        }
+        const s = w === null ? scale : scale * w[e];
+        for (let r = 0; r < 24; r++) {
+          let v = 0;
+          for (let c = 0; c < 24; c++) v += K1[r * 24 + c] * xe[c];
+          y[dof[r]] += s * v;
+        }
+      }
+    };
+  }
+  kernelCache.set(K1, k);
+  return k;
+}
+
 /** y = K x (fixed DOFs: x assumed 0, y set to 0). */
 export function matvec(L: Level, x: Float64Array, y: Float64Array): void {
-  const { Ke, elNodes, elW, nEl, fixed } = L;
   y.fill(0);
-  const xe = new Float64Array(24);
-  const dof = new Int32Array(24);
-  for (let e = 0; e < nEl; e++) {
-    const o = e * 8;
-    for (let a = 0; a < 8; a++) {
-      const n3 = elNodes[o + a] * 3;
-      dof[a * 3] = n3; dof[a * 3 + 1] = n3 + 1; dof[a * 3 + 2] = n3 + 2;
-      xe[a * 3] = x[n3]; xe[a * 3 + 1] = x[n3 + 1]; xe[a * 3 + 2] = x[n3 + 2];
-    }
-    const w = elW ? elW[e] : 1;
-    for (let r = 0; r < 24; r++) {
-      const row = r * 24;
-      let s = 0;
-      for (let c = 0; c < 24; c++) s += Ke[row + c] * xe[c];
-      y[dof[r]] += w * s;
-    }
-  }
+  kernelFor(L.K1)(L.elNodes, L.elW, L.nEl, L.scale, x, y);
+  const fixed = L.fixed;
   for (let i = 0; i < y.length; i++) if (fixed[i]) y[i] = 0;
 }
 

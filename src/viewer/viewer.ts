@@ -14,7 +14,9 @@ export interface ArrowSpec {
 }
 
 export interface ResultView {
-  /** per mesh vertex value in [0,1] (0 = no stress, 1 = allowable) */
+  /** display surface, 9 floats per triangle */
+  positions: Float32Array;
+  /** per display vertex value in [0,1] */
   vertexValue: Float32Array;
   vertexDisp: Float32Array;
   dispScale: number;
@@ -22,6 +24,7 @@ export interface ResultView {
 }
 
 const BASE = new THREE.Color('#c9ced6');
+const BACKING = new THREE.Color('#3f7fc0');
 
 /** Colour map: blue -> cyan -> green -> yellow -> red for t in [0,1]. */
 export function stressColor(t: number, out: THREE.Color): THREE.Color {
@@ -51,13 +54,13 @@ export class Viewer {
   private object: THREE.Mesh | null = null;
   private edges: THREE.LineSegments | null = null;
   private mesh: TriMesh | null = null;
-  private basePositions: Float32Array | null = null;
   private overlay = new THREE.Group();
   private raycaster = new THREE.Raycaster();
   private size = 100;
   private markings: Marking[] = [];
   private result: ResultView | null = null;
   private pulse: THREE.Mesh | null = null;
+  private resultObject: THREE.Mesh | null = null;
   private disposed = false;
   onPick: ((tri: number) => void) | null = null;
   pickEnabled = false;
@@ -147,7 +150,7 @@ export class Viewer {
       this.edges = null;
     }
     this.mesh = m;
-    this.result = null;
+    this.setResult(null);
     this.markings = [];
     this.clearOverlay();
     if (!m) return;
@@ -158,15 +161,14 @@ export class Viewer {
         const v = m.indices[t * 3 + c];
         for (let d = 0; d < 3; d++) pos[t * 9 + c * 3 + d] = m.positions[v * 3 + d];
       }
-    this.basePositions = pos;
     const g = new THREE.BufferGeometry();
-    g.setAttribute('position', new THREE.BufferAttribute(pos.slice(), 3));
+    g.setAttribute('position', new THREE.BufferAttribute(pos, 3));
     g.setAttribute('color', new THREE.BufferAttribute(new Float32Array(nTri * 9), 3));
     g.computeVertexNormals();
     g.computeBoundingSphere();
     const mat = new THREE.MeshStandardMaterial({
       vertexColors: true, metalness: 0.05, roughness: 0.7, flatShading: true,
-      polygonOffset: true, polygonOffsetFactor: 1, polygonOffsetUnits: 1,
+      polygonOffset: true, polygonOffsetFactor: 2, polygonOffsetUnits: 2,
     });
     this.object = new THREE.Mesh(g, mat);
     this.scene.add(this.object);
@@ -177,12 +179,25 @@ export class Viewer {
     this.repaint();
   }
 
-  fit(): void {
+  /** Screen (client) coordinates of a world point. */
+  project(p: Vec3): { x: number; y: number } {
+    this.camera.updateMatrixWorld();
+    const v = new THREE.Vector3(...p).project(this.camera);
+    const r = this.renderer.domElement.getBoundingClientRect();
+    return { x: r.left + ((v.x + 1) / 2) * r.width, y: r.top + ((1 - v.y) / 2) * r.height };
+  }
+
+  /** Look at the model from direction `dir` (from target towards camera). */
+  viewFrom(dir: Vec3): void {
+    this.fit(new THREE.Vector3(...dir));
+  }
+
+  fit(viewDir?: THREE.Vector3): void {
     if (!this.object) return;
     const bs = this.object.geometry.boundingSphere!;
     this.size = bs.radius * 2;
     const d = bs.radius / Math.sin((this.camera.fov * Math.PI) / 360) * 1.1;
-    const dir = new THREE.Vector3(0.6, -1, 0.7).normalize();
+    const dir = (viewDir ?? new THREE.Vector3(0.6, -1, 0.7)).clone().normalize();
     this.camera.position.copy(bs.center).addScaledVector(dir, d);
     this.camera.near = d / 100;
     this.camera.far = d * 100;
@@ -207,8 +222,41 @@ export class Viewer {
 
   setResult(r: ResultView | null): void {
     this.result = r;
-    this.applyDeformation();
-    this.repaint();
+    if (this.resultObject) {
+      this.scene.remove(this.resultObject);
+      this.resultObject.geometry.dispose();
+      this.resultObject = null;
+    }
+    if (r && this.object) {
+      const n = r.positions.length / 3;
+      const pos = new Float32Array(r.positions.length);
+      for (let i = 0; i < pos.length; i++) pos[i] = r.positions[i] + r.dispScale * r.vertexDisp[i];
+      const col = new Float32Array(n * 3);
+      const c = new THREE.Color();
+      for (let i = 0; i < n; i++) {
+        stressColor(r.vertexValue[i], c);
+        col[i * 3] = c.r; col[i * 3 + 1] = c.g; col[i * 3 + 2] = c.b;
+      }
+      const g = new THREE.BufferGeometry();
+      g.setAttribute('position', new THREE.BufferAttribute(pos, 3));
+      g.setAttribute('color', new THREE.BufferAttribute(col, 3));
+      g.computeVertexNormals();
+      this.resultObject = new THREE.Mesh(
+        g,
+        new THREE.MeshStandardMaterial({
+          vertexColors: true, metalness: 0.05, roughness: 0.75, flatShading: true,
+          polygonOffset: true, polygonOffsetFactor: 1, polygonOffsetUnits: 1,
+        }),
+      );
+      this.scene.add(this.resultObject);
+    }
+    // The original mesh stays as a neutral backing surface (hides seams of the subdivided result
+    // mesh); it is hidden when the deformed shape is shown.
+    if (this.object) {
+      (this.object.material as THREE.Material).visible = !(r && r.dispScale !== 0);
+      this.repaint();
+    }
+    if (this.edges) this.edges.visible = !(r && r.dispScale !== 0);
     this.clearOverlay(true);
     this.addWeakMarker();
   }
@@ -245,35 +293,15 @@ export class Viewer {
 
   private displaced(p: Vec3): Vec3 {
     // nearest mesh vertex displacement is a good approximation for the marker
-    const r = this.result, m = this.mesh;
-    if (!r || !m || r.dispScale === 0) return p;
+    const r = this.result;
+    if (!r || r.dispScale === 0) return p;
+    const q = r.positions;
     let best = 0, bd = Infinity;
-    for (let v = 0; v < m.positions.length / 3; v++) {
-      const d = (m.positions[v * 3] - p[0]) ** 2 + (m.positions[v * 3 + 1] - p[1]) ** 2 + (m.positions[v * 3 + 2] - p[2]) ** 2;
+    for (let v = 0; v < q.length / 3; v++) {
+      const d = (q[v * 3] - p[0]) ** 2 + (q[v * 3 + 1] - p[1]) ** 2 + (q[v * 3 + 2] - p[2]) ** 2;
       if (d < bd) { bd = d; best = v; }
     }
     return [0, 1, 2].map((d) => p[d] + r.dispScale * r.vertexDisp[best * 3 + d]) as Vec3;
-  }
-
-  private applyDeformation() {
-    if (!this.object || !this.mesh || !this.basePositions) return;
-    const attr = this.object.geometry.getAttribute('position') as THREE.BufferAttribute;
-    const arr = attr.array as Float32Array;
-    arr.set(this.basePositions);
-    const r = this.result;
-    if (r && r.dispScale !== 0) {
-      const ix = this.mesh.indices;
-      for (let i = 0; i < ix.length; i++) {
-        const v = ix[i];
-        for (let d = 0; d < 3; d++) arr[i * 3 + d] += r.dispScale * r.vertexDisp[v * 3 + d];
-      }
-    }
-    attr.needsUpdate = true;
-    this.object.geometry.computeVertexNormals();
-    this.object.geometry.computeBoundingSphere();
-    if (this.edges) {
-      this.edges.visible = !(r && r.dispScale !== 0);
-    }
   }
 
   private repaint() {
@@ -282,17 +310,12 @@ export class Viewer {
     const arr = col.array as Float32Array;
     const nTri = this.mesh.indices.length / 3;
     const c = new THREE.Color();
-    if (this.result) {
-      const ix = this.mesh.indices;
+    {
+      const base = this.result ? BACKING : BASE;
       for (let i = 0; i < nTri * 3; i++) {
-        stressColor(this.result.vertexValue[ix[i]], c);
-        arr[i * 3] = c.r; arr[i * 3 + 1] = c.g; arr[i * 3 + 2] = c.b;
+        arr[i * 3] = base.r; arr[i * 3 + 1] = base.g; arr[i * 3 + 2] = base.b;
       }
-    } else {
-      for (let i = 0; i < nTri * 3; i++) {
-        arr[i * 3] = BASE.r; arr[i * 3 + 1] = BASE.g; arr[i * 3 + 2] = BASE.b;
-      }
-      for (const mk of this.markings) {
+      for (const mk of this.result ? [] : this.markings) {
         c.set(mk.color);
         for (const t of mk.triangles)
           for (let k = 0; k < 3; k++) {

@@ -7,7 +7,7 @@ import { failureLoadFactor, maxVonMises, rate, DEFAULT_LIMITS, type Limits, type
 import { buildHierarchy, buildLevel, solvePCG, type Level } from './fem';
 import { buildHex8, vonMises, type Hex8 } from './hex8';
 import { allowableStress, densityToTonPerMm3, G_MM_S2, G_N_PER_KG, type Material } from './materials';
-import { meshBBox, meshVolume, type TriMesh, type Vec3 } from './mesh';
+import { meshBBox, meshVolume, subdivideForDisplay, type TriMesh, type Vec3 } from './mesh';
 import { countSolid, voxelize, voxelSizeForTarget, type VoxelGrid } from './voxelize';
 
 export type Mode = 'fast' | 'accurate';
@@ -73,7 +73,9 @@ export interface AnalysisResult {
   weakPoint: Vec3 | null;
   maxDisplacement: number;
   warnings: WarningCode[];
-  /** per mesh vertex: von Mises (MPa) and displacement (mm) of the combined case */
+  /** finer non-indexed surface for display (9 floats per triangle) */
+  displayPositions: Float32Array;
+  /** per display vertex: von Mises (MPa) and displacement (mm) of the combined case */
   vertexStress: Float32Array;
   vertexDisp: Float32Array;
   /** internals, used by tests */
@@ -233,13 +235,12 @@ export function nodeCoords(L: Level, g: VoxelGrid): Float64Array {
 }
 
 /** Interpolate nodal fields onto mesh vertices (nearest active grid nodes, inverse-distance). */
-function sampleAtVertices(
-  mesh: TriMesh, g: VoxelGrid, L: Level, fields: { data: Float64Array; comps: number }[],
+export function sampleAtPoints(
+  p: ArrayLike<number>, g: VoxelGrid, L: Level, fields: { data: Float64Array; comps: number }[],
 ): Float32Array[] {
-  const nv = mesh.positions.length / 3;
+  const nv = p.length / 3;
   const outs = fields.map((f) => new Float32Array(nv * f.comps));
   const gx = g.nx + 1, gy = g.ny + 1, gz = g.nz + 1;
-  const p = mesh.positions;
   for (let v = 0; v < nv; v++) {
     const fx = (p[v * 3] - g.origin[0]) / g.h;
     const fy = (p[v * 3 + 1] - g.origin[1]) / g.h;
@@ -422,7 +423,8 @@ export function runAnalysis(inp: AnalysisInput, progress: ProgressFn = () => {})
 
   const vm = new Float64Array(L0.nNodes);
   for (let n = 0; n < L0.nNodes; n++) vm[n] = vonMises(s, n * 6);
-  const [vertexStress, vertexDisp] = sampleAtVertices(mesh, grid, L0, [
+  const displayPositions = subdivideForDisplay(mesh, Math.max(1.5 * h, 1e-9));
+  const [vertexStress, vertexDisp] = sampleAtPoints(displayPositions, grid, L0, [
     { data: vm, comps: 1 },
     { data: u, comps: 3 },
   ]);
@@ -457,6 +459,7 @@ export function runAnalysis(inp: AnalysisInput, progress: ProgressFn = () => {})
     weakPoint,
     maxDisplacement,
     warnings: [...new Set(warnings)],
+    displayPositions,
     vertexStress,
     vertexDisp,
     fe: { grid, level: L0, coords, u, stress: s, candidate },

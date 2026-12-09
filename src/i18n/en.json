@@ -11,7 +11,7 @@
   "import.formats": "STL, STEP, OBJ, 3MF · unit: mm · single parts only",
   "import.loading": "Reading file …",
   "import.error": "Could not read file: {msg}",
-  "import.example": "Load example (beam)",
+  "import.example": "Load example (wall bracket)",
   "import.info": "{name}: {x} × {y} × {z} mm, {vol} cm³, {tris} triangles",
   "warn.open": "The model is not closed ({n} open edges). Results may be wrong.",
   "warn.multi": "The file contains {n} separate bodies. PrintCheck is meant for single parts.",
@@ -89,7 +89,7 @@
   "warn.thinWalls": "Thin walls are only a few cubes thick – result inaccurate. Use “Accurate” mode.",
   "warn.notConverged": "The calculation did not fully converge. Is the part sufficiently supported?",
   "warn.loadOnRemoved": "A load lies on a disconnected region and was ignored.",
-  "legend.low": "low",
-  "legend.high": "allowable",
+  "legend.low": "0 MPa",
+  "legend.high": "{v} MPa",
   "footer": "PrintCheck · runs entirely in your browser, no data is uploaded."
 }
