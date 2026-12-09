@@ -26,7 +26,7 @@ export interface ProjectData {
   supports: { type: SupportType; triangles: number[]; axes?: [boolean, boolean, boolean] }[];
   loads: {
     triangles: number[]; kg: number; dir: string;
-    kind?: LoadKind; vec?: Vec3; point?: Vec3; torqueNm?: number; case?: number;
+    kind?: LoadKind; vec?: Vec3; point?: Vec3; torqueNm?: number; case?: number; seed?: number;
   }[];
   /** advanced settings (absent in files of version 1.1) */
   settings?: { mode?: string; voxelTarget?: number; printDir?: 0 | 1 | 2 | null; caseNames?: string[] };

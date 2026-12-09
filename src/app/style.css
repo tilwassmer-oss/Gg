@@ -100,6 +100,7 @@ button.icon { border: none; padding: 2px 6px; color: var(--muted); }
 .lamp.yellow.on { background: var(--yellow); box-shadow: 0 0 10px var(--yellow); }
 .lamp.green.on { background: var(--green); box-shadow: 0 0 10px var(--green); }
 .holds { font-size: 1.15rem; font-weight: 700; margin: 10px 0 6px; }
+.holds .rec { display: block; font-size: 0.9rem; font-weight: 500; color: var(--muted, #555); margin-top: 2px; }
 .result table { width: 100%; font-size: 0.85rem; border-collapse: collapse; margin: 6px 0; }
 .result td { padding: 2px 0; }
 .result td:last-child { text-align: right; font-variant-numeric: tabular-nums; }

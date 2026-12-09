@@ -40,12 +40,20 @@ export function layerStress(s: ArrayLike<number>, o: number, b: Vec3): { sn: num
   return { sn, tau: tau2 > 0 ? Math.sqrt(tau2) : 0 };
 }
 
+/** Ratio of tensile to shear strength of a layer interface (as for von Mises: √3). */
+export const LAYER_SHEAR_WEIGHT = 3;
+
 /**
  * Layer adhesion stress: combination of tension across the layers and shear along them,
- * √(max(σn,0)² + τ²) (quadratic delamination criterion; compression across layers is harmless).
+ * √(max(σn,0)² + 3τ²) – quadratic delamination criterion with a shear strength of the interface of
+ * (tensile strength)/√3, like the bulk material under von Mises. Compression across layers is harmless.
  */
 export function layerEquivalent(s: ArrayLike<number>, o: number, b: Vec3): number {
   const { sn, tau } = layerStress(s, o, b);
+  return layerEq(sn, tau);
+}
+
+export function layerEq(sn: number, tau: number): number {
   const t = sn > 0 ? sn : 0;
-  return Math.sqrt(t * t + tau * tau);
+  return Math.sqrt(t * t + LAYER_SHEAR_WEIGHT * tau * tau);
 }

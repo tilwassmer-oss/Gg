@@ -44,7 +44,7 @@ export interface AnalysisInput {
   smoothPasses?: number;
 }
 
-export const SMOOTH_PASSES = 2;
+export const SMOOTH_PASSES = 1;
 /** Radius of the zone around clamps and load patches excluded from the evaluation, in fast-mode voxels. */
 export const EXCLUDE_FAST_VOXELS = 2;
 
@@ -189,13 +189,24 @@ export function smoothNodal(L: Level, g: VoxelGrid, occ: Uint8Array, s: Float64A
   const gx = g.nx + 1, gy = g.ny + 1, gz = g.nz + 1;
   const { nx, ny, nz } = g;
   const surface = new Uint8Array(L.nNodes);
+  // per surface node: axis directions (bit d) along which the surface is flat-faced, i.e. the
+  // node's outward normal points along that axis. Neighbours in that direction lie on the
+  // opposite face of a thin wall and must not be averaged in.
+  const normalAxes = new Uint8Array(L.nNodes);
   for (let n = 0; n < L.nNodes; n++) {
     const gn = L.nodeGrid[n];
     const i = gn % gx, j = Math.floor(gn / gx) % gy, k = Math.floor(gn / (gx * gy));
-    for (let a = 0; a < 8 && !surface[n]; a++) {
-      const ci = i - 1 + (a & 1), cj = j - 1 + ((a >> 1) & 1), ck = k - 1 + (a >> 2);
-      if (ci < 0 || cj < 0 || ck < 0 || ci >= nx || cj >= ny || ck >= nz || !occ[ci + nx * (cj + ny * ck)]) surface[n] = 1;
+    const nv = [0, 0, 0];
+    for (let a = 0; a < 8; a++) {
+      const ox = a & 1, oy = (a >> 1) & 1, oz = a >> 2;
+      const ci = i - 1 + ox, cj = j - 1 + oy, ck = k - 1 + oz;
+      if (ci < 0 || cj < 0 || ck < 0 || ci >= nx || cj >= ny || ck >= nz || !occ[ci + nx * (cj + ny * ck)]) {
+        surface[n] = 1;
+        nv[0] += ox - 0.5; nv[1] += oy - 0.5; nv[2] += oz - 0.5;
+      }
     }
+    const l = Math.hypot(nv[0], nv[1], nv[2]);
+    if (l > 0) for (let d = 0; d < 3; d++) if (Math.abs(nv[d]) > 0.9 * l) normalAxes[n] |= 1 << d;
   }
   let cur = s;
   for (let p = 0; p < passes; p++) {
@@ -210,8 +221,9 @@ export function smoothNodal(L: Level, g: VoxelGrid, occ: Uint8Array, s: Float64A
         j > 0 ? gn - gx : -1, j < gy - 1 ? gn + gx : -1,
         k > 0 ? gn - gx * gy : -1, k < gz - 1 ? gn + gx * gy : -1,
       ];
-      for (const q of nb) {
-        if (q < 0) continue;
+      for (let qi = 0; qi < 6; qi++) {
+        const q = nb[qi];
+        if (q < 0 || normalAxes[n] & (1 << (qi >> 1))) continue;
         const m = L.gridToNode[q];
         if (m < 0 || (surface[n] && !surface[m])) continue;
         cnt++;
@@ -384,7 +396,7 @@ export function runAnalysis(inp: AnalysisInput, progress: ProgressFn = () => {})
   const caseInfo: CaseInfo[] = Array.from({ length: nCases }, (_, c) => ({
     name: inp.caseNames?.[c] ?? `${c + 1}`, totalKg: 0, forceN: 0, torqueNmm: 0, hasLoad: false, compliance: 0,
   }));
-  const loadGridNodes: number[] = [];
+  const caseDir: (Vec3 | null)[] = Array.from({ length: nCases }, () => null);
   const gravityDir = normalize(inp.gravity ?? [0, 0, -1]);
   for (const ld of activeLoads) {
     const nodalF = distributeLoad(grid, mesh, ld, (gn) => L0.gridToNode[gn] >= 0, gravityDir);
@@ -396,8 +408,14 @@ export function runAnalysis(inp: AnalysisInput, progress: ProgressFn = () => {})
     const f = fCases[c];
     for (const [gn, fv] of nodalF) {
       const n = L0.gridToNode[gn];
-      loadGridNodes.push(gn);
       for (let d = 0; d < 3; d++) f[n * 3 + d] += fv[d];
+    }
+    // stiffness F²/C is only meaningful if all forces of the case act in one direction
+    if (ld.kind !== 'torque' && ld.kg > 0) {
+      const dv = normalize(ld.dir ?? gravityDir);
+      const prev = caseDir[c];
+      if (!prev) caseDir[c] = dv;
+      else if (prev[0] * dv[0] + prev[1] * dv[1] + prev[2] * dv[2] < 0.999) caseInfo[c].parallel = false;
     }
     const mag = loadMagnitude(ld);
     caseInfo[c].forceN += mag.forceN;
@@ -503,7 +521,15 @@ export function runAnalysis(inp: AnalysisInput, progress: ProgressFn = () => {})
           excluded[a + gx * (b + gy * c)] = 1;
         }
   };
-  for (const gn of new Set([...fixedW.keys(), ...loadGridNodes])) markAround(gn);
+  // Only rigid clamps are singular (their edges). Pins, sliding supports, per-axis symmetry
+  // supports and distributed loads give finite stresses: there – at holes and load patches – parts
+  // typically fail, so these regions stay in the evaluation.
+  const clampNodes = new Set<number>();
+  mapped.forEach((ms, si) => {
+    if (ms.type !== 'fixed' || (supports[si].axes ?? [true, true, true]).filter(Boolean).length < 2) return;
+    for (const gn of ms.weights.keys()) if (L0.gridToNode[gn] >= 0) clampNodes.add(gn);
+  });
+  for (const gn of clampNodes) markAround(gn);
   const candidate = new Uint8Array(L0.nNodes);
   let nCand = 0;
   for (let n = 0; n < L0.nNodes; n++) if (!excluded[L0.nodeGrid[n]]) { candidate[n] = 1; nCand++; }

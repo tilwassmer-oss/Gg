@@ -103,6 +103,12 @@ export function ResultPanel(props: {
     if (ev.holdsKg !== null && inForce) return t('result.holdsForce', { v: fmtForce(ev.holdsKg, unit) });
     return t('result.holdsFactor', { v: fmt(hf * 100, 0) });
   };
+  const recText = () => {
+    const rf = ev.recommendedFactor;
+    if (rf === null || !Number.isFinite(rf) || hf === null || !Number.isFinite(hf)) return null;
+    if (ev.recommendedKg !== null && inForce) return t('result.recForce', { v: fmtForce(ev.recommendedKg, unit) });
+    return t('result.recFactor', { v: fmt(rf * 100, 0) });
+  };
 
   return (
     <div class="result-panel">
@@ -136,7 +142,10 @@ export function ResultPanel(props: {
         </div>
         {ev.failsUnderOwnWeight && <p class="error">{t('result.ownWeight')}</p>}
         {hf !== null && !ev.failsUnderOwnWeight && (
-          <p class="holds">{holdsText()} <Info text={t('result.holdsHelp')} /></p>
+          <p class="holds">
+            {holdsText()} <Info text={t('result.holdsHelp', { green: fmt(props.limits.green, 1) })} />
+            {recText() && <span class="rec">{recText()}</span>}
+          </p>
         )}
         {sel === 'envelope' && <p class="muted">{t('cases.governing', { n: cases[ev.caseIndex].name })}</p>}
         {ev.governing === 'layer' && <p class="warn">{t('layer.governs')}</p>}

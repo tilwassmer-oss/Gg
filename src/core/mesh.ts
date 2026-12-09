@@ -348,3 +348,70 @@ export function subdivideForDisplay(
   }
   return { positions: new Float32Array(pos), indices: new Uint32Array(idx) };
 }
+
+/**
+ * Select the whole wall of a hole or shaft from one clicked triangle, also for coarsely faceted
+ * holes (OpenSCAD default: 5–8 segments). The axis is taken from an edge shared by two wall facets
+ * that are both perpendicular to it; the fill then accepts every connected facet whose normal is
+ * perpendicular to that axis (it stops at end faces and chamfers). Smooth curved walls without such
+ * an edge fall back to `floodSelectSmooth`. Returns the axis too (null for the fallback).
+ */
+export function floodSelectHole(m: TriMesh, adj: Int32Array, seed: number, smoothTolDeg = 25): { triangles: number[]; axis: Vec3 | null } {
+  const p = m.positions, ix = m.indices;
+  const nT = ix.length / 3;
+  const N = new Float64Array(nT * 3);
+  const tmp: Vec3 = [0, 0, 0];
+  for (let t = 0; t < nT; t++) {
+    triangleNormal(m, t, tmp);
+    N[t * 3] = tmp[0]; N[t * 3 + 1] = tmp[1]; N[t * 3 + 2] = tmp[2];
+  }
+  const dot = (a: number, b: number) => N[a * 3] * N[b * 3] + N[a * 3 + 1] * N[b * 3 + 1] + N[a * 3 + 2] * N[b * 3 + 2];
+  const sharedEdge = (a: number, b: number): Vec3 | null => {
+    const va = [ix[a * 3], ix[a * 3 + 1], ix[a * 3 + 2]];
+    const common = [ix[b * 3], ix[b * 3 + 1], ix[b * 3 + 2]].filter((v) => va.includes(v));
+    if (common.length < 2) return null;
+    const [u, w] = common;
+    const e: Vec3 = [p[w * 3] - p[u * 3], p[w * 3 + 1] - p[u * 3 + 1], p[w * 3 + 2] - p[u * 3 + 2]];
+    const l = Math.hypot(...e);
+    return l > 0 ? [e[0] / l, e[1] / l, e[2] / l] : null;
+  };
+  const SIN_TOL = Math.sin((8 * Math.PI) / 180);
+  const COS_MAX_KINK = Math.cos((80 * Math.PI) / 180);
+  // find an axis: an edge, reachable over (nearly) coplanar facets from the seed, between two facets
+  // that bend by 0.5°..80° and are both perpendicular to that edge
+  const flat = floodSelect(m, adj, seed, 0.5);
+  const inFlat = new Set(flat);
+  let axis: Vec3 | null = null;
+  for (const t of flat) {
+    for (let e = 0; e < 3 && !axis; e++) {
+      const o = adj[t * 3 + e];
+      if (o < 0 || inFlat.has(o)) continue;
+      const c = dot(t, o);
+      if (c < COS_MAX_KINK || c > Math.cos((0.5 * Math.PI) / 180)) continue;
+      const ed = sharedEdge(t, o);
+      if (!ed) continue;
+      const nt = Math.abs(N[t * 3] * ed[0] + N[t * 3 + 1] * ed[1] + N[t * 3 + 2] * ed[2]);
+      const no = Math.abs(N[o * 3] * ed[0] + N[o * 3 + 1] * ed[1] + N[o * 3 + 2] * ed[2]);
+      if (nt < SIN_TOL && no < SIN_TOL) axis = ed;
+    }
+    if (axis) break;
+  }
+  if (!axis) return { triangles: floodSelectSmooth(m, adj, seed, smoothTolDeg), axis: null };
+  const a = axis;
+  const perp = (t: number) => Math.abs(N[t * 3] * a[0] + N[t * 3 + 1] * a[1] + N[t * 3 + 2] * a[2]) < SIN_TOL;
+  const visited = new Uint8Array(nT);
+  const stack = [seed];
+  visited[seed] = 1;
+  const out: number[] = [];
+  while (stack.length) {
+    const t = stack.pop()!;
+    out.push(t);
+    for (let e = 0; e < 3; e++) {
+      const o = adj[t * 3 + e];
+      if (o < 0 || visited[o] || !perp(o) || dot(t, o) < COS_MAX_KINK) continue;
+      visited[o] = 1;
+      stack.push(o);
+    }
+  }
+  return { triangles: out, axis };
+}

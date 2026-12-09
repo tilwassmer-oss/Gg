@@ -10,7 +10,7 @@
 import { rate, type Limits, type Rating } from './evaluate';
 import { allowableStress, layerAllowable, type Material } from './materials';
 import type { Vec3 } from './mesh';
-import { layerStress, vonMises6 } from './tensor';
+import { LAYER_SHEAR_WEIGHT, layerEq, layerStress, vonMises6 } from './tensor';
 
 export const RESULT_VERSION = 2;
 
@@ -23,6 +23,8 @@ export interface CaseInfo {
   hasLoad: boolean;
   /** f·u of the computed case with the base material, N·mm */
   compliance: number;
+  /** false if the forces of the case act in different directions (no single stiffness value) */
+  parallel?: boolean;
 }
 
 export interface CaseFields {
@@ -104,6 +106,9 @@ export interface Evaluation {
   holdsKg: number | null;
   /** load factor at failure; null if the case has no load; Infinity if unbounded */
   holdsFactor: number | null;
+  /** load (kg) / factor up to which the rating stays green (SF ≥ limits.green) */
+  recommendedKg: number | null;
+  recommendedFactor: number | null;
   failsUnderOwnWeight: boolean;
   weakPoint: Vec3 | null;
   maxDisplacement: number;
@@ -184,10 +189,11 @@ function layerFailureFactor(s0: Float64Array, s1: Float64Array, b: Vec3, S: numb
   const a1 = T1[0] * b[0] + T1[1] * b[1] + T1[2] * b[2];
   const t0 = [T0[0] - a0 * b[0], T0[1] - a0 * b[1], T0[2] - a0 * b[2]];
   const t1 = [T1[0] - a1 * b[0], T1[1] - a1 * b[1], T1[2] - a1 * b[2]];
-  // shear part: |t0 + μ t1|² - S²
-  const qa = t1[0] * t1[0] + t1[1] * t1[1] + t1[2] * t1[2];
-  const qb = 2 * (t0[0] * t1[0] + t0[1] * t1[1] + t0[2] * t1[2]);
-  const qc = t0[0] * t0[0] + t0[1] * t0[1] + t0[2] * t0[2] - S * S;
+  // shear part: 3|t0 + μ t1|² - S²
+  const w = LAYER_SHEAR_WEIGHT;
+  const qa = w * (t1[0] * t1[0] + t1[1] * t1[1] + t1[2] * t1[2]);
+  const qb = w * 2 * (t0[0] * t1[0] + t0[1] * t1[1] + t0[2] * t1[2]);
+  const qc = w * (t0[0] * t0[0] + t0[1] * t0[1] + t0[2] * t0[2]) - S * S;
   // with tension across the layers add (a0 + μ a1)²
   const na = qa + a1 * a1, nb = qb + 2 * a0 * a1, nc = qc + a0 * a0;
   // intervals where σn ≥ 0 / < 0
@@ -225,28 +231,35 @@ function evaluateCase(d: ResultData, sc: Scenario, ci: number): Evaluation {
     let util = vm / allowable, gov: 'vm' | 'layer' = 'vm';
     if (b && lAllow) {
       const { sn, tau } = layerStress(s, 0, b);
-      const le = Math.sqrt(Math.max(sn, 0) ** 2 + tau * tau);
+      const le = layerEq(sn, tau);
       if (le > maxLayer) maxLayer = le;
       if (le / lAllow > util) { util = le / lAllow; gov = 'layer'; }
     }
     if (util > maxUtil) { maxUtil = util; weak = n; governing = gov; }
   }
 
-  // failure load factor μ: smallest μ ≥ 0 with utilisation(ρs σG + μ σc) = 1
-  let holdsFactor: number | null = null;
-  let failsUnderOwnWeight = false;
-  if (info.hasLoad) {
+  // failure load factor μ: smallest μ ≥ 0 with utilisation(ρs σG + μ σc) = target
+  const loadFactorAt = (target: number) => {
     let best = Infinity;
-    const a2 = allowable * allowable;
+    const al = allowable * target, ll = lAllow ? lAllow * target : null;
+    const a2 = al * al;
     for (let n = 0; n < nNodes && best > 0; n++) {
       if (!candidate[n]) continue;
       for (let k = 0; k < 6; k++) { s0[k] = f.rhoScale * sG[n * 6 + k]; s1[k] = sL[n * 6 + k]; }
       // von Mises: A μ² + B μ + C = allow²
       const vmA = quad(s1, s1), vmB = 2 * quad(s0, s1), vmC = quad(s0, s0) - a2;
       let mu = firstRoot(vmA, vmB, vmC, 0, Infinity);
-      if (b && lAllow) mu = Math.min(mu, layerFailureFactor(s0, s1, b, lAllow));
+      if (b && ll) mu = Math.min(mu, layerFailureFactor(s0, s1, b, ll));
       if (mu < best) best = mu;
     }
+    return best;
+  };
+  let holdsFactor: number | null = null;
+  let recommendedFactor: number | null = null;
+  let failsUnderOwnWeight = false;
+  if (info.hasLoad) {
+    const best = loadFactorAt(1);
+    recommendedFactor = sc.limits.green > 0 ? loadFactorAt(1 / sc.limits.green) : best;
     holdsFactor = best;
     failsUnderOwnWeight = best === 0 && f.rhoScale > 0;
   } else if (maxUtil >= 1 && f.rhoScale > 0) {
@@ -255,7 +268,7 @@ function evaluateCase(d: ResultData, sc: Scenario, ci: number): Evaluation {
   const safetyFactor = maxUtil > 0 ? 1 / maxUtil : Infinity;
 
   let stiffness: Stiffness = null;
-  if (info.hasLoad && info.compliance > 0) {
+  if (info.hasLoad && info.compliance > 0 && info.parallel !== false) {
     const C = info.compliance * f.eScale; // compliance scales with 1/E (eScale = E0/E)
     if (info.torqueNmm === 0 && info.forceN > 0) stiffness = { kind: 'force', NPerMm: (info.forceN * info.forceN) / C };
     else if (info.forceN === 0 && info.torqueNmm > 0)
@@ -273,6 +286,8 @@ function evaluateCase(d: ResultData, sc: Scenario, ci: number): Evaluation {
     rating: rate(safetyFactor, sc.limits),
     holdsKg: holdsFactor !== null && info.totalKg > 0 ? holdsFactor * info.totalKg : null,
     holdsFactor,
+    recommendedKg: recommendedFactor !== null && info.totalKg > 0 ? recommendedFactor * info.totalKg : null,
+    recommendedFactor,
     failsUnderOwnWeight,
     weakPoint: weak >= 0 ? nodePosition(d, weak) : null,
     maxDisplacement,

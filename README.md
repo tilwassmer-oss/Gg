@@ -74,10 +74,10 @@ Default-Branch auf GitHub Pages (Repo-Einstellung *Pages → Source: GitHub Acti
 | Was wäre wenn | linear ⇒ je Knoten werden Spannungstensor und Verschiebung für Eigengewicht und jeden Lastfall gespeichert: σ = ρσ_G + λσ_c. Last λ, Dichte ρ, E-Modul und Druckrichtung lassen sich so exakt umrechnen (gleiches ν vorausgesetzt) | `src/core/whatif.ts` |
 | Lasten | Kraft flächengewichtet; Fernlast/Drehmoment RBE3-artig (f_i = w_i·θ×r_i, θ = I⁻¹M); Lagerlast cosinusgewichtet max(0, −n·d) | `src/core/loads.ts` |
 | Lagerkräfte | gesperrte Freiheitsgrade: f − K·u; Penalty-Lager: S·u – Summe = Gesamtlast | `src/core/analysis.ts` |
-| Schichthaftung | Normal-/Schubspannung auf der Schichtebene: √(max(σn,0)² + τ²) ≤ σ_zul·Schichtfaktor | `src/core/tensor.ts` |
+| Schichthaftung | Normal-/Schubspannung auf der Schichtebene: √(max(σn,0)² + 3τ²) ≤ σ_zul·Schichtfaktor (Schubfestigkeit der Fuge = Zugfestigkeit/√3) | `src/core/tensor.ts` |
 | Löser | matrixfreies CG, vorkonditioniert mit geometrischem Multigrid (V-Zyklus, Chebyshev-Glätter, dichte Cholesky auf grobem Gitter); Element-Kernel zur Laufzeit generiert | `src/core/fem.ts` |
-| Spannungen | Gauß-Punkt-Spannungen auf Knoten extrapoliert und gemittelt, tangentiale Glättung an der Oberfläche (entfernt Treppenstufen-Artefakte) | `src/core/analysis.ts` |
-| Bewertung | von Mises; Zone von 2 „Schnell“-Voxeln um Einspannungen/Lastflächen wird ausgeklammert (Singularitäten); σ_zul = Festigkeit × Abminderung; „hält bis“ löst vM(σ_G + λσ_L) = σ_zul | `src/core/evaluate.ts` |
+| Spannungen | Gauß-Punkt-Spannungen auf Knoten extrapoliert und gemittelt, ein Durchgang tangentialer Glättung an der Oberfläche (dämpft Treppenstufen-Artefakte; nie über die Wanddicke hinweg, damit 1-Voxel-Wände ihre Biegespannung behalten) | `src/core/analysis.ts` |
+| Bewertung | von Mises; nur eine Zone von 2 „Schnell“-Voxeln um *feste* Lagerungen (≥ 2 gesperrte Achsen) wird ausgeklammert (Kanten-Singularität). Bohrungen, Bolzen, Gleitlager und Lastflächen werden ausgewertet. σ_zul = Festigkeit × Abminderung; Grenzlast löst vM(σ_G + λσ_L) = σ_zul, „empfohlen“ dasselbe mit σ_zul / SF_grün | `src/core/whatif.ts` |
 
 Teile, die nicht mit der Einspannung verbunden sind, werden ignoriert (Warnung).
 Einheiten intern: mm, N, MPa, t/mm³.
@@ -106,7 +106,12 @@ CAD-Geometrie):
 | Fernlast / Lagerlast | Momentenverhältnis, nur untere Bohrungshälfte belastet, Gesamtkraft exakt | < 1 % |
 | achsweise Sperrung | exakter einachsiger Zug; nur eine Achse ⇒ „nicht ausreichend gelagert“ | < 1 % |
 | Lastfälle | jeder Lastfall = Einzelrechnung, Hüllkurve = ungünstigster | < 10⁻⁶ |
-| Schichthaftung | maßgebend quer zu den Schichten, wirkungslos längs | – |
+| Schichthaftung | maßgebend quer zu den Schichten, wirkungslos längs; Torsion mit Schichten quer zur Achse: Schub maßgebend | – |
+| Platte mit Bohrung d/W = 0,25 (Zug) | Kerbspannung vs. Heywood, Ort der Schwachstelle | 2,7 % |
+| 1-Voxel-Platte unter Biegung | Randspannung vs. Balkentheorie | < 0,1 % |
+| Lasche mit Lagerlast | Schwachstelle am Nettoquerschnitt der Bohrung | – |
+| Bohrungsauswahl | 6-, 8- und 48-eckige Bohrung komplett aus einem Klick; Bolzen auf Einzelfacette ohne NaN | – |
+| Grenzlast / empfohlen | mit Eigengewicht und Schichtkriterium: SF genau 1 bzw. SF_grün | < 10⁻⁶ |
 
 Dazu Element-Tests (Symmetrie, Starrkörpermoden, Patch-Test), Voxelisierung, Import,
 Fehlerfälle (u. a. nur ein Bolzen / nur eine Auflage ⇒ „nicht ausreichend gelagert“),
@@ -114,12 +119,17 @@ Projektdatei-Round-Trip und Vollständigkeit der Übersetzungen (DE/EN).
 
 ## Bekannte Grenzen
 - **Scharfe Innenecken** (ohne Radius) sind mathematische Spannungssingularitäten: die Spitzenspannung
-  steigt mit feinerem Netz weiter an (Beispiel-Winkel: Schnell 9,2 MPa, Genau 11,3 MPa). Im Zweifel
+  steigt mit feinerem Netz weiter an (Beispiel-Winkel: Schnell 10,5 MPa, feiner 11,9 MPa). Im Zweifel
   „Genau“ verwenden bzw. reale Radien modellieren – mit Verrundung konvergiert das Ergebnis.
 - Voxel-Treppenstufen: schräge/runde Flächen werden stufig abgebildet; Wände mit < 2 Voxeln Dicke
   werden gewarnt.
 - Feste Einspannung ist ideal starr (Querdehnung behindert) → leicht erhöhte Spannungen direkt an der
   Einspannung; diese Zone wird bei der Bewertung ausgeklammert.
+- *Bolzen* hält die ganze Bohrungswand radial und axial fest (auch die Rückseite) – wird Last über die
+  Bohrung eingeleitet, ist das zu günstig; dafür die *Lagerlast* verwenden.
+- Kerbspannungen an kleinen Bohrungen brauchen genug Würfel über den Radius: im Modus „Schnell“
+  (Bohrung Ø10 ≈ 10 Würfel) liegt die Spitze rund 15 % zu niedrig, „Genau“ ≈ 3 %. Im Zweifel
+  *Konvergenz prüfen*.
 - *Gleitend* ist beidseitig (kein Abheben) und reibungsfrei. Eine breite Auflagefläche verhindert
   dadurch auch das Kippen und wirkt teilweise wie eine Einspannung – für eine echte „gelenkige“
   Lagerung den Bolzen verwenden.

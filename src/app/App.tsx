@@ -5,7 +5,7 @@ import type { Limits } from '../core/evaluate';
 import { torqueAxis, type LoadInput, type LoadKind } from '../core/loads';
 import { DEFAULT_LAYER_FACTOR, DEFAULT_MATERIALS, G_N_PER_KG, type Material } from '../core/materials';
 import {
-  checkMesh, floodSelect, floodSelectSmooth, fromSoup, meshBBox, meshVolume, scaleHint, scaleMesh,
+  checkMesh, floodSelect, floodSelectHole, fromSoup, meshBBox, meshVolume, scaleHint, scaleMesh,
   triangleAdjacency, triangleNormal, type TriMesh, type Vec3,
 } from '../core/mesh';
 import type { SupportType } from '../core/supports';
@@ -50,6 +50,8 @@ interface Support {
 interface LoadRegion {
   id: number;
   triangles: number[];
+  /** clicked triangle; the region is re-selected from it when the load kind changes */
+  seed?: number;
   kind: LoadKind;
   /** force magnitude (force / remote / bearing), kg */
   kg: number;
@@ -85,7 +87,7 @@ interface StoredResult {
 
 let nextId = 1;
 
-function regionCentroidNormal(m: TriMesh, tris: number[]): { c: Vec3; n: Vec3 } {
+function regionCentroidNormal(m: TriMesh, tris: number[]): { c: Vec3; n: Vec3; flatness: number } {
   const c: Vec3 = [0, 0, 0], n: Vec3 = [0, 0, 0], tn: Vec3 = [0, 0, 0];
   let A = 0;
   for (const t of tris) {
@@ -99,7 +101,7 @@ function regionCentroidNormal(m: TriMesh, tris: number[]): { c: Vec3; n: Vec3 } 
   }
   for (let d = 0; d < 3; d++) c[d] /= A || 1;
   const l = Math.hypot(...n) || 1;
-  return { c, n: [n[0] / l, n[1] / l, n[2] / l] };
+  return { c, n: [n[0] / l, n[1] / l, n[2] / l], flatness: A > 0 ? Math.hypot(...n) / A : 0 };
 }
 
 function norm(v: Vec3): Vec3 {
@@ -109,7 +111,12 @@ function norm(v: Vec3): Vec3 {
 
 function dirVector(m: TriMesh, ld: LoadRegion): Vec3 {
   if (ld.dir === 'normal') {
-    const { n } = regionCentroidNormal(m, ld.triangles);
+    let { n, flatness } = regionCentroidNormal(m, ld.triangles);
+    // strongly curved or closed region: the mean normal is meaningless, use the clicked triangle
+    if (flatness < 0.5 && ld.seed !== undefined) {
+      n = [0, 0, 0];
+      triangleNormal(m, ld.seed, n);
+    }
     return [-n[0], -n[1], -n[2]];
   }
   if (ld.dir === 'custom') return norm(ld.vec);
@@ -317,12 +324,12 @@ export function App() {
       }
       if (tool === 'load') {
         setLoads([...loads, {
-          id: nextId++, triangles: floodSelect(model.mesh, model.adj, tri, tolerance), kind: 'force', kg: 1, dir: 'down',
+          id: nextId++, triangles: floodSelect(model.mesh, model.adj, tri, tolerance), seed: tri, kind: 'force', kg: 1, dir: 'down',
           vec: [0, 0, -1], point: null, torqueNm: 1, case: 0,
         }]);
       } else if (tool !== 'none') {
         const sel = tool === 'pin'
-          ? floodSelectSmooth(model.mesh, model.adj, tri, Math.max(tolerance, PIN_MIN_TOLERANCE))
+          ? floodSelectHole(model.mesh, model.adj, tri, Math.max(tolerance, PIN_MIN_TOLERANCE)).triangles
           : floodSelect(model.mesh, model.adj, tri, tolerance);
         setSupports([...supports, { id: nextId++, type: tool, triangles: sel, axes: ALL_AXES }]);
       }
@@ -358,7 +365,7 @@ export function App() {
       id: nextId++, triangles: l.triangles, kg: l.kg,
       dir: ([...DIRS, 'custom'] as string[]).includes(l.dir) ? (l.dir as DirKey) : 'down',
       kind: (LOAD_KINDS as string[]).includes(l.kind ?? '') ? (l.kind as LoadKind) : 'force',
-      vec: l.vec ?? [0, 0, -1], point: l.point ?? null, torqueNm: l.torqueNm ?? 1, case: l.case ?? 0,
+      vec: l.vec ?? [0, 0, -1], point: l.point ?? null, torqueNm: l.torqueNm ?? 1, case: l.case ?? 0, seed: typeof l.seed === 'number' && l.seed >= 0 && l.seed < p.mesh.indices.length / 3 ? l.seed : undefined,
     }));
     if (p.material && !materials.some((x) => x.id === p.material.id) && validMaterial(p.material)) setMaterials([...materials, p.material]);
     if (p.material) setMatId(p.material.id);
@@ -416,7 +423,7 @@ export function App() {
       selfWeight,
       supports: supports.map((x) => ({ type: x.type, triangles: x.triangles, axes: x.axes })),
       loads: loads.map((l) => ({
-        triangles: l.triangles, kg: l.kg, dir: l.dir, kind: l.kind, vec: l.vec, point: l.point ?? undefined, torqueNm: l.torqueNm, case: l.case,
+        triangles: l.triangles, kg: l.kg, dir: l.dir, kind: l.kind, vec: l.vec, point: l.point ?? undefined, torqueNm: l.torqueNm, case: l.case, seed: l.seed,
       })),
       settings: { mode, voxelTarget, printDir, caseNames },
       result,
@@ -586,6 +593,15 @@ export function App() {
               onChange={(e) => {
                 const kind = (e.target as HTMLSelectElement).value as LoadKind;
                 const patch: Partial<LoadRegion> = { kind };
+                // bearing load and torque act on the whole wall of a hole / shaft, the others on the clicked face
+                if (model && ld.seed !== undefined) {
+                  const wall = kind === 'bearing' || kind === 'torque';
+                  const wasWall = ld.kind === 'bearing' || ld.kind === 'torque';
+                  if (wall !== wasWall)
+                    patch.triangles = wall
+                      ? floodSelectHole(model.mesh, model.adj, ld.seed, Math.max(tolerance, PIN_MIN_TOLERANCE)).triangles
+                      : floodSelect(model.mesh, model.adj, ld.seed, tolerance);
+                }
                 if (kind === 'remote' && !ld.point) {
                   const { c, n } = centroid();
                   patch.point = [c[0] + 20 * n[0], c[1] + 20 * n[1], c[2] + 20 * n[2]].map((v) => Math.round(v * 10) / 10) as Vec3;

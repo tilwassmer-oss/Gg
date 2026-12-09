@@ -66,9 +66,11 @@ export function eigSym3(A: number[][]): { values: number[]; vectors: Vec3[] } {
   };
 }
 
-function solve3(M: number[][], b: number[]): Vec3 {
+function solve3(M: number[][], b: number[]): Vec3 | null {
   const [[a, b1, c], [d, e, f], [g, h, i]] = M;
   const det = a * (e * i - f * h) - b1 * (d * i - f * g) + c * (d * h - e * g);
+  const scale = Math.abs(a) + Math.abs(e) + Math.abs(i);
+  if (!(Math.abs(det) > 1e-9 * scale * scale * scale)) return null;
   const inv = [
     [e * i - f * h, c * h - b1 * i, b1 * f - c * e],
     [f * g - d * i, a * i - c * g, c * d - a * f],
@@ -122,7 +124,8 @@ export function fitPinAxis(m: TriMesh, tris: number[]): { axis: Vec3; center: Ve
     for (let c = 0; c < 3; c++) M[r][c] += eps * axis[r] * axis[c];
     rhs[r] += eps * axis[r] * ax;
   }
-  return { axis, center: solve3(M, rhs) };
+  // a single flat facet (or a flat face) has no centre: fall back to its area centroid
+  return { axis, center: solve3(M, rhs) ?? [xm[0], xm[1], xm[2]] };
 }
 
 /** Map a support onto grid nodes with its constraint directions. */
