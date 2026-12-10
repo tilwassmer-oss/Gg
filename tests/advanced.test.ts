@@ -180,6 +180,24 @@ describe('load cases', () => {
     expect(env.safetyFactor).toBe(Math.min(ev0.safetyFactor, ev1.safetyFactor));
     expect(env.caseIndex).toBe(1);
   });
+
+  it('the envelope reports all values of the governing case (not mixed with the other cases)', () => {
+    const m = beam(100, 10, 10);
+    const end = facesWithNormal(m, 0, 1);
+    // case 0: axial pull, high stress but little displacement (governs); case 1: bending, larger displacement
+    const r = runAnalysis({
+      mesh: m, material: mat, mode: 'fast', selfWeight: false, fixed: facesWithNormal(m, 0, -1), caseNames: ['pull', 'bend'],
+      loads: [{ triangles: end, kg: 300, dir: [1, 0, 0] }, { triangles: end, kg: 1, case: 1 }],
+    });
+    const sc = { material: mat, limits: DEFAULT_LIMITS };
+    const ev0 = evaluateScenario(r.data, { ...sc, caseIndex: 0 }), ev1 = evaluateScenario(r.data, { ...sc, caseIndex: 1 });
+    expect(ev0.safetyFactor).toBeLessThan(ev1.safetyFactor);
+    expect(ev1.maxDisplacement).toBeGreaterThan(ev0.maxDisplacement);
+    const env = evaluateScenario(r.data, { ...sc, caseIndex: 'envelope' });
+    expect(env.caseIndex).toBe(0);
+    expect(env.maxDisplacement).toBe(ev0.maxDisplacement);
+    expect(env.maxStress).toBe(ev0.maxStress);
+  });
 });
 
 describe('layer adhesion', () => {

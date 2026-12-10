@@ -309,13 +309,14 @@ function quad(a: Float64Array, b: Float64Array): number {
   );
 }
 
-/** Evaluate one load case, or the envelope (worst case) of all cases. */
+/** Evaluate one load case, or the envelope: the case with the lowest safety factor, with all its values. */
 export function evaluateScenario(d: ResultData, sc: Scenario): Evaluation {
   if (sc.caseIndex !== 'envelope') return evaluateCase(d, sc, caseOf(d, sc.caseIndex));
   const all = d.base.cases.map((_, c) => evaluateCase(d, sc, c));
   let worst = all[0];
   for (const ev of all) if (ev.safetyFactor < worst.safetyFactor) worst = ev;
-  return { ...worst, maxDisplacement: Math.max(...all.map((e) => e.maxDisplacement)), maxStress: Math.max(...all.map((e) => e.maxStress)) };
+  // every value of the envelope belongs to the governing case (caseIndex says which one)
+  return worst;
 }
 
 export interface MaterialRow extends Evaluation {
