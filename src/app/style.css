@@ -425,3 +425,9 @@ button.secondary.top { display: flex; align-items: center; justify-content: cent
 .deform-info .seg-label { white-space: nowrap; }
 .chip.excluded { display: inline-block; width: 10px; height: 10px; border-radius: 2px; margin-right: 4px; vertical-align: -1px; background: rgb(158, 163, 173); }
 .lamp.yellow, .chip.mark.yellow { color: #1f2328; }
+.exp-badge { display: inline-block; font-size: 11px; font-weight: 600; padding: 1px 7px; margin: 0 6px; border-radius: 999px;
+  background: var(--badge-bg); border: 1px solid var(--badge-line); color: var(--badge-text); vertical-align: 1px; }
+.exp-note { display: flex; align-items: center; gap: 4px; flex-wrap: wrap; margin: 0 0 10px; padding: 8px 10px; border-radius: 8px;
+  background: var(--badge-bg); border: 1px solid var(--badge-line); color: var(--badge-text); font-weight: 600; }
+.exp-note .exp-badge { margin-left: 0; background: transparent; }
+.fill-toggle { margin-top: 8px; }

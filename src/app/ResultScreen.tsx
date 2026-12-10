@@ -75,6 +75,8 @@ export function ResultPanel(props: {
   materials: Material[];
   limits: Limits;
   printVec: Vec3 | null;
+  /** computed with the experimental walls & infill model */
+  infill: boolean;
   supportNames: string[];
   probes: Probe[];
   onProbes: (p: Probe[]) => void;
@@ -159,6 +161,10 @@ export function ResultPanel(props: {
         </div>
       )}
 
+      {props.infill && (
+        <p class="exp-note"><span class="exp-badge">{t('print.experimental')}</span>{t('result.infillNote')}
+          <Info text={t('print.fillExperimental')} align="right" /></p>
+      )}
       <section class={`verdict ${ev.rating}`}>
         <div class="light">
           {(['red', 'yellow', 'green'] as const).map((c) => (

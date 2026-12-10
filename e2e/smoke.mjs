@@ -113,10 +113,17 @@ const pointLoad = await page.getByText('Punktlast').count();
 await page.getByRole('button', { name: /3D-gedruckt/ }).click();
 await page.getByRole('button', { name: /Auf der Seite \(X\)/ }).click();
 await page.waitForTimeout(300);
+// walls & infill: an explicit experimental option, off by default
+const fillHidden = (await page.locator('.fill-row').count()) === 0;
+const expBadge = await page.locator('.print-box .exp-badge', { hasText: 'Experimentell' }).isVisible();
+await page.getByLabel(/Wände & Infill/).check();
+const fillShown = (await page.locator('.fill-row').count()) === 1;
+await page.getByLabel(/Wände & Infill/).uncheck();
 await page.screenshot({ path: `${out}/point-print.png` });
 await page.getByRole('button', { name: 'Berechnen' }).click();
 await page.locator('.result-panel').waitFor({ timeout: 120000 });
 const pointText = await page.locator('.result-panel').innerText();
+const solidResult = (await page.locator('.exp-note').count()) === 0;
 console.log('point/print:', pointText.split('\n').slice(0, 5).join(' | '));
 await page.screenshot({ path: `${out}/point-result.png` });
 await page.getByRole('button', { name: /Bearbeiten/ }).click();
@@ -147,6 +154,7 @@ const checks = {
   absSelected: /ABS/.test(current),
   reopened: noResultBefore && /Hält|Reserve|Bricht/.test(reopened),
   english: en === 'Edit',
+  fillHidden, expBadge, fillShown, solidResult,
 };
 console.log(checks);
 if (Object.values(checks).some((v) => !v)) process.exit(1);

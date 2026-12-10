@@ -18,6 +18,7 @@ import { Viewer, type ArrowSpec, type Marking } from '../viewer/viewer';
 import type { PublicResult, WorkerOut } from '../worker/analysis.worker';
 import { exampleBracket } from './examples';
 import { importFile } from './importers';
+import { analysisPrint, DEFAULT_FILL, legacyFillEnabled, presetOf, PRINT_PRESETS, samePrint, type PrintPreset } from './printSetup';
 import { Info } from './Info';
 import { regionCentroidNormal, SUPPORT_COLORS, supportGlyph } from './glyphs';
 import { Icon, StepIcon, type IconName } from './icons';
@@ -102,6 +103,8 @@ interface StoredResult {
   loads: LoadRegion[];
   selfWeight: boolean;
   target: number;
+  /** print structure the result was computed with (null = solid) */
+  print: PrintStructure | null;
 }
 
 let nextId = 1;
@@ -128,20 +131,6 @@ function scalableLoads(ls: LoadRegion[]): ScalableLoad[] {
   });
 }
 
-type PrintPreset = 'solid' | 'light' | 'standard' | 'strong';
-/** typical slicer settings: wall = perimeters × 0.4 mm line width */
-const PRINT_PRESETS: Record<PrintPreset, PrintStructure> = {
-  solid: { wall: 1, infill: 1 },
-  light: { wall: 0.8, infill: 0.1 },
-  standard: { wall: 1.2, infill: 0.2 },
-  strong: { wall: 1.6, infill: 0.4 },
-};
-function presetOf(f: PrintStructure): PrintPreset | 'custom' {
-  if (f.infill >= 1) return 'solid';
-  for (const k of Object.keys(PRINT_PRESETS) as PrintPreset[])
-    if (Math.abs(PRINT_PRESETS[k].wall - f.wall) < 1e-6 && Math.abs(PRINT_PRESETS[k].infill - f.infill) < 1e-6) return k;
-  return 'custom';
-}
 
 
 function norm(v: Vec3): Vec3 {
@@ -306,7 +295,8 @@ export function App() {
   const [voxelTarget, setVoxelTarget] = useState(VOXEL_DEFAULT);
   const [printed, setPrinted] = useState(false);
   const [printVec, setPrintVec] = useState<Vec3>([0, 0, 1]);
-  const [fill, setFill] = useState<PrintStructure>(PRINT_PRESETS.standard);
+  const [fill, setFill] = useState<PrintStructure>(DEFAULT_FILL);
+  const [fillEnabled, setFillEnabled] = useState(false);
   const [running, setRunning] = useState<{ stage: string; fraction: number } | null>(null);
   const [storedRes, setStored] = useState<StoredResult | null>(null);
   const [screen, setScreen] = useState<'edit' | 'result'>('edit');
@@ -323,6 +313,7 @@ export function App() {
 
   const material = materials.find((m) => m.id === matId) ?? materials[0];
   const layerVec = printed ? norm(printVec) : null;
+  const print = analysisPrint({ printed, fillEnabled, fill });
   const unitK = advanced ? unit : 'kg';
   const nAdvanced = advancedCount({ loads, supports });
   const target = advanced ? voxelTarget : MODE_TARGET[mode];
@@ -334,7 +325,7 @@ export function App() {
   // the result – "Neu berechnen" uses the new one.
   // Only load magnitudes changed (same ratio within each case): the result is rescaled instead of recomputed.
   const s = storedRes;
-  const sameSetup = !!s && s.model === model && s.supports === supports && s.selfWeight === selfWeight;
+  const sameSetup = !!s && s.model === model && s.supports === supports && s.selfWeight === selfWeight && samePrint(s.print, print);
   const scaled = useMemo(() => {
     if (!s || !sameSetup || s.loads === loads) return null;
     const lambda = loadScaling(scalableLoads(s.loads), scalableLoads(loads), s.res.data.base.cases.length);
@@ -663,14 +654,17 @@ export function App() {
     const pv = st.printVec ?? (typeof st.printDir === 'number' ? ([[1, 0, 0], [0, 1, 0], [0, 0, 1]] as Vec3[])[st.printDir] : null);
     setPrinted(!!pv && st.printed !== false);
     if (pv) setPrintVec(pv);
-    setFill(st.fill ?? PRINT_PRESETS.solid);
+    setFill(st.fill ?? DEFAULT_FILL);
+    const fe = st.fillEnabled ?? legacyFillEnabled(st);
+    setFillEnabled(fe);
     setRunError(null);
     const res = p.result && p.result.data?.version === RESULT_VERSION ? p.result : null;
     if (p.result && !res) setImportError(t('project.oldResult'));
     if (res) {
       const tgt = st.mode === 'custom' || st.advanced ? (st.voxelTarget ?? VOXEL_DEFAULT) : MODE_TARGET[p.mode];
       if (st.advanced !== undefined) setAdvanced(st.advanced);
-      setStored({ res, model: m, supports: sups, loads: lds, selfWeight: p.selfWeight, target: tgt });
+      const savedPrint = analysisPrint({ printed: !!pv && st.printed !== false, fillEnabled: fe, fill: st.fill ?? DEFAULT_FILL });
+      setStored({ res, model: m, supports: sups, loads: lds, selfWeight: p.selfWeight, target: tgt, print: savedPrint });
       resetResultView(res);
       setScreen('result');
     } else {
@@ -714,7 +708,7 @@ export function App() {
         triangles: l.triangles, kg: l.kg, dir: l.dir, kind: l.kind, vec: l.vec, point: l.point ?? undefined, torqueNm: l.torqueNm,
         case: l.case, seed: l.seed, shape: l.shape, center: l.center, radius: l.radius,
       })),
-      settings: { advanced, voxelTarget, printed, printVec, fill, caseNames },
+      settings: { advanced, voxelTarget, printed, printVec, fill, fillEnabled, caseNames },
       result,
     };
     download(await encodeProject(p), baseName(model.name) + PROJECT_EXT);
@@ -762,7 +756,7 @@ export function App() {
       caseNames: caseNames.slice(0, Math.max(used, 1)),
       selfWeight,
       limits,
-      print: printed && fill.infill < 1 ? fill : null,
+      print,
     };
   }
 
@@ -807,7 +801,7 @@ export function App() {
       return;
     }
     setRunError(null);
-    const snapshot = { model, supports, loads, selfWeight, target };
+    const snapshot = { model, supports, loads, selfWeight, target, print: input.print ?? null };
     setRunning({ stage: 'voxelize', fraction: 0 });
     worker.current = startWorker(
       input,
@@ -1101,7 +1095,17 @@ export function App() {
               </button>
             </div>
             <p class="muted small">{tool === 'bed' ? t('print.pickHint') : t('print.bedHint')}</p>
-            <div class="row fill-row">
+            <label class="check fill-toggle">
+              <input type="checkbox" checked={fillEnabled} onChange={(e) => {
+                const on = (e.target as HTMLInputElement).checked;
+                if (on && presetOf(fill) === 'solid') setFill(PRINT_PRESETS.standard);
+                setFillEnabled(on);
+              }} />
+              {t('print.fillEnable')}
+              <span class="exp-badge">{t('print.experimental')}</span>
+              <Info text={t('print.fillExperimental')} align="right" />
+            </label>
+            {fillEnabled && <div class="row fill-row">
               <label>{t('print.fill')}</label>
               {advanced ? (
                 <>
@@ -1121,7 +1125,7 @@ export function App() {
                 </select>
               )}
               <Info text={t('print.fillHelp')} align="right" />
-            </div>
+            </div>}
           </div>
         )}
       </section>
@@ -1296,6 +1300,7 @@ export function App() {
               materials={materials}
               limits={limits}
               printVec={layerVec}
+              infill={!!storedRes?.print}
               supportNames={(storedRes?.supports ?? supports).map(supportName)}
               probes={probes}
               onProbes={setProbes}
