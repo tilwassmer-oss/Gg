@@ -387,6 +387,7 @@ export function App() {
     ? { E: material.E, nu: material.nu, allowable: ev.allowable, layerAllowable: ev.layerAllowable, printDir: layerVec }
     : null;
   const lookup = useMemo(() => (result ? nodeLookup(result.data) : null), [result]);
+  const size = useMemo(() => (model ? modelSize(model.mesh) : 1), [model]);
   const field = view.field === 'layer' && !layerVec ? 'vm' : !advanced && !BASIC_FIELDS.includes(view.field) ? 'util' : view.field;
   const range = useMemo<[number, number]>(() => {
     if (!result || !fieldContext || !ev) return [0, 1];
@@ -468,29 +469,39 @@ export function App() {
     );
   }, [model, supports, loads, showResult, assigning]);
 
-  // result display
+  // result display: colours only when the field, the scale or the scenario changes; section, deformation and probes
+  // separately (moving the section slider does not recolour the whole surface)
+  const [scaleMin, scaleMax] = view.scale ? [view.scale.min, view.scale.max] : range;
+  const surface = useMemo(() => {
+    if (!showResult || !result || !ev || !fieldContext) return null;
+    const f = factors(result.data, { ...scenario, caseIndex: displayCase });
+    const scale = { field, min: scaleMin, max: scaleMax, limits, sfBelow: view.sfBelow };
+    return { f, scale, fc: fieldContext, ...surfaceView(result.data, displayCase, f, fieldContext, scale) };
+  }, [showResult, result, ev, displayCase, field, scaleMin, scaleMax, limits, view.sfBelow]);
   useEffect(() => {
     const v = viewer.current;
     if (!v || !model || assigning) return;
-    if (!showResult || !result || !ev || !fieldContext) {
+    if (!surface || !result || !ev) {
       v.setResult(null);
-      v.setProbes([]);
       return;
     }
     const d = result.data;
-    const f = factors(d, { ...scenario, caseIndex: displayCase });
-    const [min, max] = view.scale ? [view.scale.min, view.scale.max] : range;
-    const scale = { field, min, max, limits, sfBelow: view.sfBelow };
-    const { colors, disp } = surfaceView(d, displayCase, f, fieldContext, scale);
-    const size = modelSize(model.mesh);
     const dispScale = deformScale(size, ev.maxDisplacement, view.deformed, view.trueScale);
-    v.setResult({ positions: d.display.positions, indices: d.display.indices, colors, disp, dispScale, weakPoint: ev.weakPoint });
+    v.setResult({ positions: d.display.positions, indices: d.display.indices, colors: surface.colors, disp: surface.disp, dispScale, weakPoint: ev.weakPoint });
+  }, [surface, view.deformed, view.trueScale, size, model, assigning]);
+  useEffect(() => {
+    const v = viewer.current;
+    if (!v || !model || assigning || !surface || !result) return;
     if (view.section && lookup) {
-      const sec = sectionView(d, lookup, view.section.axis, view.section.at, displayCase, f, fieldContext, scale);
+      const sec = sectionView(result.data, lookup, view.section.axis, view.section.at, displayCase, surface.f, surface.fc, surface.scale);
       v.setSection({ ...view.section, ...sec });
     } else v.setSection(null);
-    v.setProbes(probes.map((p, i) => ({ pos: p.pos, label: String(i + 1) })));
-  }, [showResult, result, ev, view, model, material, limits, lookup, range, field, probes, assigning]);
+  }, [surface, view.section, lookup, model, assigning]);
+  useEffect(() => {
+    const v = viewer.current;
+    if (!v || !model || assigning) return;
+    v.setProbes(surface ? probes.map((p, i) => ({ pos: p.pos, label: String(i + 1) })) : []);
+  }, [surface, probes, model, assigning]);
 
   // picking
   useEffect(() => {
@@ -1308,7 +1319,7 @@ export function App() {
           {showResult && result && ev && (
             <ViewBar view={{ ...view, field }} onView={setView} ev={ev} limits={limits} advanced={advanced}
               layerActive={!!layerVec} range={range} axisRange={(a) => axisRange(result.data, a)} allowable={ev.allowable}
-              deformFactor={deformScale(modelSize(model!.mesh), ev.maxDisplacement, view.deformed, view.trueScale)} maxDisp={ev.maxDisplacement} />
+              deformFactor={deformScale(size, ev.maxDisplacement, view.deformed, view.trueScale)} maxDisp={ev.maxDisplacement} />
           )}
           {showResult && advanced && view.probeMode && <div class="probe-hint">{t('probe.hint')}</div>}
         </div>

@@ -75,6 +75,25 @@ export function stressColor(t: number, out: THREE.Color): THREE.Color {
   return out.setRGB(0.86, 0.15, 0.15);
 }
 
+/** Free the GPU resources of an object tree (geometries, materials, textures). */
+export function disposeTree(root: THREE.Object3D): void {
+  root.traverse((o) => {
+    const m = o as THREE.Mesh;
+    m.geometry?.dispose();
+    const mats = m.material ? (Array.isArray(m.material) ? m.material : [m.material]) : [];
+    for (const mat of mats) {
+      (mat as THREE.MeshBasicMaterial).map?.dispose();
+      mat.dispose();
+    }
+  });
+}
+
+/** Methods that change what is drawn: each call schedules one new frame. */
+const DRAWING_METHODS = [
+  'setEnvironment', 'setPrintBed', 'showFloor', 'setMesh', 'setTheme', 'viewFrom', 'fit', 'setMarkings', 'setResult',
+  'setSection', 'setProbes',
+] as const;
+
 export class Viewer {
   private renderer: THREE.WebGLRenderer;
   private scene = new THREE.Scene();
@@ -95,6 +114,11 @@ export class Viewer {
   private sectionObject: THREE.Mesh | null = null;
   private clip: THREE.Plane[] = [];
   private disposed = false;
+  /** a new frame is needed (render on demand) */
+  private dirty = true;
+  private ro: ResizeObserver;
+  private hoverTimer: ReturnType<typeof setTimeout> | null = null;
+  private lastMove: PointerEvent | null = null;
   /** called with the floor grid spacing in mm whenever the model changes */
   onGrid: ((step: number) => void) | null = null;
   onPick: ((tri: number, point: Vec3) => void) | null = null;
@@ -138,21 +162,46 @@ export class Viewer {
       down = null;
       if (moved < 5) this.handleClick(e);
     });
+    // hover cursor: one raycast per 60 ms at most (the last pointer position counts)
     el.addEventListener('pointermove', (e) => {
-      const hit = this.resultPickEnabled ? !!this.resultHit(e) : this.pickEnabled && this.pickAt(e) >= 0;
-      el.style.cursor = hit ? 'crosshair' : 'grab';
+      this.lastMove = e;
+      if (this.hoverTimer || !(this.pickEnabled || this.resultPickEnabled)) {
+        if (!this.pickEnabled && !this.resultPickEnabled) el.style.cursor = 'grab';
+        return;
+      }
+      this.hoverTimer = setTimeout(() => {
+        this.hoverTimer = null;
+        const ev = this.lastMove;
+        if (!ev || this.disposed) return;
+        const hit = this.resultPickEnabled ? !!this.resultHit(ev) : this.pickEnabled && this.pickAt(ev) >= 0;
+        el.style.cursor = hit ? 'crosshair' : 'grab';
+      }, 60);
     });
-    const ro = new ResizeObserver(() => this.resize());
-    ro.observe(container);
+    this.controls.addEventListener('change', () => (this.dirty = true));
+    this.ro = new ResizeObserver(() => this.resize());
+    this.ro.observe(container);
     this.resize();
+    // every call that changes the scene schedules a frame
+    for (const name of DRAWING_METHODS) {
+      const fn = (this[name] as (...a: unknown[]) => unknown).bind(this);
+      (this as unknown as Record<string, unknown>)[name] = (...a: unknown[]) => {
+        const r = fn(...a);
+        this.dirty = true;
+        return r;
+      };
+    }
+    // render on demand: only after changes, while the camera moves (damping) or while the weak-point ring pulses
     const loop = () => {
       if (this.disposed) return;
       requestAnimationFrame(loop);
-      this.controls.update();
-      if (this.weakSprite) {
-        const base = this.weakSprite.userData.base as number;
-        this.weakSprite.scale.setScalar(base * (1 + 0.12 * Math.sin(performance.now() / 300)));
+      const moved = this.controls.update();
+      const pulsing = !!this.weakSprite && this.weakSprite.visible && !document.hidden;
+      if (pulsing) {
+        const base = this.weakSprite!.userData.base as number;
+        this.weakSprite!.scale.setScalar(base * (1 + 0.12 * Math.sin(performance.now() / 300)));
       }
+      if (!(moved || this.dirty || pulsing)) return;
+      this.dirty = false;
       this.renderer.render(this.scene, this.camera);
     };
     loop();
@@ -160,6 +209,11 @@ export class Viewer {
 
   dispose(): void {
     this.disposed = true;
+    if (this.hoverTimer) clearTimeout(this.hoverTimer);
+    this.ro.disconnect();
+    this.controls.dispose();
+    disposeTree(this.scene);
+    this.scene.clear();
     this.renderer.dispose();
     this.renderer.domElement.remove();
   }
@@ -169,6 +223,7 @@ export class Viewer {
     this.renderer.setSize(w, h);
     this.camera.aspect = w / h;
     this.camera.updateProjectionMatrix();
+    this.dirty = true;
   }
 
   private pickHit(e: PointerEvent | MouseEvent): { tri: number; point: Vec3 } | null {
@@ -219,7 +274,7 @@ export class Viewer {
   setEnvironment(m: TriMesh | null): void {
     for (const c of [...this.env.children]) {
       this.env.remove(c);
-      (c as THREE.Mesh).geometry?.dispose();
+      disposeTree(c);
     }
     if (!m) return;
     const g = new THREE.BufferGeometry();
@@ -242,7 +297,7 @@ export class Viewer {
   setPrintBed(dir: Vec3 | null, color = '#0d9488'): void {
     for (const c of [...this.bed.children]) {
       this.bed.remove(c);
-      (c as THREE.Mesh).geometry?.dispose();
+      disposeTree(c);
     }
     if (!dir || !this.mesh) return;
     const n = new THREE.Vector3(...dir).normalize();
@@ -287,12 +342,12 @@ export class Viewer {
   setMesh(m: TriMesh | null): void {
     if (this.object) {
       this.scene.remove(this.object);
-      this.object.geometry.dispose();
+      disposeTree(this.object);
       this.object = null;
     }
     if (this.edges) {
       this.scene.remove(this.edges);
-      this.edges.geometry.dispose();
+      disposeTree(this.edges);
       this.edges = null;
     }
     this.mesh = m;
@@ -342,7 +397,7 @@ export class Viewer {
     this.floorMesh = m;
     for (const c of [...this.floor.children]) {
       this.floor.remove(c);
-      (c as THREE.Mesh).geometry?.dispose();
+      disposeTree(c);
     }
     const p = m.positions;
     const min = [Infinity, Infinity, Infinity], max = [-Infinity, -Infinity, -Infinity];
@@ -459,7 +514,7 @@ export class Viewer {
       this.resultKey.positions === r.positions && this.resultKey.indices === r.indices;
     if (!same && this.resultObject) {
       this.scene.remove(this.resultObject);
-      this.resultObject.geometry.dispose();
+      disposeTree(this.resultObject);
       this.resultObject = null;
       this.resultKey = null;
     }
@@ -508,7 +563,7 @@ export class Viewer {
   setSection(sec: SectionView | null): void {
     if (this.sectionObject) {
       this.scene.remove(this.sectionObject);
-      this.sectionObject.geometry.dispose();
+      disposeTree(this.sectionObject);
       this.sectionObject = null;
     }
     this.clip.length = 0;
@@ -537,6 +592,7 @@ export class Viewer {
     for (const c of [...this.overlay.children]) {
       if (onlyMarker && c.userData.kind !== 'weak') continue;
       this.overlay.remove(c);
+      disposeTree(c);
     }
     if (!onlyMarker || this.pulse) this.pulse = null;
     if (onlyMarker) this.weakSprite = null;
@@ -607,13 +663,7 @@ export class Viewer {
   setProbes(list: ProbeMarker[]): void {
     for (const c of [...this.probes.children]) {
       this.probes.remove(c);
-      c.traverse((o) => {
-        const m = o as THREE.Mesh | THREE.Sprite;
-        m.geometry?.dispose();
-        const mat = m.material as THREE.SpriteMaterial | undefined;
-        mat?.map?.dispose();
-        mat?.dispose();
-      });
+      disposeTree(c);
     }
     const r = this.size * 0.012;
     for (const p of list) {
@@ -643,6 +693,7 @@ export class Viewer {
   }
 
   screenshot(): string {
+    this.renderer.render(this.scene, this.camera);
     return this.renderer.domElement.toDataURL('image/png');
   }
 }
