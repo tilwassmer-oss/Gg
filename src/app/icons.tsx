@@ -41,6 +41,7 @@ const P = {
 } as const;
 
 export type IconName = keyof typeof P;
+export const ICON_NAMES = Object.keys(P) as IconName[];
 
 export function Icon(props: { name: IconName; size?: number; class?: string; title?: string }) {
   const { name, size = 18, class: cls, title } = props;

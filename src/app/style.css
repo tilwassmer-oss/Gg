@@ -116,7 +116,7 @@ button.icon { border: none; padding: 2px 6px; color: var(--muted); }
 .result h2 { margin: 0 0 8px; font-size: 1rem; }
 .light { display: flex; gap: 6px; align-items: center; }
 .light > div { margin-left: 8px; font-size: 0.9rem; }
-.lamp { width: 22px; height: 22px; border-radius: 50%; background: var(--lamp-off); display: inline-block; }
+.lamp { width: 22px; height: 22px; border-radius: 50%; background: var(--lamp-off); display: inline-flex; align-items: center; justify-content: center; color: #fff; }
 .lamp.red.on { background: var(--red); box-shadow: 0 0 10px var(--red); }
 .lamp.yellow.on { background: var(--yellow); box-shadow: 0 0 10px var(--yellow); }
 .lamp.green.on { background: var(--green); box-shadow: 0 0 10px var(--green); }
@@ -204,6 +204,7 @@ table.compare tr.current { background: var(--accent-soft); font-weight: 600; }
 .chip.green { background: var(--green); }
 .chip.yellow { background: var(--yellow); }
 .chip.red { background: var(--red); }
+.chip.mark { width: 14px; height: 14px; display: inline-flex; align-items: center; justify-content: center; vertical-align: -2px; color: #fff; }
 .hint { font-size: 0.82rem; color: var(--muted); margin: 8px 0 0; display: flex; gap: 6px; align-items: center; }
 .dot { width: 10px; height: 10px; border-radius: 50%; background: #e11d48; display: inline-block; }
 .actions { display: flex; flex-direction: column; gap: 8px; border-bottom: none !important; }
@@ -423,3 +424,4 @@ button.secondary.top { display: flex; align-items: center; justify-content: cent
 /* deformation exaggeration label + 1:1 toggle */
 .deform-info .seg-label { white-space: nowrap; }
 .chip.excluded { display: inline-block; width: 10px; height: 10px; border-radius: 2px; margin-right: 4px; vertical-align: -1px; background: rgb(158, 163, 173); }
+.lamp.yellow, .chip.mark.yellow { color: #1f2328; }

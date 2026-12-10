@@ -44,6 +44,9 @@ export interface Convergence {
 }
 
 const fmtSf = (sf: number) => (Number.isFinite(sf) ? fmt(sf, 2) : '∞');
+/** Symbol per traffic-light colour, so the rating does not rely on colour alone (review D5.3). */
+export const RATING_ICON = { green: 'check', yellow: 'warn', red: 'close' } as const;
+
 export function fmtForce(kg: number, unit: ForceUnit): string {
   if (unit === 'N') {
     const n = kg * G_N_PER_KG;
@@ -158,9 +161,9 @@ export function ResultPanel(props: {
 
       <section class={`verdict ${ev.rating}`}>
         <div class="light">
-          <span class={`lamp red ${ev.rating === 'red' ? 'on' : ''}`} />
-          <span class={`lamp yellow ${ev.rating === 'yellow' ? 'on' : ''}`} />
-          <span class={`lamp green ${ev.rating === 'green' ? 'on' : ''}`} />
+          {(['red', 'yellow', 'green'] as const).map((c) => (
+            <span class={`lamp ${c} ${ev.rating === c ? 'on' : ''}`}>{ev.rating === c && <Icon name={RATING_ICON[c]} size={14} />}</span>
+          ))}
           <strong class="verdict-title">{t(`verdict.${vkey}` as Key)}</strong>
         </div>
         <p class="verdict-text">
@@ -274,7 +277,7 @@ export function ResultPanel(props: {
           <tbody>
             {rows.filter((r) => showAllMat || r.material.id === props.material.id).map((r) => (
               <tr class={`${r.material.id === props.material.id ? 'current' : ''}`} title={t('compare.pick')} onClick={() => props.onMaterial(r.material.id)}>
-                <td><span class={`chip ${r.rating}`} />{r.material.name}</td>
+                <td><span class={`chip mark ${r.rating}`} title={t(`verdict.${r.rating}` as Key)}><Icon name={RATING_ICON[r.rating]} size={10} /></span>{r.material.name}</td>
                 <td>{advanced ? fmtSf(r.safetyFactor) : r.holdsFactor !== null && Number.isFinite(r.holdsFactor) ? `${fmt(r.holdsFactor, 1)}×` : fmtSf(r.safetyFactor)}</td>
                 <td>{r.holdsFactor === null ? '–' : r.failsUnderOwnWeight ? '0' : !Number.isFinite(r.holdsFactor) ? '∞'
                   : r.holdsKg !== null && inForce ? fmtForce(r.holdsKg, unit) : `${fmt(r.holdsFactor * 100, 0)} %`}</td>
