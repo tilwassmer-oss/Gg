@@ -10,7 +10,7 @@ function grid(n: number): TriMesh {
   const v = (i: number, j: number) => j * (n + 1) + i;
   for (let j = 0; j < n; j++)
     for (let i = 0; i < n; i++) idx.push(v(i, j), v(i + 1, j), v(i + 1, j + 1), v(i, j), v(i + 1, j + 1), v(i, j + 1));
-  return { positions: new Float32Array(pos), indices: new Uint32Array(idx) };
+  return { positions: new Float64Array(pos), indices: new Uint32Array(idx) };
 }
 
 describe('selection history', () => {
