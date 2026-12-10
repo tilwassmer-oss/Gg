@@ -481,6 +481,8 @@ export function runAnalysis(inp: AnalysisInput, progress: ProgressFn = () => {})
     const c = ld.case ?? 0;
     const f = fCases[c];
     if (ld.center) smallLoads.push({ nodes: [...nodalF.keys()], radius: ld.radius ?? 0 });
+    // a load on less than a voxel is a point load: its compliance contains the (mesh-dependent) indentation
+    if (ld.center && (ld.radius ?? 0) < h) caseInfo[c].pointLoad = true;
     for (const [gn, fv] of nodalF) {
       const n = L0.gridToNode[gn];
       for (let d = 0; d < 3; d++) f[n * 3 + d] += fv[d];

@@ -12,7 +12,7 @@ import { allowableStress, layerAllowable, type Material } from './materials';
 import type { Vec3 } from './mesh';
 import { LAYER_SHEAR_WEIGHT, layerEq, layerStress, vonMises6 } from './tensor';
 
-export const RESULT_VERSION = 2;
+export const RESULT_VERSION = 3;
 
 export interface CaseInfo {
   name: string;
@@ -25,6 +25,8 @@ export interface CaseInfo {
   compliance: number;
   /** false if the forces of the case act in different directions (no single stiffness value) */
   parallel?: boolean;
+  /** the case has a point load (radius below a voxel): no stiffness value */
+  pointLoad?: boolean;
 }
 
 export interface CaseFields {
@@ -35,7 +37,7 @@ export interface CaseFields {
 }
 
 export interface ResultData {
-  version: 2;
+  version: 3;
   base: {
     /** material the analysis was run with */
     E: number;
@@ -223,10 +225,12 @@ function evaluateCase(d: ResultData, sc: Scenario, ci: number): Evaluation {
   let maxStress = 0, maxLayer = 0, maxUtil = 0, weak = -1, governing: 'vm' | 'layer' = 'vm';
   let maxDisplacement = 0;
   for (let n = 0; n < nNodes; n++) {
+    // not at excluded spots: under a point load the displacement is singular (grows with every refinement);
+    // at clamp rims it is zero anyway
+    if (!candidate[n]) continue;
     dispAt(uG, uL, n, f, u);
     const dm = Math.hypot(u[0], u[1], u[2]);
     if (dm > maxDisplacement) maxDisplacement = dm;
-    if (!candidate[n]) continue;
     stressAt(sG, sL, n, f, s);
     const vm = vonMises6(s);
     if (vm > maxStress) maxStress = vm;
@@ -270,7 +274,7 @@ function evaluateCase(d: ResultData, sc: Scenario, ci: number): Evaluation {
   const safetyFactor = maxUtil > 0 ? 1 / maxUtil : Infinity;
 
   let stiffness: Stiffness = null;
-  if (info.hasLoad && info.compliance > 0 && info.parallel !== false) {
+  if (info.hasLoad && info.compliance > 0 && info.parallel !== false && !info.pointLoad) {
     const C = info.compliance * f.eScale; // compliance scales with 1/E (eScale = E0/E)
     if (info.torqueNmm === 0 && info.forceN > 0) stiffness = { kind: 'force', NPerMm: (info.forceN * info.forceN) / C };
     else if (info.forceN === 0 && info.torqueNmm > 0)
