@@ -32,13 +32,12 @@ describe('i18n', () => {
     for (const k of used) expect(de, k).toHaveProperty([k]);
   });
 
-  it('dynamic keys exist (stages, warnings, errors, directions, ratings)', () => {
+  it('dynamic keys exist (stages, warnings, errors, directions)', () => {
     const keys = [
       ...['voxelize', 'setup', 'solveLoad', 'solveWeight', 'post'].map((s) => `stage.${s}`),
-      ...['floatingRemoved', 'thinWalls', 'notConverged', 'loadOnRemoved'].map((s) => `warn.${s}`),
-      ...['noFixed', 'noLoad', 'empty', 'fixedNotOnPart', 'underconstrained'].map((s) => `error.${s}`),
+      ...['floatingRemoved', 'thinWalls', 'notConverged', 'loadOnRemoved', 'unmapped'].map((s) => `warn.${s}`),
+      ...['noFixed', 'noLoad', 'empty', 'fixedNotOnPart', 'underconstrained', 'pinNoHole'].map((s) => `error.${s}`),
       ...['down', 'up', '+x', '-x', '+y', '-y', 'normal'].map((s) => `dir.${s}`),
-      ...['green', 'yellow', 'red'].map((s) => `result.${s}`),
     ];
     for (const k of keys) {
       expect(de, k).toHaveProperty([k]);
