@@ -19,11 +19,12 @@ import type { PublicResult, WorkerOut } from '../worker/analysis.worker';
 import { exampleBracket } from './examples';
 import { importFile } from './importers';
 import { Info } from './Info';
+import { regionCentroidNormal, SUPPORT_COLORS, supportGlyph } from './glyphs';
 import { Icon, StepIcon, type IconName } from './icons';
 import { decodeProject, download, encodeProject, isProjectFile, PROJECT_EXT, ProjectError, type ProjectData } from './project';
 import { initialView, ResultPanel, ViewBar, type Convergence, type ForceUnit, type ViewState } from './ResultScreen';
 import {
-  autoRange, axisRange, BASIC_FIELDS, deformScale, nodeLookup, probeValues, sectionView, surfaceView, type FieldContext, type Probe,
+  autoRange, axisRange, BASIC_FIELDS, deformScale, displayExcluded, nodeLookup, probeValues, sectionView, surfaceView, type FieldContext, type Probe,
 } from './resultView';
 import { loadLimits, loadMaterials, saveLimits, saveMaterials, validMaterial } from './storage';
 
@@ -36,7 +37,7 @@ const DIR_VEC: Record<Exclude<DirKey, 'normal' | 'custom'>, Vec3> = {
 };
 const LOAD_KINDS: LoadKind[] = ['force', 'remote', 'bearing', 'torque'];
 const LOAD_COLORS = ['#ea7317', '#d9480f', '#f59f00', '#c2255c'];
-export const SUPPORT_COLORS: Record<SupportType, string> = { fixed: '#2f6fdb', slide: '#0ca678', pin: '#7950f2' };
+export { SUPPORT_COLORS };
 const SUPPORT_ICON: Record<SupportType, IconName> = { fixed: 'fixed', slide: 'slide', pin: 'pin' };
 const SUPPORT_TYPES: SupportType[] = ['fixed', 'slide', 'pin'];
 const SHAPE_ICON: Record<LoadShape, IconName> = { face: 'face', point: 'point', circle: 'circle' };
@@ -142,22 +143,6 @@ function presetOf(f: PrintStructure): PrintPreset | 'custom' {
   return 'custom';
 }
 
-function regionCentroidNormal(m: TriMesh, tris: number[]): { c: Vec3; n: Vec3; flatness: number } {
-  const c: Vec3 = [0, 0, 0], n: Vec3 = [0, 0, 0], tn: Vec3 = [0, 0, 0];
-  let A = 0;
-  for (const t of tris) {
-    const a = triangleNormal(m, t, tn);
-    for (let k = 0; k < 3; k++) {
-      const v = m.indices[t * 3 + k];
-      for (let d = 0; d < 3; d++) c[d] += (a / 3) * m.positions[v * 3 + d];
-    }
-    for (let d = 0; d < 3; d++) n[d] += a * tn[d];
-    A += a;
-  }
-  for (let d = 0; d < 3; d++) c[d] /= A || 1;
-  const l = Math.hypot(...n) || 1;
-  return { c, n: [n[0] / l, n[1] / l, n[2] / l], flatness: A > 0 ? Math.hypot(...n) / A : 0 };
-}
 
 function norm(v: Vec3): Vec3 {
   const l = Math.hypot(...v) || 1;
@@ -388,6 +373,7 @@ export function App() {
     : null;
   const lookup = useMemo(() => (result ? nodeLookup(result.data) : null), [result]);
   const size = useMemo(() => (model ? modelSize(model.mesh) : 1), [model]);
+  const excluded = useMemo(() => (result && lookup ? displayExcluded(result.data, lookup) : null), [result, lookup]);
   const field = view.field === 'layer' && !layerVec ? 'vm' : !advanced && !BASIC_FIELDS.includes(view.field) ? 'util' : view.field;
   const range = useMemo<[number, number]>(() => {
     if (!result || !fieldContext || !ev) return [0, 1];
@@ -466,8 +452,9 @@ export function App() {
         ...loads.filter((l) => l.shape === 'face').map((l) => ({ color: LOAD_COLORS[loads.indexOf(l) % LOAD_COLORS.length], triangles: l.triangles })),
       ],
       showResult ? [] : arrows,
+      supports.map((sp) => supportGlyph(model.mesh, sp, size)),
     );
-  }, [model, supports, loads, showResult, assigning]);
+  }, [model, supports, loads, showResult, assigning, size]);
 
   // result display: colours only when the field, the scale or the scenario changes; section, deformation and probes
   // separately (moving the section slider does not recolour the whole surface)
@@ -476,8 +463,8 @@ export function App() {
     if (!showResult || !result || !ev || !fieldContext) return null;
     const f = factors(result.data, { ...scenario, caseIndex: displayCase });
     const scale = { field, min: scaleMin, max: scaleMax, limits, sfBelow: view.sfBelow };
-    return { f, scale, fc: fieldContext, ...surfaceView(result.data, displayCase, f, fieldContext, scale) };
-  }, [showResult, result, ev, displayCase, field, scaleMin, scaleMax, limits, view.sfBelow]);
+    return { f, scale, fc: fieldContext, ...surfaceView(result.data, displayCase, f, fieldContext, scale, excluded ?? undefined) };
+  }, [showResult, result, ev, displayCase, field, scaleMin, scaleMax, limits, view.sfBelow, excluded]);
   useEffect(() => {
     const v = viewer.current;
     if (!v || !model || assigning) return;
@@ -1318,7 +1305,7 @@ export function App() {
           )}
           {showResult && result && ev && (
             <ViewBar view={{ ...view, field }} onView={setView} ev={ev} limits={limits} advanced={advanced}
-              layerActive={!!layerVec} range={range} axisRange={(a) => axisRange(result.data, a)} allowable={ev.allowable}
+              layerActive={!!layerVec} range={range} axisRange={(a) => axisRange(result.data, a)} allowable={ev.allowable} hasExcluded={!!excluded?.some((x) => x === 1)}
               deformFactor={deformScale(size, ev.maxDisplacement, view.deformed, view.trueScale)} maxDisp={ev.maxDisplacement} />
           )}
           {showResult && advanced && view.probeMode && <div class="probe-hint">{t('probe.hint')}</div>}

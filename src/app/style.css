@@ -422,3 +422,4 @@ button.secondary.top { display: flex; align-items: center; justify-content: cent
 
 /* deformation exaggeration label + 1:1 toggle */
 .deform-info .seg-label { white-space: nowrap; }
+.chip.excluded { display: inline-block; width: 10px; height: 10px; border-radius: 2px; margin-right: 4px; vertical-align: -1px; background: rgb(158, 163, 173); }

@@ -321,5 +321,7 @@
   "legend.allowableAbove": "zulässig {v} MPa (über der Skala)",
   "view.exaggerated": "× {f} überhöht",
   "view.trueScale": "1:1",
-  "view.maxDisp": "max. {v} mm"
+  "view.maxDisp": "max. {v} mm",
+  "legend.excluded": "grau = nicht bewertet",
+  "legend.excludedHelp": "Direkt an den Rändern einer festen Einspannung und unter sehr kleinen Lastflächen steigt die Spannung im Rechenmodell unbegrenzt an (mathematische Spitze, die es im echten Teil so nicht gibt). Diese Stellen werden nicht bewertet und grau dargestellt."
 }

@@ -190,8 +190,39 @@ export function autoRange(d: ResultData, ci: number, field: Field, f: Factors, c
   return hi > lo ? [lo, hi] : [lo, lo + (Math.abs(lo) || 1)];
 }
 
-/** Vertex colours and displacement vectors of the display surface. */
-export function surfaceView(d: ResultData, ci: number, f: Factors, c: FieldContext, sc: ColorScale): { colors: Float32Array; disp: Float32Array } {
+/**
+ * Display vertices in a region excluded from the evaluation (singular clamp rims, small load patches): 1 where the
+ * nearest existing FE node of the vertex's voxel is no evaluation candidate.
+ */
+export function displayExcluded(d: ResultData, lookup: Int32Array): Uint8Array {
+  const { nx, ny, nz, h, origin } = d.grid;
+  const gx = nx + 1, gy = ny + 1;
+  const p = d.display.positions;
+  const n = p.length / 3;
+  const out = new Uint8Array(n);
+  for (let v = 0; v < n; v++) {
+    const f = [0, 1, 2].map((k) => (p[v * 3 + k] - origin[k]) / h);
+    let best = -1, bd = Infinity;
+    for (let a = 0; a < 8; a++) {
+      const i = Math.floor(f[0]) + (a & 1), j = Math.floor(f[1]) + ((a >> 1) & 1), k = Math.floor(f[2]) + (a >> 2);
+      if (i < 0 || j < 0 || k < 0 || i > nx || j > ny || k > nz) continue;
+      const node = lookup[i + gx * (j + gy * k)];
+      if (node < 0) continue;
+      const dd = (i - f[0]) ** 2 + (j - f[1]) ** 2 + (k - f[2]) ** 2;
+      if (dd < bd) { bd = dd; best = node; }
+    }
+    if (best >= 0 && !d.nodes.candidate[best]) out[v] = 1;
+  }
+  return out;
+}
+
+/** Colour of regions that are not evaluated. */
+export const EXCLUDED_RGB: RGB = [0.62, 0.64, 0.68];
+
+/** Vertex colours and displacement vectors of the display surface (excluded regions grey, if given). */
+export function surfaceView(
+  d: ResultData, ci: number, f: Factors, c: FieldContext, sc: ColorScale, excluded?: Uint8Array,
+): { colors: Float32Array; disp: Float32Array } {
   const src = displaySource(d, ci);
   const n = d.display.positions.length / 3;
   const colors = new Float32Array(n * 3);
@@ -201,7 +232,8 @@ export function surfaceView(d: ResultData, ci: number, f: Factors, c: FieldConte
     stressAt(src.sG, src.sL, i, f, s);
     dispAt(src.uG, src.uL, i, f, u);
     disp[i * 3] = u[0]; disp[i * 3 + 1] = u[1]; disp[i * 3 + 2] = u[2];
-    colorize(sc, fieldValue(sc.field, s, u, c), colors, i * 3);
+    if (excluded?.[i] && sc.field !== 'disp' && sc.field !== 'ux' && sc.field !== 'uy' && sc.field !== 'uz') colors.set(EXCLUDED_RGB, i * 3);
+    else colorize(sc, fieldValue(sc.field, s, u, c), colors, i * 3);
   }
   return { colors, disp };
 }

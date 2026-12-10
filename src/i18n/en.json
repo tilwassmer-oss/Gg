@@ -321,5 +321,7 @@
   "legend.allowableAbove": "allowable {v} MPa (above the scale)",
   "view.exaggerated": "× {f} exaggerated",
   "view.trueScale": "1:1",
-  "view.maxDisp": "max. {v} mm"
+  "view.maxDisp": "max. {v} mm",
+  "legend.excluded": "grey = not evaluated",
+  "legend.excludedHelp": "Right at the rim of a rigid clamp and under very small load patches the stress in the model grows without bound (a mathematical peak that the real part does not have). These spots are not evaluated and drawn grey."
 }

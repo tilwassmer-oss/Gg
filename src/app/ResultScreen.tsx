@@ -395,6 +395,8 @@ export function ViewBar(props: {
   /** exaggeration of the drawn deformation (0 = off) and the real largest displacement in mm */
   deformFactor: number;
   maxDisp: number;
+  /** some surface regions are not evaluated (drawn grey) */
+  hasExcluded: boolean;
 }) {
   const { view, advanced } = props;
   const set = (p: Partial<ViewState>) => props.onView({ ...view, ...p });
@@ -404,7 +406,7 @@ export function ViewBar(props: {
   const fields = (advanced ? ADVANCED_FIELDS : BASIC_FIELDS).filter((f) => f !== 'layer' || props.layerActive);
   const [min, max] = view.scale ? [view.scale.min, view.scale.max] : props.range;
   const unit = UNIT[view.field];
-  const dec = (v: number) => (Math.abs(v) >= 100 ? 0 : Math.abs(v) >= 1 ? 1 : 3);
+  const dec = (v: number) => (view.field === 'util' || Math.abs(v) >= 100 ? 0 : Math.abs(v) >= 1 ? 1 : v === 0 ? 0 : 3);
   return (
     <>
       <div class="viewbar">
@@ -494,6 +496,9 @@ export function ViewBar(props: {
               {view.field === 'tc' && <b class="lg-word tens">{t('legend.tension')}</b>}
               <Info text={t(view.field === 'vm' ? 'legend.stressHelp' : view.field === 'disp' ? 'legend.dispHelp' : view.field === 'util' ? 'legend.utilHelp' : `field.${view.field}Help` as Key)} align="right" up />
             </div>
+            {props.hasExcluded && !['disp', 'ux', 'uy', 'uz'].includes(view.field) && (
+              <div class="legend-opt"><span class="chip excluded" />{t('legend.excluded')}<Info text={t('legend.excludedHelp')} align="right" up /></div>
+            )}
             {advanced && (
               <div class="legend-opt">
                 <label><input type="checkbox" checked={view.scale === null} onChange={(e) => set({ scale: (e.target as HTMLInputElement).checked ? null : { min, max } })} /> {t('legend.auto')}</label>

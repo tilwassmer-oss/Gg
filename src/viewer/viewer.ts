@@ -19,6 +19,18 @@ export interface ArrowSpec {
   disc?: { radius: number; normal: Vec3 };
 }
 
+/** Symbol of a support: hatched plate (fixed), plate on rollers (sliding) or axis line (pin). */
+export interface SupportGlyph {
+  type: 'fixed' | 'slide' | 'pin';
+  color: string;
+  /** centre of the supported face (pin: point on the hole axis) */
+  origin: Vec3;
+  /** outward normal of the face (fixed / slide) or the hole axis (pin) */
+  dir: Vec3;
+  /** half size of the symbol (fixed / slide) or half length of the axis line (pin), mm */
+  extent: number;
+}
+
 export interface ProbeMarker {
   pos: Vec3;
   label: string;
@@ -466,10 +478,11 @@ export class Viewer {
     this.controls.update();
   }
 
-  setMarkings(markings: Marking[], arrows: ArrowSpec[]): void {
+  setMarkings(markings: Marking[], arrows: ArrowSpec[], glyphs: SupportGlyph[] = []): void {
     this.markings = markings;
     this.repaint();
     this.clearOverlay();
+    for (const gl of glyphs) this.overlay.add(this.supportGlyph(gl));
     for (const a of arrows) {
       const len = this.size * 0.25;
       const dir = new THREE.Vector3(...a.dir).normalize();
@@ -586,6 +599,58 @@ export class Viewer {
       m.clippingPlanes = this.clip.length ? this.clip : null;
       m.needsUpdate = true;
     }
+  }
+
+  private supportGlyph(gl: SupportGlyph): THREE.Object3D {
+    const n = new THREE.Vector3(...gl.dir).normalize();
+    const o = new THREE.Vector3(...gl.origin);
+    // local frame: u, v in the face, n outwards
+    const u = new THREE.Vector3(Math.abs(n.x) < 0.9 ? 1 : 0, Math.abs(n.x) < 0.9 ? 0 : 1, 0).cross(n).normalize();
+    const v = n.clone().cross(u);
+    const P = (a: number, b: number, c: number) => o.clone().addScaledVector(u, a).addScaledVector(v, b).addScaledVector(n, c);
+    const pts: THREE.Vector3[] = [];
+    const seg = (p: THREE.Vector3, q: THREE.Vector3) => pts.push(p, q);
+    const a = gl.extent;
+    if (gl.type === 'pin') {
+      // dashed axis line through the hole, a little longer than the hole
+      const L = a * 1.25, k = 14;
+      for (let i = 0; i < k; i += 2) seg(o.clone().addScaledVector(n, -L + (2 * L * i) / k), o.clone().addScaledVector(n, -L + (2 * L * (i + 1)) / k));
+    } else {
+      const d = a * 0.08; // small gap off the surface
+      const sq = [P(-a, -a, d), P(a, -a, d), P(a, a, d), P(-a, a, d)];
+      for (let i = 0; i < 4; i++) seg(sq[i], sq[(i + 1) % 4]);
+      if (gl.type === 'fixed') {
+        // ground hatching behind the plate
+        for (let i = 0; i <= 6; i++) {
+          const t = -a + (2 * a * i) / 6;
+          seg(P(t, -a, d), P(t - a * 0.35, -a, d + a * 0.35));
+          seg(P(t, a, d), P(t - a * 0.35, a, d + a * 0.35));
+        }
+        for (let i = 1; i < 6; i++) {
+          const t = -a + (2 * a * i) / 6;
+          seg(P(-a, t, d), P(a, t, d));
+        }
+      } else {
+        // rollers between the plate and a ground line
+        const r = a * 0.22;
+        for (const cu of [-a * 0.55, 0, a * 0.55]) {
+          const m = 16;
+          for (let i = 0; i < m; i++) {
+            const p0 = (2 * Math.PI * i) / m, p1 = (2 * Math.PI * (i + 1)) / m;
+            seg(P(cu + r * Math.cos(p0), 0, d + r + r * Math.sin(p0)), P(cu + r * Math.cos(p1), 0, d + r + r * Math.sin(p1)));
+          }
+        }
+        seg(P(-a, 0, d + 2 * r), P(a, 0, d + 2 * r));
+        for (let i = 0; i <= 5; i++) {
+          const t = -a + (2 * a * i) / 5;
+          seg(P(t, 0, d + 2 * r), P(t - a * 0.25, 0, d + 2 * r + a * 0.25));
+        }
+      }
+    }
+    const g = new THREE.BufferGeometry().setFromPoints(pts);
+    const lines = new THREE.LineSegments(g, new THREE.LineBasicMaterial({ color: gl.color, depthTest: gl.type !== 'pin' }));
+    lines.renderOrder = 4;
+    return lines;
   }
 
   private clearOverlay(onlyMarker = false) {
