@@ -40,6 +40,8 @@ const P = {
   layers: 'M12 4 20 8l-8 4-8-4 8-4ZM4 12l8 4 8-4',
   chevron: 'M9 6l6 6-6 6',
   range: 'M4 12h16M7 8v8M17 8v8',
+  doc: 'M7 3h7l5 5v13H7zM14 3v5h5M10 13h6M10 17h6',
+  table: 'M4 5h16v14H4zM4 10h16M4 15h16M10 5v14',
 } as const;
 
 export type IconName = keyof typeof P;

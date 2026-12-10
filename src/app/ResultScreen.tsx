@@ -34,8 +34,8 @@ export interface ViewState {
   probeMode: boolean;
 }
 
-export const initialView = (advanced = false): ViewState => ({
-  factor: 1, caseSel: 0, field: advanced ? 'vm' : 'util', deformed: true, trueScale: false, showBC: true, section: null, scale: null, probeMode: false,
+export const initialView = (): ViewState => ({
+  factor: 1, caseSel: 0, field: 'vm', deformed: true, trueScale: false, showBC: false, section: null, scale: null, probeMode: false,
 });
 
 /** Automatic convergence band (review D2.3): the result and two extra voxel sizes, evaluated for the current scenario. */
@@ -74,6 +74,94 @@ function fmtStiffness(k: Stiffness): string {
   return `${fmt(k.NmPerDeg, k.NmPerDeg < 1 ? 3 : 2)} N·m/°`;
 }
 
+export type SaveKind = 'project' | 'projectLight' | 'report' | 'image' | 'values';
+const SAVE_OPTIONS: { kind: SaveKind; icon: Parameters<typeof Icon>[0]['name'] }[] = [
+  { kind: 'project', icon: 'save' }, { kind: 'projectLight', icon: 'download' }, { kind: 'report', icon: 'doc' },
+  { kind: 'image', icon: 'camera' }, { kind: 'values', icon: 'table' },
+];
+
+/** "Save" with a choice of formats: project with/without result, report, picture, values. */
+function SaveMenu(props: { onSave: (kind: SaveKind) => void }) {
+  const [open, setOpen] = useState(false);
+  return (
+    <div class="save-wrap">
+      <button class="primary with-ic" aria-haspopup="menu" aria-expanded={open} onClick={() => setOpen(!open)}>
+        <Icon name="save" size={18} />{t('save.title')}<Icon name="chevron" size={16} class={`save-chev ${open ? 'open' : ''}`} />
+      </button>
+      {open && (
+        <div class="save-menu" role="menu">
+          {SAVE_OPTIONS.map((o) => (
+            <button role="menuitem" class="save-item" onClick={() => { setOpen(false); props.onSave(o.kind); }}>
+              <Icon name={o.icon} size={18} />
+              <span><strong>{t(`save.${o.kind}` as Key)}</strong><small>{t(`save.${o.kind}Help` as Key)}</small></span>
+            </button>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}
+
+/** Accuracy line from the convergence band (result panel and report); null while there is nothing to say. */
+export function accuracyNote(band: BandView | null, ev: Evaluation, times: number, advanced: boolean):
+  { kind: 'running' | 'singular' | 'band' | 'stable'; text: string } | null {
+  if (!band || band.status === 'error' || ev.failsUnderOwnWeight || !Number.isFinite(ev.safetyFactor)) return null;
+  if (band.status === 'running') return { kind: 'running', text: t('band.running') };
+  const ub = band.util;
+  if (!ub) return null;
+  if (ub.kind === 'diverging') return { kind: 'singular', text: help('band.singular', !advanced) };
+  // band in terms of the safety factor (SF = 1 / utilisation)
+  const u0 = 1 / ev.safetyFactor;
+  if (u0 > 0 && ub.hi > u0 * (1 + BAND_SHOW)) {
+    const sfLo = ub.hi === Infinity ? 0 : 1 / ub.hi, sfHi = ub.lo > 0 ? 1 / ub.lo : Infinity;
+    const timesLo = (times * u0) / ub.hi;
+    return {
+      kind: 'band',
+      text: advanced ? t('band.range', { lo: fmtSf(sfLo), hi: fmtSf(sfHi) }) : t('band.lower', { f: fmt(timesLo, timesLo < 10 ? 1 : 0) }),
+    };
+  }
+  return { kind: 'stable', text: t('band.stable') };
+}
+
+/** Plain-language summary of a result (shared by the result panel and the saved report). */
+export function describeResult(res: PublicResult, ev: Evaluation, view: ViewState, advanced: boolean, unit: ForceUnit) {
+  const d = res.data;
+  const cases = d.base.cases;
+  const sel = view.caseSel;
+  const caseInfo = cases[typeof sel === 'number' ? sel : ev.caseIndex];
+  // kg/N for pure force cases, otherwise a factor in %
+  const inForce = sel !== 'envelope' && caseInfo.hasLoad && caseInfo.totalKg > 0 && caseInfo.torqueNmm === 0;
+  const hf = ev.holdsFactor;
+  // how many times the load set now (incl. the what-if factor) the part takes before it may break
+  const lam = advanced ? view.factor : 1;
+  const times = hf !== null && Number.isFinite(hf) && lam > 0 ? hf / lam : ev.safetyFactor;
+  const load = (() => {
+    if (sel === 'envelope') return t('result.loadCases', { n: cases.length });
+    const parts: string[] = [];
+    const amount = (l: number) => [
+      caseInfo.totalKg > 0 ? fmtForce(caseInfo.totalKg * l, unit) : '',
+      caseInfo.torqueNmm > 0 ? `${fmt((caseInfo.torqueNmm / 1000) * l, 2)} N·m` : '',
+    ].filter(Boolean).join(' + ');
+    const now = amount(lam);
+    if (now) parts.push(now);
+    if (d.base.selfWeight) parts.push(t('result.selfWeight'));
+    if (!parts.length) return null;
+    const v = parts.join(' + ');
+    return Math.abs(lam - 1) > 1e-9 && now ? t('result.loadScaled', { v, c: amount(1) }) : t('result.loadUsed', { v });
+  })();
+  const vkey = ev.failsUnderOwnWeight ? 'own' : ev.rating === 'red' ? (times < 1 ? 'breaks' : 'red') : ev.rating;
+  const breakAt = hf === null || !Number.isFinite(hf) || ev.failsUnderOwnWeight ? null
+    : ev.holdsKg !== null && inForce ? t('result.breakAt', { v: fmtForce(ev.holdsKg, unit) }) : t('result.breakAtPct', { v: fmt(hf * 100, 0) });
+  const rf = ev.recommendedFactor;
+  const rec = rf === null || !Number.isFinite(rf) || hf === null || !Number.isFinite(hf) || ev.failsUnderOwnWeight ? null
+    : ev.recommendedKg !== null && inForce ? t('result.recForce', { v: fmtForce(ev.recommendedKg, unit) }) : t('result.recFactor', { v: fmt(rf * 100, 0) });
+  return {
+    load, times, vkey, inForce, breakAt, rec,
+    title: t(`verdict.${vkey}` as Key),
+    text: t(`verdict.${vkey}Text` as Key, { f: fmt(times, times < 10 ? 1 : 0), p: fmt(times * 100, 0) }),
+  };
+}
+
 /** relative deflection (max displacement / part diagonal) above which linear small-strain theory gets unreliable */
 const BIG_DEFORM = 0.03;
 
@@ -101,8 +189,7 @@ export function ResultPanel(props: {
   /** highlight the surface the voxels do not represent */
   showUnmapped: boolean;
   onShowUnmapped: (on: boolean) => void;
-  onSave: () => void;
-  onImage: () => void;
+  onSave: (kind: SaveKind) => void;
   onCsv: () => void;
 }) {
   const { result: res, ev, view, advanced, unit } = props;
@@ -128,59 +215,24 @@ export function ResultPanel(props: {
   const setFactor = (f: number) => props.onView({ ...view, factor: Math.max(0, f) });
   const total = inForce ? caseInfo.totalKg : 1;
 
-  // plain-language verdict: how many times the load set now (incl. the what-if factor) the part takes before it may break
-  const lam = advanced ? view.factor : 1;
-  const times = hf !== null && Number.isFinite(hf) && lam > 0 ? hf / lam : ev.safetyFactor;
-  const loadText = () => {
-    if (sel === 'envelope') return t('result.loadCases', { n: cases.length });
-    const parts: string[] = [];
-    const amount = (l: number) => [
-      caseInfo.totalKg > 0 ? fmtForce(caseInfo.totalKg * l, unit) : '',
-      caseInfo.torqueNmm > 0 ? `${fmt((caseInfo.torqueNmm / 1000) * l, 2)} N·m` : '',
-    ].filter(Boolean).join(' + ');
-    const now = amount(lam);
-    if (now) parts.push(now);
-    if (d.base.selfWeight) parts.push(t('result.selfWeight'));
-    if (!parts.length) return null;
-    const v = parts.join(' + ');
-    return Math.abs(lam - 1) > 1e-9 && now ? t('result.loadScaled', { v, c: amount(1) }) : t('result.loadUsed', { v });
+  const desc = describeResult(res, ev, view, advanced, unit);
+  const { times } = desc;
+  const acc = accuracyNote(props.band, ev, times, advanced);
+  const accuracy = () => {
+    if (!acc) return null;
+    if (acc.kind === 'running') return <p class="accuracy muted"><span class="spinner" />{acc.text}</p>;
+    const info = <Info text={help('band.help', !advanced)} />;
+    if (acc.kind === 'singular') return <p class="accuracy warn"><Icon name="warn" size={14} />{acc.text}{info}</p>;
+    if (acc.kind === 'band') return <p class="accuracy"><Icon name="range" size={14} />{acc.text}{info}</p>;
+    return <p class="accuracy ok"><Icon name="check" size={14} />{acc.text}{info}</p>;
   };
-  // convergence band, in terms of the safety factor (SF = 1 / utilisation)
   const ub = props.band?.util ?? null;
-  const u0 = 1 / ev.safetyFactor;
   const sfLo = ub ? (ub.hi === Infinity ? 0 : 1 / ub.hi) : null;
   const sfHi = ub ? (ub.lo > 0 ? 1 / ub.lo : Infinity) : null;
-  const bandWorse = !!ub && ub.kind !== 'diverging' && u0 > 0 && ub.hi > u0 * (1 + BAND_SHOW);
-  const timesLo = bandWorse ? (times * u0) / ub!.hi : null;
-  const accuracy = () => {
-    const b = props.band;
-    if (!b || b.status === 'error' || ev.failsUnderOwnWeight || !Number.isFinite(ev.safetyFactor)) return null;
-    if (b.status === 'running') return <p class="accuracy muted"><span class="spinner" />{t('band.running')}</p>;
-    if (!ub) return null;
-    const info = <Info text={help('band.help', !advanced)} />;
-    if (ub.kind === 'diverging') return <p class="accuracy warn"><Icon name="warn" size={14} />{help('band.singular', !advanced)}{info}</p>;
-    if (bandWorse) {
-      return (
-        <p class="accuracy"><Icon name="range" size={14} />
-          {advanced ? t('band.range', { lo: fmtSf(sfLo!), hi: fmtSf(sfHi!) }) : t('band.lower', { f: fmt(timesLo!, timesLo! < 10 ? 1 : 0) })}{info}
-        </p>
-      );
-    }
-    return <p class="accuracy ok"><Icon name="check" size={14} />{t('band.stable')}{info}</p>;
-  };
-  const vkey = ev.failsUnderOwnWeight ? 'own' : ev.rating === 'red' ? (times < 1 ? 'breaks' : 'red') : ev.rating;
   const half = Math.abs(props.limits.green - 2) < 1e-9;
-  const breakText = () => {
-    if (hf === null || !Number.isFinite(hf) || ev.failsUnderOwnWeight) return null;
-    if (ev.holdsKg !== null && inForce) return t('result.breakAt', { v: fmtForce(ev.holdsKg, unit) });
-    return t('result.breakAtPct', { v: fmt(hf * 100, 0) });
-  };
-  const recText = () => {
-    const rf = ev.recommendedFactor;
-    if (rf === null || !Number.isFinite(rf) || hf === null || !Number.isFinite(hf) || ev.failsUnderOwnWeight) return null;
-    if (ev.recommendedKg !== null && inForce) return t('result.recForce', { v: fmtForce(ev.recommendedKg, unit) });
-    return t('result.recFactor', { v: fmt(rf * 100, 0) });
-  };
+  const loadText = () => desc.load;
+  const breakText = () => desc.breakAt;
+  const recText = () => desc.rec;
   const valuesTable = (
     <section>
       <table class="values">
@@ -227,10 +279,10 @@ export function ResultPanel(props: {
           {(['red', 'yellow', 'green'] as const).map((c) => (
             <span class={`lamp ${c} ${ev.rating === c ? 'on' : ''}`}>{ev.rating === c && <Icon name={RATING_ICON[c]} size={14} />}</span>
           ))}
-          <strong class="verdict-title">{t(`verdict.${vkey}` as Key)}</strong>
+          <strong class="verdict-title">{desc.title}</strong>
         </div>
         <p class="verdict-text">
-          {t(`verdict.${vkey}Text` as Key, { f: fmt(times, times < 10 ? 1 : 0), p: fmt(times * 100, 0) })}
+          {desc.text}
         </p>
         {breakText() && (
           <div class="limits">
@@ -353,8 +405,7 @@ export function ResultPanel(props: {
       </section>
 
       <section class="actions">
-        <button class="primary with-ic" onClick={props.onSave}><Icon name="save" size={18} />{t('project.save')}</button>
-        <button class="with-ic" onClick={props.onImage}><Icon name="camera" size={18} />{t('result.image')}</button>
+        <SaveMenu onSave={props.onSave} />
         <small class="details">
           {t('result.details', { voxels: res.voxels.toLocaleString(), h: fmt(res.voxelSize, 2), time: fmt(res.seconds, 1) })}
         </small>
@@ -522,11 +573,11 @@ export function ViewBar(props: {
           {t('result.showDeformed')}
           {sec && <span class="muted small"> ({t('result.deformedSection')})</span>}
         </label>
-        {view.deformed && !sec && (
+        {advanced && view.deformed && !sec && (
           <span class="seg deform-info">
             <span class="seg-label">{props.deformFactor > 1 ? t('view.exaggerated', { f: fmt(props.deformFactor, 0) }) : t('view.trueScale')}
               {' · '}{t('view.maxDisp', { v: fmt(props.maxDisp, props.maxDisp >= 1 ? 2 : 3) })}</span>
-            {advanced && <button class={view.trueScale ? 'on' : ''} aria-pressed={view.trueScale} onClick={() => set({ trueScale: !view.trueScale })}>1:1</button>}
+            {<button class={view.trueScale ? 'on' : ''} aria-pressed={view.trueScale} onClick={() => set({ trueScale: !view.trueScale })}>1:1</button>}
           </span>
         )}
         <div class="seg" role="group" aria-label={t('view.section')}>
@@ -567,12 +618,12 @@ export function ViewBar(props: {
                 )}
               </div>
               <span>{fmt(max, dec(max))} {unit}</span>
-              {view.field === 'vm' && (
-                <span class="lg-allow">{t(props.allowable > max ? 'legend.allowableAbove' : 'legend.allowable', { v: fmt(props.allowable, 1) })}</span>
-              )}
               {view.field === 'tc' && <b class="lg-word tens">{t('legend.tension')}</b>}
               <Info text={help(view.field === 'vm' ? 'legend.stressHelp' : view.field === 'disp' ? 'legend.dispHelp' : view.field === 'util' ? 'legend.utilHelp' : `field.${view.field}Help` as Key, !advanced)} align="right" up />
             </div>
+            {view.field === 'vm' && (
+              <div class="lg-allow">{t(props.allowable > max ? 'legend.allowableAbove' : 'legend.allowable', { v: fmt(props.allowable, 1) })}</div>
+            )}
             {props.hasExcluded && !['disp', 'ux', 'uy', 'uz'].includes(view.field) && (
               <div class="legend-opt"><span class="chip excluded" />{t('legend.excluded')}<Info text={help('legend.excludedHelp', !advanced)} align="right" up /></div>
             )}

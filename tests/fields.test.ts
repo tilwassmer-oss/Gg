@@ -29,10 +29,11 @@ describe('utilisation field', () => {
     colorize(sc, 5, c, 0); expect(c[2]).toBeGreaterThan(c[0]); // blue end
   });
 
-  it('is the default view in essential mode, von Mises in advanced', () => {
-    expect(BASIC_FIELDS[0]).toBe('util');
-    expect(initialView(false).field).toBe('util');
-    expect(initialView(true).field).toBe('vm');
+  it('stress is the default view in both modes, utilisation is the second view', () => {
+    expect(BASIC_FIELDS.slice(0, 2)).toEqual(['vm', 'util']);
+    // stress by default in both modes; supports and loads hidden
+    expect(initialView().field).toBe('vm');
+    expect(initialView().showBC).toBe(false);
   });
 });
 

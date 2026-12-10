@@ -24,7 +24,8 @@ import { Info } from './Info';
 import { regionCentroidNormal, SUPPORT_COLORS, supportGlyph } from './glyphs';
 import { Icon, StepIcon, type IconName } from './icons';
 import { decodeProject, download, encodeProject, isProjectFile, PROJECT_EXT, ProjectError, type ProjectData } from './project';
-import { initialView, ResultPanel, ViewBar, type BandView, type ForceUnit, type ViewState } from './ResultScreen';
+import { accuracyNote, describeResult, initialView, ResultPanel, ViewBar, type BandView, type ForceUnit, type SaveKind, type ViewState } from './ResultScreen';
+import { reportHtml, valuesCsv, type ReportValue } from './report';
 import { bandLevels, convergenceBand } from '../core/convergence';
 import {
   ADVANCED_FIELDS, autoRange, axisRange, BASIC_FIELDS, deformScale, displayExcluded, nodeLookup, probeValues, sectionView, surfaceView, type FieldContext, type Probe,
@@ -327,7 +328,7 @@ export function App() {
   const [running, setRunning] = useState<{ stage: string; fraction: number } | null>(null);
   const [storedRes, setStored] = useState<StoredResult | null>(null);
   const [screen, setScreen] = useState<'edit' | 'result'>('edit');
-  const [view, setView] = useState<ViewState>(() => initialView(stored('printcheck.advanced', false)));
+  const [view, setView] = useState<ViewState>(() => initialView());
   const [probes, setProbes] = useState<Probe[]>([]);
   const [band, setBand] = useState<BandRun | null>(null);
   // progress separately: re-evaluating the levels on every progress tick would block the page
@@ -437,6 +438,12 @@ export function App() {
     return () => { bandWorker.current?.terminate(); bandWorker.current = null; };
   }, [storedRes]);
 
+  // exaggeration from the displacement at load factor 1: fixed while the what-if slider moves (otherwise the rounded
+  // factor jumps and the shape wobbles); the shown deformation then grows linearly with the load
+  const refDisp = useMemo(
+    () => (result ? evaluateScenario(result.data, { ...scenario, factor: 1 }).maxDisplacement : 0),
+    [result, view.caseSel, material, limits, printed, printVec],
+  );
   const fieldContext: FieldContext | null = ev
     ? { E: material.E, nu: material.nu, allowable: ev.allowable, layerAllowable: ev.layerAllowable, printDir: layerVec }
     : null;
@@ -545,9 +552,9 @@ export function App() {
     }
     const d = result.data;
     // with a section the shape is shown undeformed: the cut face belongs to the undeformed part
-    const dispScale = deformScale(size, ev.maxDisplacement, view.deformed && !view.section, advanced && view.trueScale);
+    const dispScale = deformScale(size, refDisp, view.deformed && !view.section, advanced && view.trueScale);
     v.setResult({ positions: d.display.positions, indices: d.display.indices, colors: surface.colors, disp: surface.disp, dispScale, weakPoint: ev.weakPoint });
-  }, [surface, view.deformed, view.trueScale, advanced, !!view.section, size, model, assigning]);
+  }, [surface, view.deformed, view.trueScale, advanced, !!view.section, size, model, assigning, refDisp]);
   useEffect(() => {
     const v = viewer.current;
     if (!v || !model || assigning || !surface || !result) return;
@@ -638,7 +645,7 @@ export function App() {
   }, [model, tool, tolerance, circleD, supports, loads, running, showResult, advanced, view.probeMode, assigning, bodies]);
 
   function resetResultView(res: PublicResult) {
-    setView({ ...initialView(advanced), field: view.field === 'layer' ? 'vm' : view.field, caseSel: res.data.base.cases.length > 1 ? 'envelope' : 0 });
+    setView({ ...initialView(), field: view.field === 'layer' ? 'vm' : view.field, caseSel: res.data.base.cases.length > 1 ? 'envelope' : 0 });
     setProbes([]);
   }
 
@@ -772,7 +779,7 @@ export function App() {
     }
   }
 
-  async function saveProject() {
+  async function saveProject(withResult = true) {
     if (!model) return;
     const p: ProjectData = {
       name: model.name,
@@ -789,9 +796,48 @@ export function App() {
         case: l.case, seed: l.seed, shape: l.shape, center: l.center, radius: l.radius,
       })),
       settings: { advanced, voxelTarget, printed, printVec, fill, fillEnabled, caseNames },
-      result,
+      result: withResult ? result : null,
     };
     download(await encodeProject(p), baseName(model.name) + PROJECT_EXT);
+  }
+
+  /** key values of the shown result (report and CSV) */
+  function resultValues(): ReportValue[] {
+    if (!result || !ev) return [];
+    const v: ReportValue[] = [
+      { label: t('result.maxStress'), value: ev.maxStress, unit: 'MPa' },
+      { label: t('result.allowable'), value: ev.allowable, unit: 'MPa', digits: 1 },
+    ];
+    if (ev.maxLayerStress !== null) v.push({ label: t('layer.stress'), value: ev.maxLayerStress, unit: 'MPa' });
+    v.push({ label: t('result.sf'), value: ev.safetyFactor, unit: '' });
+    if (ev.holdsKg !== null && Number.isFinite(ev.holdsKg)) v.push({ label: t('compare.holds'), value: unitK === 'N' ? ev.holdsKg * G_N_PER_KG : ev.holdsKg, unit: unitK === 'N' ? 'N' : 'kg', digits: 1 });
+    v.push({ label: t('result.disp'), value: ev.maxDisplacement, unit: 'mm', digits: 3 });
+    v.push({ label: t('result.mass'), value: ev.massG, unit: 'g', digits: 1 });
+    return v;
+  }
+
+  function saveResult(kind: SaveKind) {
+    if (!model || !result || !ev) return;
+    if (kind === 'project' || kind === 'projectLight') { void saveProject(kind === 'project'); return; }
+    if (kind === 'image') { saveImage(); return; }
+    const desc = describeResult(result, ev, { ...view, field }, advanced, unitK);
+    const printText = !layerVec ? t('report.solid')
+      : `${t('report.printDir')}: (${layerVec.map((x) => fmt(x, 2)).join(', ')})${print ? ` · ${t('print.walls')} ${fmt(print.wall, 1)} mm, ${t('print.infill')} ${Math.round(print.infill * 100)} %` : ''}`;
+    if (kind === 'values') {
+      const head: [string, string][] = [[t('report.model'), model.name], [t('report.material'), matName(material)], [t('report.load'), desc.load ?? '']];
+      download(new TextEncoder().encode(valuesCsv(resultValues(), head)), `${baseName(model.name)}-values.csv`);
+      return;
+    }
+    const html = reportHtml({
+      name: model.name, dims: info?.dims ?? [], material: matName(material), print: printText, load: desc.load,
+      rating: ev.rating, title: desc.title, text: desc.text, breakAt: desc.breakAt, rec: desc.rec,
+      accuracy: accuracyNote(bandShown, ev, desc.times, advanced)?.text ?? null,
+      warnings: result.warnings.filter((w) => w !== 'unmapped').map((w) => t(`warn.${w}` as Key)),
+      values: resultValues(),
+      mesh: t('result.details', { voxels: result.voxels.toLocaleString(), h: fmt(result.voxelSize, 2), time: fmt(result.seconds, 1) }),
+      view: t(`field.${field}` as Key), image: viewer.current?.screenshot() ?? '', date: new Date(),
+    }, getLang());
+    download(new TextEncoder().encode(html), `${baseName(model.name)}-report.html`);
   }
 
   function saveImage() {
@@ -1105,7 +1151,7 @@ export function App() {
             )}
             <div class="row between">
               {bodies.length > 1 && <button class="link" onClick={() => { setBodies(bodies); setAssigning(true); setModel(null); clearInputs(); }}>{t('bodies.reassign')}</button>}
-              <button class="link with-ic" onClick={saveProject}><Icon name="save" size={16} />{t('project.save')}</button>
+              <button class="link with-ic" onClick={() => saveProject()}><Icon name="save" size={16} />{t('project.save')}</button>
             </div>
             {objFile.current && (
               <label class="check">
@@ -1376,8 +1422,7 @@ export function App() {
               band={bandShown}
               onMaterial={setMatId}
               onBack={() => { setView({ ...view, probeMode: false }); setScreen('edit'); }}
-              onSave={saveProject}
-              onImage={saveImage}
+              onSave={saveResult}
               onCsv={saveCsv}
             />
           ) : editPanel}
@@ -1396,7 +1441,7 @@ export function App() {
           {showResult && result && ev && (
             <ViewBar view={{ ...view, field }} onView={setView} ev={ev} limits={limits} advanced={advanced}
               layerActive={!!layerVec} range={range} axisRange={(a) => axisRange(result.data, a)} allowable={ev.allowable} hasExcluded={!!excluded?.some((x) => x === 1)}
-              deformFactor={deformScale(size, ev.maxDisplacement, view.deformed && !view.section, advanced && view.trueScale)} maxDisp={ev.maxDisplacement} />
+              deformFactor={deformScale(size, refDisp, view.deformed && !view.section, advanced && view.trueScale)} maxDisp={ev.maxDisplacement} />
           )}
           {showResult && advanced && view.probeMode && <div class="probe-hint">{t('probe.hint')}</div>}
         </div>

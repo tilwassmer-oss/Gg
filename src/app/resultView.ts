@@ -11,7 +11,7 @@ export type Field =
 export type Axis = 0 | 1 | 2;
 
 /** Fields offered in essential mode. */
-export const BASIC_FIELDS: Field[] = ['util', 'vm', 'tc', 'disp'];
+export const BASIC_FIELDS: Field[] = ['vm', 'util', 'tc', 'disp'];
 export const ADVANCED_FIELDS: Field[] = ['util', 'vm', 'tc', 's1', 's3', 'sx', 'sy', 'sz', 'strain', 'layer', 'disp', 'ux', 'uy', 'uz'];
 
 /** Signed fields get a symmetric, diverging colour scale. */

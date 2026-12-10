@@ -26,13 +26,15 @@ und wo es zuerst versagt. Läuft komplett im Browser – keine Installation, kei
 Der **Ergebnis-Screen** spricht Laiensprache: „Hält – mit genug Reserve“ / „Hält – aber knapp“ /
 „Zu wenig Reserve“ / „Bricht wahrscheinlich“, dazu „verträgt etwa das x-Fache“ (bezogen auf die oben
 angezeigte, gerechnete Last bzw. die Was-wäre-wenn-Last), *Bruchgefahr ab ca.
-X kg* und *Empfohlen bis ca. Y kg* (die Hälfte). Die Schwachstelle ist ein Ring, der das Ergebnis
-nicht verdeckt. Weiter:
+X kg* und *Empfohlen bis ca. Y kg* (die Hälfte). Die Schwachstelle ist eine ruhige rote
+Zielmarke (Kreis mit Strichen, konstante Bildschirmgröße), die das Ergebnis nicht verdeckt. Weiter:
 
-- Ansichten **Auslastung** (Voreinstellung: Spannung / zulässige Spannung in %, feste Skala 0–100 %,
-  rot erst ab 100 %) / **Spannung / Zug/Druck / Verformung**; die Legende markiert die zulässige
-  Spannung. Die Verformung wird überhöht gezeigt, mit Angabe „× N überhöht · max. X mm“ (Schalter 1:1 nur
-  in Advanced). Halterungen und Lastpfeile sind auch im Ergebnis sichtbar (ein gemeinsamer Schalter).
+- Ansichten **Spannung** (Voreinstellung in beiden Modi; die Legende nennt die zulässige Spannung) /
+  **Auslastung** (Spannung / zulässige Spannung in %, feste Skala 0–100 %, rot erst ab 100 %) /
+  **Zug/Druck / Verformung**. Die Verformung wird überhöht gezeigt; die Angabe „× N überhöht · max. X mm“
+  und der Schalter 1:1 nur in Advanced. Die Überhöhung bezieht sich auf die gerechnete Last, damit
+  die Form beim Was-wäre-wenn-Regler nicht hin- und herspringt, sondern linear mitwächst. Halterungen und
+  Lastpfeile sind im Ergebnis standardmäßig aus (ein gemeinsamer Schalter blendet sie ein).
   Nicht bewertete Stellen (Ränder fester Einspannungen, Punktlasten) sind **grau**.
 - **Schnittebene** X/Y/Z – solange ein Schnitt aktiv ist, wird das Teil unverformt gezeigt
 - **Genauigkeit (automatisches Konvergenzband)**: Nach jeder Rechnung werden im Hintergrund zwei weitere
@@ -47,8 +49,10 @@ nicht verdeckt. Weiter:
 - **Messwerte** (max. Spannung, zulässige Spannung, …) erst auf Klick
 - **Materialvergleich**: zuerst nur das gewählte Material, weitere derselben Kategorie aufklappbar
   (Klick übernimmt), auf Wunsch alle Kategorien
-- **Projekt speichern** als `.breakpoint` (ältere `.printcheck`-Dateien lassen sich weiter öffnen);
-  außerdem „Bild speichern"
+- **Speichern**-Menü mit fünf Optionen: *Projekt mit Ergebnis* (`.breakpoint`, öffnet ohne Neurechnung;
+  ältere `.printcheck`-Dateien lassen sich weiter öffnen), *Projekt ohne Ergebnis* (kleine Datei),
+  *Bericht* (eigenständige HTML-Seite mit Bild, Bewertung, Modell- und Messwerten, druckbar als PDF),
+  *Bild* (PNG der Ansicht) und *Messwerte* (CSV, Semikolon-getrennt). Code: `src/app/report.ts`.
 
 Erklärtexte und der Hinweis zur Genauigkeit liegen hinter den ⓘ-Knöpfen; ein Bodenraster
 (Maßstab unten links) und ein XYZ-Achsenkreuz helfen bei der Orientierung.

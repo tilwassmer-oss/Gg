@@ -38,6 +38,8 @@ const t0 = Date.now();
 await page.getByRole('button', { name: 'Berechnen' }).click();
 await page.locator('.result-panel').waitFor({ timeout: 120000 });
 const secs = (Date.now() - t0) / 1000;
+// stress is the default view
+const stressDefault = (await page.locator('.viewbar .seg button.on').first().innerText()) === 'Spannung';
 await page.waitForTimeout(500);
 await page.screenshot({ path: `${out}/result.png` });
 const text = await page.locator('.result-panel').innerText();
@@ -67,17 +69,30 @@ await page.getByRole('button', { name: 'Zug/Druck' }).click();
 await page.waitForTimeout(200);
 await page.screenshot({ path: `${out}/tc.png` });
 const noReserveView = (await page.getByRole('button', { name: 'Reserve', exact: true }).count()) === 0;
-await page.getByLabel(/Halterungen & Lasten/).uncheck();
-await page.waitForTimeout(200);
-await page.screenshot({ path: `${out}/no-bc.png` });
+// supports and loads are hidden by default, the toggle shows them
+const bcHiddenByDefault = !(await page.getByLabel(/Halterungen & Lasten/).isChecked());
 await page.getByLabel(/Halterungen & Lasten/).check();
+await page.waitForTimeout(200);
+await page.screenshot({ path: `${out}/with-bc.png` });
+await page.getByLabel(/Halterungen & Lasten/).uncheck();
+// stress is the default view, the exaggeration note is advanced only
+const noExaggeration = (await page.locator('.deform-info').count()) === 0;
 await page.getByRole('button', { name: 'Spannung' }).click();
 await page.getByRole('group', { name: 'Schnitt' }).getByRole('button', { name: 'Y' }).click();
 await page.waitForTimeout(300);
 await page.screenshot({ path: `${out}/section.png` });
 
 // save project, load something else, reopen the project
-const [dl] = await Promise.all([page.waitForEvent('download'), page.locator('.result-panel').getByRole('button', { name: /Projekt speichern/ }).click()]);
+// save menu: report and values, then the project with result
+await page.locator('.result-panel').getByRole('button', { name: 'Speichern' }).click();
+const saveOptions = await page.locator('.save-menu .save-item').count();
+const [rep] = await Promise.all([page.waitForEvent('download'), page.getByRole('menuitem', { name: /Bericht/ }).click()]);
+const reportOk = /report\.html$/.test(rep.suggestedFilename()) && /data:image\/png/.test(require('node:fs').readFileSync(await rep.path(), 'utf8'));
+await page.locator('.result-panel').getByRole('button', { name: 'Speichern' }).click();
+const [csv] = await Promise.all([page.waitForEvent('download'), page.getByRole('menuitem', { name: /Werte als Tabelle/ }).click()]);
+const csvOk = /MPa/.test(require('node:fs').readFileSync(await csv.path(), 'utf8'));
+await page.locator('.result-panel').getByRole('button', { name: 'Speichern' }).click();
+const [dl] = await Promise.all([page.waitForEvent('download'), page.getByRole('menuitem', { name: /Projekt mit Ergebnis/ }).click()]);
 const projPath = `${out}/bracket.breakpoint`;
 await dl.saveAs(projPath);
 await page.getByRole('button', { name: /Bearbeiten/ }).click();
@@ -168,7 +183,7 @@ const checks = {
   absSelected: /ABS/.test(current),
   reopened: noResultBefore && /Hält|Reserve|Bricht/.test(reopened),
   english: en === 'Edit',
-  noReserveView, fillHidden, expBadge, fillShown, solidResult, steelNoPrint, plaPrintBack,
+  noReserveView, bcHiddenByDefault, stressDefault, noExaggeration, saveMenu: saveOptions === 5, reportOk, csvOk, fillHidden, expBadge, fillShown, solidResult, steelNoPrint, plaPrintBack,
 };
 console.log(checks);
 if (Object.values(checks).some((v) => !v)) process.exit(1);

@@ -141,7 +141,6 @@ export class Viewer {
   private probes = new THREE.Group();
   private env: THREE.Group = new THREE.Group();
   private bed: THREE.Group = new THREE.Group();
-  private weakSprite: THREE.Sprite | null = null;
 
   constructor(private container: HTMLElement) {
     this.renderer = new THREE.WebGLRenderer({ antialias: true, preserveDrawingBuffer: true });
@@ -202,17 +201,12 @@ export class Viewer {
         return r;
       };
     }
-    // render on demand: only after changes, while the camera moves (damping) or while the weak-point ring pulses
+    // render on demand: only after changes or while the camera moves (damping)
     const loop = () => {
       if (this.disposed) return;
       requestAnimationFrame(loop);
       const moved = this.controls.update();
-      const pulsing = !!this.weakSprite && this.weakSprite.visible && !document.hidden;
-      if (pulsing) {
-        const base = this.weakSprite!.userData.base as number;
-        this.weakSprite!.scale.setScalar(base * (1 + 0.12 * Math.sin(performance.now() / 300)));
-      }
-      if (!(moved || this.dirty || pulsing)) return;
+      if (!(moved || this.dirty)) return;
       this.dirty = false;
       this.renderer.render(this.scene, this.camera);
     };
@@ -660,32 +654,44 @@ export class Viewer {
       disposeTree(c);
     }
     if (!onlyMarker || this.pulse) this.pulse = null;
-    if (onlyMarker) this.weakSprite = null;
   }
 
   private addWeakMarker() {
     const wp = this.result?.weakPoint;
-    this.weakSprite = null;
     if (!wp) return;
-    // hollow ring: marks the spot without covering the colours underneath
+    // calm target mark of constant screen size: thin ring with four ticks and a small centre dot, each line with a
+    // light halo so it reads on every colour; open in the middle, so the colours at the spot stay visible
     const canvas = document.createElement('canvas');
-    canvas.width = canvas.height = 128;
+    const S = 256, c = S / 2;
+    canvas.width = canvas.height = S;
     const ctx = canvas.getContext('2d')!;
-    ctx.lineWidth = 14;
-    ctx.strokeStyle = 'rgba(255,255,255,0.95)';
-    ctx.beginPath(); ctx.arc(64, 64, 50, 0, Math.PI * 2); ctx.stroke();
-    ctx.lineWidth = 7;
-    ctx.strokeStyle = '#e11d48';
-    ctx.beginPath(); ctx.arc(64, 64, 50, 0, Math.PI * 2); ctx.stroke();
-    const sprite = new THREE.Sprite(new THREE.SpriteMaterial({ map: new THREE.CanvasTexture(canvas), depthTest: false, transparent: true }));
-    const base = this.size * 0.06;
-    sprite.scale.setScalar(base);
-    sprite.userData.base = base;
+    ctx.lineCap = 'round';
+    const shape = () => {
+      ctx.beginPath();
+      ctx.arc(c, c, 70, 0, Math.PI * 2);
+      for (const [dx, dy] of [[1, 0], [-1, 0], [0, 1], [0, -1]]) {
+        ctx.moveTo(c + dx * 52, c + dy * 52);
+        ctx.lineTo(c + dx * 92, c + dy * 92);
+      }
+    };
+    ctx.strokeStyle = 'rgba(255,255,255,0.92)';
+    ctx.lineWidth = 11;
+    shape(); ctx.stroke();
+    ctx.strokeStyle = '#be123c';
+    ctx.lineWidth = 5;
+    shape(); ctx.stroke();
+    ctx.beginPath(); ctx.arc(c, c, 10, 0, Math.PI * 2);
+    ctx.fillStyle = '#be123c'; ctx.fill();
+    ctx.lineWidth = 4; ctx.strokeStyle = 'rgba(255,255,255,0.92)'; ctx.stroke();
+    const tex = new THREE.CanvasTexture(canvas);
+    tex.colorSpace = THREE.SRGBColorSpace;
+    tex.anisotropy = 4;
+    const sprite = new THREE.Sprite(new THREE.SpriteMaterial({ map: tex, depthTest: false, transparent: true, sizeAttenuation: false }));
+    sprite.scale.setScalar(0.085);
     sprite.renderOrder = 10;
     sprite.position.set(...this.displaced(wp));
     sprite.userData.kind = 'weak';
     this.overlay.add(sprite);
-    this.weakSprite = sprite;
   }
 
   private displaced(p: Vec3): Vec3 {
