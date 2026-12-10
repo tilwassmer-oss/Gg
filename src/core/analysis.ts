@@ -601,10 +601,32 @@ export function runAnalysis(inp: AnalysisInput, progress: ProgressFn = () => {})
   // Only rigid clamps are singular (their edges). Pins, sliding supports, per-axis symmetry
   // supports and distributed loads give finite stresses: there – at holes and load patches – parts
   // typically fail, so these regions stay in the evaluation.
+  // Only the rim of a clamp is singular: clamp nodes with a surface neighbour outside the clamp. The inside of
+  // a large clamped face stays in the evaluation (thin back walls clamped over their full area, for example).
+  const isSurfaceNode = (gn: number) => {
+    const i = gn % gx, j = Math.floor(gn / gx) % gy, k = Math.floor(gn / (gx * gy));
+    for (let a = 0; a < 8; a++) {
+      const ci = i - 1 + (a & 1), cj = j - 1 + ((a >> 1) & 1), ck = k - 1 + (a >> 2);
+      if (ci < 0 || cj < 0 || ck < 0 || ci >= grid.nx || cj >= grid.ny || ck >= grid.nz || !occ[ci + grid.nx * (cj + grid.ny * ck)]) return true;
+    }
+    return false;
+  };
   const clampNodes = new Set<number>();
   mapped.forEach((ms, si) => {
     if (ms.type !== 'fixed' || (supports[si].axes ?? [true, true, true]).filter(Boolean).length < 2) return;
-    for (const gn of ms.weights.keys()) if (L0.gridToNode[gn] >= 0) clampNodes.add(gn);
+    const own = new Set<number>();
+    for (const gn of ms.weights.keys()) if (L0.gridToNode[gn] >= 0) own.add(gn);
+    for (const gn of own) {
+      const i = gn % gx, j = Math.floor(gn / gx) % gy, k = Math.floor(gn / (gx * gy));
+      let rim = false;
+      for (let d = 0; d < 6 && !rim; d++) {
+        const a = i + (d === 0 ? -1 : d === 1 ? 1 : 0), b = j + (d === 2 ? -1 : d === 3 ? 1 : 0), c = k + (d === 4 ? -1 : d === 5 ? 1 : 0);
+        if (a < 0 || b < 0 || c < 0 || a >= gx || b >= gy || c >= gz) continue;
+        const nb = a + gx * (b + gy * c);
+        if (L0.gridToNode[nb] >= 0 && !own.has(nb) && isSurfaceNode(nb)) rim = true;
+      }
+      if (rim) clampNodes.add(gn);
+    }
   });
   for (const ld of smallLoads) if (ld.radius < EXCLUDE_FAST_VOXELS * hFast) for (const gn of ld.nodes) clampNodes.add(gn);
   for (const gn of clampNodes) markAround(gn);
