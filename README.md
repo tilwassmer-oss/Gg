@@ -9,11 +9,14 @@ und wo es zuerst versagt. Läuft komplett im Browser – keine Installation, kei
    *Testobjekt*, *Umgebung* oder *Entfernen* zugeordnet (Knöpfe oder Klick im 3D-Fenster). Mehrere
    Testobjekte werden zu einem Teil vereinigt; Umgebungskörper werden halbtransparent angezeigt, nicht
    mitgerechnet, und ihre Berührflächen werden als Halterung bzw. Last vorgeschlagen. Danach ersetzt
-   eine Objektliste (mit ✕) die Ablagefläche.
+   eine Objektliste (mit ✕) die Ablagefläche. Bei OBJ-Dateien gibt es das Häkchen *Oben ist Y*: viele
+   Programme speichern OBJ mit Y nach oben, BreakPoint nimmt Z als oben („nach unten“ = −Z).
 2. **Material** wählen; optional „Dieses Modell wird 3D-gedruckt“ → Lage auf dem Druckbett
    (wie in der Datei / auf der Seite X / Y / Fläche anklicken). Das Druckbett wird im 3D-Fenster
    gezeigt, die Schichthaftung wird dann mitgeprüft.
-3. **Halterung**: 📌 *Fest*, ↔ *Gleitend* oder ⚙ *Bolzen* in einer Bohrung.
+3. **Halterung**: 📌 *Fest*, ↔ *Gleitend* oder ⚙ *Bolzen* in einer Bohrung (auch mit Fase/Senkung;
+   ein Bolzen auf einer ebenen Fläche wird abgelehnt). Im 3D-Fenster zeigen Symbole die Art: schraffiertes
+   Quadrat = fest, Platte mit Rollen = gleitend, gestrichelte Achse = Bolzen.
 4. **Last**: auf eine *Fläche* oder einen *Punkt* (Advanced zusätzlich: *Kreis* mit wählbarem Durchmesser).
 5. **Berechnen** (nach „Bearbeiten“: *Neu berechnen*; oben führt „Ergebnis ansehen“ zurück).
 
@@ -22,8 +25,13 @@ Der **Ergebnis-Screen** spricht Laiensprache: „Hält – mit genug Reserve“ 
 X kg* und *Empfohlen bis ca. Y kg* (die Hälfte). Die Schwachstelle ist ein Ring, der das Ergebnis
 nicht verdeckt. Weiter:
 
-- Ansichten **Spannung / Zug/Druck / Verformung / Reserve**, überhöhte Verformung (standardmäßig an),
-  **Schnittebene** X/Y/Z
+- Ansichten **Auslastung** (Voreinstellung: Spannung / zulässige Spannung in %, feste Skala 0–100 %,
+  rot erst ab 100 %) / **Spannung / Zug/Druck / Verformung / Reserve**; die Legende markiert die zulässige
+  Spannung. Die Verformung wird überhöht gezeigt, mit Angabe „× N überhöht · max. X mm“ und Schalter 1:1.
+  Nicht bewertete Stellen (Ränder fester Einspannungen, Punktlasten) sind **grau**.
+- **Schnittebene** X/Y/Z
+- Die Ampel und die Material-Chips tragen zusätzlich ein Symbol (✓ / ! / ✕).
+- Ändert man nach dem Rechnen nur Lastbeträge, wird das Ergebnis linear umgerechnet statt neu gerechnet.
 - **Messwerte** (max. Spannung, zulässige Spannung, …) erst auf Klick
 - **Materialvergleich**: zuerst nur das gewählte Material, weitere aufklappbar (Klick übernimmt)
 - **Projekt speichern** als `.breakpoint` (ältere `.printcheck`-Dateien lassen sich weiter öffnen);
@@ -33,8 +41,9 @@ Erklärtexte und der Hinweis zur Genauigkeit liegen hinter den ⓘ-Knöpfen; ein
 (Maßstab unten links) und ein XYZ-Achsenkreuz helfen bei der Orientierung.
 
 Oberfläche: helles und **dunkles Design** (Mond/Sonne oben rechts, folgt beim ersten Start der
-Systemeinstellung), einheitliche Strich-Piktogramme statt Emojis. Die Farbskala läuft immer von
-**dunkelblau** (am wenigsten belastet) bis **rot** (Schwachstelle = Maximum der Skala).
+Systemeinstellung), einheitliche Strich-Piktogramme statt Emojis. Die Auslastungs-Skala ist fest
+(0–100 %); die übrigen Skalen laufen von **dunkelblau** (am wenigsten belastet) bis **rot** (Maximum
+der bewerteten Stellen = Schwachstelle bzw. gemeldete max. Verformung).
 
 **3D-Druck-Füllung:** Bei „Dieses Modell wird 3D-gedruckt“ wählt man die Füllung – Essential als
 Voreinstellung (*Massiv*, *Leicht* 2 Wände/10 %, *Standard* 3 Wände/20 %, *Stabil* 4 Wände/40 %),
@@ -99,16 +108,16 @@ Default-Branch auf GitHub Pages (Repo-Einstellung *Pages → Source: GitHub Acti
 | Voxelisierung | Umlaufzahl je Gitter-Säule (Vereinigung überlappender Körper; Paritäts-Fallback bei offenen Netzen); Voxelgröße aus Zielanzahl (Schnell ≈ 25 k, Genau ≈ 200 k, Advanced frei), an die dünnste Abmessung angepasst | `src/core/voxelize.ts` |
 | Element | 8-Knoten-Hexaeder mit inkompatiblen Moden (Wilson/Taylor), statisch kondensiert – kein Shear-Locking bei Biegung. Alle Voxel gleich ⇒ eine Elementmatrix | `src/core/hex8.ts` |
 | Randbedingungen | markierte Dreiecke → freie Voxel-Flächen (Abstand + Normalenrichtung); Last flächengewichtet verteilt; Eigengewicht auf exaktes CAD-Volumen normiert | `src/core/bc.ts` |
-| Lagerungen | *Fest*: alle Knoten-Freiheitsgrade gesperrt. *Gleitend* / *Bolzen*: Penalty-Federn k·n nᵀ je Knoten (Flächennormale bzw. radial + axial zur per Eigenwertzerlegung bestimmten Bohrungsachse), matrixfrei und im Multigrid mitvergröbert. Vorab Starrkörper-Check (Rang der 6×6-Gram-Matrix je Bauteil) → klare Meldung bei unzureichender Lagerung | `src/core/supports.ts` |
+| Lagerungen | *Fest*: alle Knoten-Freiheitsgrade gesperrt. *Gleitend* / *Bolzen*: Penalty-Federn k·n nᵀ je Knoten (Flächennormale bzw. radial an der ganzen Wand, axial nur auf einem Knotenring in Wandmitte; Achse per Zylinder-Fit, auch bei Fasen/Senkungen), matrixfrei und im Multigrid mitvergröbert. Vorab Starrkörper-Check (Rang der 6×6-Gram-Matrix je Bauteil) → klare Meldung bei unzureichender Lagerung | `src/core/supports.ts` |
 | Was wäre wenn | linear ⇒ je Knoten werden Spannungstensor und Verschiebung für Eigengewicht und jeden Lastfall gespeichert: σ = ρσ_G + λσ_c. Last λ, Dichte ρ, E-Modul und Druckrichtung lassen sich so exakt umrechnen (gleiches ν vorausgesetzt) | `src/core/whatif.ts` |
 | Lasten | Kraft flächengewichtet; Punkt-/Kreislast auf die Oberflächenknoten im Radius um den Klickpunkt (Punkt: nächste Knoten; Kreise < 2 Schnell-Voxel werden wie Einspannungen von der Bewertung ausgenommen); Fernlast/Drehmoment RBE3-artig (f_i = w_i·θ×r_i, θ = I⁻¹M); Lagerlast cosinusgewichtet max(0, −n·d) | `src/core/loads.ts` |
 | Lagerkräfte | gesperrte Freiheitsgrade: f − K·u; Penalty-Lager: S·u – Summe = Gesamtlast | `src/core/analysis.ts` |
 | Schichthaftung | Normal-/Schubspannung auf der Schichtebene: √(max(σn,0)² + 3τ²) ≤ σ_zul·Schichtfaktor (Schubfestigkeit der Fuge = Zugfestigkeit/√3) | `src/core/tensor.ts` |
 | Löser | matrixfreies CG, vorkonditioniert mit geometrischem Multigrid (V-Zyklus, Chebyshev-Glätter, dichte Cholesky auf grobem Gitter); Element-Kernel zur Laufzeit generiert | `src/core/fem.ts` |
 | Spannungen | Gauß-Punkt-Spannungen auf Knoten extrapoliert und gemittelt, ein Durchgang tangentialer Glättung an der Oberfläche (dämpft Treppenstufen-Artefakte; nie über die Wanddicke hinweg, damit 1-Voxel-Wände ihre Biegespannung behalten) | `src/core/analysis.ts` |
-| Bewertung | von Mises; nur eine Zone von 2 „Schnell“-Voxeln um *feste* Lagerungen (≥ 2 gesperrte Achsen) wird ausgeklammert (Kanten-Singularität). Bohrungen, Bolzen, Gleitlager und Lastflächen werden ausgewertet. σ_zul = Festigkeit × Abminderung; Grenzlast löst vM(σ_G + λσ_L) = σ_zul, „empfohlen“ dasselbe mit σ_zul / SF_grün | `src/core/whatif.ts` |
+| Bewertung | von Mises; nur eine Zone von 2 „Schnell“-Voxeln um den *Rand* fester Lagerungen (≥ 2 gesperrte Achsen) und um Punktlasten wird ausgeklammert (Singularitäten); das Innere großer Einspannflächen wird bewertet. Max. Verformung ebenfalls ohne diese Stellen, Steifigkeit bei Punktlast nicht angegeben. Bohrungen, Bolzen, Gleitlager und Lastflächen werden ausgewertet. σ_zul = Festigkeit × Abminderung; Grenzlast löst vM(σ_G + λσ_L) = σ_zul, „empfohlen“ dasselbe mit σ_zul / SF_grün | `src/core/whatif.ts` |
 
-Teile, die nicht mit der Einspannung verbunden sind, werden ignoriert (Warnung).
+Teile, die mit keiner Halterung verbunden sind, werden ignoriert (Warnung).
 Einheiten intern: mm, N, MPa, t/mm³.
 
 ## Qualitätssicherung
@@ -141,6 +150,14 @@ CAD-Geometrie):
 | Hohlbalken 10×10, 1 mm Wand, 0 % Infill | Durchbiegung vs. I_hohl, Masse | 1,7 % / 0 % |
 | 1-Voxel-Platte unter Biegung | Randspannung vs. Balkentheorie | < 0,1 % |
 | Lasche mit Lagerlast | Schwachstelle am Nettoquerschnitt der Bohrung | – |
+| Lasche am Bolzen gehalten | Maximum zwischen Bolzenlösung unendliche Platte (Kelvin + Michell) und Lagerlast; Lagerkräfte | im Intervall / < 0,5 % |
+| breite Platte, Bohrung am Bolzen | Spitze an der gezogenen Wand, > Lösung unendliche Platte, < Lagerlast | 1,18 / 1,22 × Lösung |
+| Platte mit Bohrung, Schnell | Kerbspannung vs. Heywood | 12,9 % (Grenze 15 %) |
+| Kragbalken: Maximum vs. F·(L−x_e)·c/I | Einspannung um Ausschlusszone x_e verschoben, Ort ≤ H/2 | 4,0 % / gedreht 2,2 % |
+| Bolzen, Last quer | Spitze an der Bohrung Schnell → Genau | 6,5 % (< 10 %) |
+| Punktlast | max. Verformung Schnell ↔ Genau, Balkentheorie | < 3 % / < 5 % |
+| Bohrung mit Fase/Senkung | ganze Wand aus einem Klick, Achse | exakt |
+| Oberflächenwerte | Plattenrand t = 1,4 / 0,7 vs. Balkentheorie bzw. Knotenfeld | 3,4 % / 3,3 % |
 | Bohrungsauswahl | 6-, 8- und 48-eckige Bohrung komplett aus einem Klick; Bolzen auf Einzelfacette ohne NaN | – |
 | Grenzlast / empfohlen | mit Eigengewicht und Schichtkriterium: SF genau 1 bzw. SF_grün | < 10⁻⁶ |
 | Mehrere Körper | Vereinigung überlappender Körper, Schalen-Erkennung, Verfeinerung (dicht, Volumen exakt), Kontaktfläche | exakt |
@@ -156,6 +173,9 @@ Projektdatei-Round-Trip und Vollständigkeit der Übersetzungen (DE/EN).
   „Genau“ verwenden bzw. reale Radien modellieren – mit Verrundung konvergiert das Ergebnis.
 - Voxel-Treppenstufen: schräge/runde Flächen werden stufig abgebildet; Wände mit < 2 Voxeln Dicke
   werden gewarnt.
+- Wände, die dünner als ein Würfel sind und nicht auf dem Raster liegen (z. B. 0,7 Würfel): die
+  Randspannung liegt bis ca. 30 % zu niedrig (Randgewichtung des einzelnen Würfels). Feinere Auflösung
+  wählen; Wände ab ~1 Würfel sind innerhalb weniger Prozent.
 - Teilweise gefüllte Randwürfel: Der Voxelizer misst je Würfel den Füllgrad (4×4 Strahlen) und je Achse,
   wie weit die echte Oberfläche über die Würfelkante hinaus- bzw. hereinragt. Dünne Wände (≤ 8 Würfel)
   bekommen Randgewichte, deren Biegesteifigkeit der echten Wanddicke entspricht; sonst zählt jeder
@@ -163,8 +183,12 @@ Projektdatei-Round-Trip und Vollständigkeit der Übersetzungen (DE/EN).
   springen Verformungen nicht mehr mit der Auflösung (vorher bis 15 %, bei 2,4-mm-Wand +70 %).
 - Feste Einspannung ist ideal starr (Querdehnung behindert) → leicht erhöhte Spannungen direkt an der
   Einspannung; diese Zone wird bei der Bewertung ausgeklammert.
-- *Bolzen* hält die ganze Bohrungswand radial und axial fest (auch die Rückseite) – wird Last über die
-  Bohrung eingeleitet, ist das zu günstig; dafür die *Lagerlast* verwenden.
+- *Bolzen* hält die ganze Bohrungswand radial fest (auch die Rückseite, kein Abheben) – wird Last über die
+  Bohrung eingeleitet, ist das zu günstig; dafür die *Lagerlast* verwenden. Die Spitze liegt dann an der
+  Seite, an der der Bolzen „zieht“. Axial hält nur ein Ring in Wandmitte: Lasten längs der Bolzenachse
+  sind physikalisch nicht sinnvoll (ein glatter Bolzen trägt sie nicht) und werden nur grob abgebildet.
+  Die starre radiale Haltung erzeugt an der Kante Bohrungswand/Oberfläche eine Singularität: feiner als
+  „Genau“ wächst die Spitze dort weiter (0,5 mm: 1,22×, 0,4 mm: 1,79× der analytischen Lösung).
 - Kerbspannungen an kleinen Bohrungen brauchen genug Würfel über den Radius: im Modus „Schnell“
   (Bohrung Ø10 ≈ 10 Würfel) liegt die Spitze bis 15 % zu niedrig, „Genau“ ≈ 6 %, feinste Stufe < 1 %. Im Zweifel
   *Konvergenz prüfen*.
