@@ -259,32 +259,63 @@ export function nodeCoords(L: Level, g: VoxelGrid): Float64Array {
 /** Interpolate nodal fields onto mesh vertices (nearest active grid nodes, inverse-distance). */
 export function sampleAtPoints(
   p: ArrayLike<number>, g: VoxelGrid, L: Level, fields: { data: ArrayLike<number>; comps: number }[],
+  surface?: { occ: Uint8Array; normals: ArrayLike<number> },
 ): Float32Array[] {
   const nv = p.length / 3;
   const outs = fields.map((f) => new Float32Array(nv * f.comps));
   const gx = g.nx + 1, gy = g.ny + 1, gz = g.nz + 1;
+  const { nx, ny, nz } = g;
+  // outward normal of a grid node (sum of the directions to its empty neighbour cells), zero inside
+  const nodeNormal = (i: number, j: number, k: number, out: number[]) => {
+    out[0] = out[1] = out[2] = 0;
+    const occ = surface!.occ;
+    for (let a = 0; a < 8; a++) {
+      const ox = a & 1, oy = (a >> 1) & 1, oz = a >> 2;
+      const ci = i - 1 + ox, cj = j - 1 + oy, ck = k - 1 + oz;
+      const solid = ci >= 0 && cj >= 0 && ck >= 0 && ci < nx && cj < ny && ck < nz && occ[ci + nx * (cj + ny * ck)] === 1;
+      if (!solid) { out[0] += ox - 0.5; out[1] += oy - 0.5; out[2] += oz - 0.5; }
+    }
+  };
+  const nn = [0, 0, 0];
+  const acc = fields.map((f) => new Float64Array(f.comps));
   for (let v = 0; v < nv; v++) {
     const fx = (p[v * 3] - g.origin[0]) / g.h;
     const fy = (p[v * 3 + 1] - g.origin[1]) / g.h;
     const fz = (p[v * 3 + 2] - g.origin[2]) / g.h;
+    let mx = 0, my = 0, mz = 0;
+    if (surface) {
+      mx = surface.normals[v * 3]; my = surface.normals[v * 3 + 1]; mz = surface.normals[v * 3 + 2];
+      const l = Math.hypot(mx, my, mz);
+      if (l > 0) { mx /= l; my /= l; mz /= l; }
+    }
+    // pass 0: only surface nodes facing like the display surface (no inner nodes, never the opposite side
+    // of a thin wall); pass 1 (fallback): all nodes
     let wsum = 0;
-    const acc = fields.map((f) => new Float64Array(f.comps));
-    for (let r = 1; r <= 3 && wsum === 0; r++) {
-      const i0 = Math.floor(fx) - r + 1, j0 = Math.floor(fy) - r + 1, k0 = Math.floor(fz) - r + 1;
-      for (let k = k0; k <= k0 + 2 * r - 1; k++) {
-        if (k < 0 || k >= gz) continue;
-        for (let j = j0; j <= j0 + 2 * r - 1; j++) {
-          if (j < 0 || j >= gy) continue;
-          for (let i = i0; i <= i0 + 2 * r - 1; i++) {
-            if (i < 0 || i >= gx) continue;
-            const n = L.gridToNode[i + gx * (j + gy * k)];
-            if (n < 0) continue;
-            const d = Math.hypot(i - fx, j - fy, k - fz);
-            const w = 1 / (d + 1e-3);
-            wsum += w;
-            fields.forEach((f, fi) => {
-              for (let c = 0; c < f.comps; c++) acc[fi][c] += w * f.data[n * f.comps + c];
-            });
+    for (let pass = surface && (mx || my || mz) ? 0 : 1; pass < 2 && wsum === 0; pass++) {
+      for (const a of acc) a.fill(0);
+      for (let r = 1; r <= (pass === 0 ? 2 : 3) && wsum === 0; r++) {
+        const i0 = Math.floor(fx) - r + 1, j0 = Math.floor(fy) - r + 1, k0 = Math.floor(fz) - r + 1;
+        for (let k = k0; k <= k0 + 2 * r - 1; k++) {
+          if (k < 0 || k >= gz) continue;
+          for (let j = j0; j <= j0 + 2 * r - 1; j++) {
+            if (j < 0 || j >= gy) continue;
+            for (let i = i0; i <= i0 + 2 * r - 1; i++) {
+              if (i < 0 || i >= gx) continue;
+              const n = L.gridToNode[i + gx * (j + gy * k)];
+              if (n < 0) continue;
+              if (pass === 0) {
+                nodeNormal(i, j, k, nn);
+                const l = Math.hypot(nn[0], nn[1], nn[2]);
+                if (!(l > 0) || nn[0] * mx + nn[1] * my + nn[2] * mz < 0.5 * l) continue;
+              }
+              const d = Math.hypot(i - fx, j - fy, k - fz);
+              const w = 1 / (d + 1e-3);
+              wsum += w;
+              for (let fi = 0; fi < fields.length; fi++) {
+                const f = fields[fi];
+                for (let c = 0; c < f.comps; c++) acc[fi][c] += w * f.data[n * f.comps + c];
+              }
+            }
           }
         }
       }
@@ -295,6 +326,19 @@ export function sampleAtPoints(
       });
   }
   return outs;
+}
+
+/** Area-weighted vertex normals of an indexed triangle mesh. */
+export function vertexNormals(positions: ArrayLike<number>, indices: ArrayLike<number>): Float32Array {
+  const out = new Float32Array(positions.length);
+  for (let t = 0; t < indices.length; t += 3) {
+    const a = indices[t] * 3, b = indices[t + 1] * 3, c = indices[t + 2] * 3;
+    const ux = positions[b] - positions[a], uy = positions[b + 1] - positions[a + 1], uz = positions[b + 2] - positions[a + 2];
+    const vx = positions[c] - positions[a], vy = positions[c + 1] - positions[a + 1], vz = positions[c + 2] - positions[a + 2];
+    const n = [uy * vz - uz * vy, uz * vx - ux * vz, ux * vy - uy * vx];
+    for (const q of [a, b, c]) for (let d = 0; d < 3; d++) out[q + d] += n[d];
+  }
+  return out;
 }
 
 function normalize(d: Vec3): Vec3 {
@@ -578,7 +622,7 @@ export function runAnalysis(inp: AnalysisInput, progress: ProgressFn = () => {})
     { data: nodeSG, comps: 6 },
     { data: nodeUG, comps: 3 },
     ...nodeCases.flatMap((c) => [{ data: c.sL, comps: 6 }, { data: c.uL, comps: 3 }]),
-  ]);
+  ], { occ, normals: vertexNormals(disp.positions, disp.indices) });
   const dispCases: CaseFields[] = nodeCases.map((_, c) => ({ sL: sampled[2 + 2 * c], uL: sampled[3 + 2 * c] }));
   // Thin-wall heuristic: share of voxels with fewer than 2 solid voxels in some axis direction
   let thin = 0;
