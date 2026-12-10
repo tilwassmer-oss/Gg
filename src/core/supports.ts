@@ -101,16 +101,40 @@ export function mapSupport(g: VoxelGrid, m: TriMesh, s: SupportInput): GridSuppo
   if (s.type === 'fixed') return { type: s.type, weights, dirs };
   const gx = g.nx + 1, gy = g.ny + 1;
   const pin = s.type === 'pin' ? fitPinAxis(m, s.triangles) : null;
+  // pin: the whole wall is held radially; axially only one ring of nodes in the middle of the wall, so that the
+  // wall is not clamped along the axis (that gave a mesh-dependent peak at the hole edges)
+  const rel = (gn: number): Vec3 => {
+    const i = gn % gx, j = Math.floor(gn / gx) % gy, k = Math.floor(gn / (gx * gy));
+    return [g.origin[0] + i * g.h - pin!.center[0], g.origin[1] + j * g.h - pin!.center[1], g.origin[2] + k * g.h - pin!.center[2]];
+  };
+  let mid = 0;
+  if (pin) {
+    let lo = Infinity, hi = -Infinity;
+    for (const gn of normals.keys()) {
+      const r = rel(gn);
+      const ra = r[0] * pin.axis[0] + r[1] * pin.axis[1] + r[2] * pin.axis[2];
+      lo = Math.min(lo, ra); hi = Math.max(hi, ra);
+    }
+    mid = (lo + hi) / 2;
+    // snap to the nearest node layer so that the ring is not empty
+    let best = Infinity;
+    for (const gn of normals.keys()) {
+      const r = rel(gn);
+      const ra = r[0] * pin.axis[0] + r[1] * pin.axis[1] + r[2] * pin.axis[2];
+      if (Math.abs(ra - mid) < Math.abs(best - mid)) best = ra;
+    }
+    mid = best;
+  }
   for (const [gn, nn] of normals) {
     if (pin) {
-      const i = gn % gx, j = Math.floor(gn / gx) % gy, k = Math.floor(gn / (gx * gy));
-      const r = [g.origin[0] + i * g.h - pin.center[0], g.origin[1] + j * g.h - pin.center[1], g.origin[2] + k * g.h - pin.center[2]];
+      const r = rel(gn);
       const ra = r[0] * pin.axis[0] + r[1] * pin.axis[1] + r[2] * pin.axis[2];
       const rad: Vec3 = [r[0] - ra * pin.axis[0], r[1] - ra * pin.axis[1], r[2] - ra * pin.axis[2]];
       const l = Math.hypot(...rad);
-      const list: Vec3[] = [pin.axis];
+      const list: Vec3[] = [];
+      if (Math.abs(ra - mid) <= 0.5 * g.h) list.push(pin.axis);
       if (l > 1e-9) list.push([rad[0] / l, rad[1] / l, rad[2] / l]);
-      dirs.set(gn, list);
+      if (list.length) dirs.set(gn, list);
     } else {
       const l = Math.hypot(...nn);
       if (l > 1e-12) dirs.set(gn, [[nn[0] / l, nn[1] / l, nn[2] / l]]);
