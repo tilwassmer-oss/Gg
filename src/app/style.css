@@ -494,3 +494,15 @@ table.mat tr.sel td { background: var(--accent-soft, rgba(13, 148, 136, 0.08)); 
 .save-item svg { color: var(--accent); margin-top: 2px; }
 .save-item span { display: flex; flex-direction: column; gap: 1px; }
 .save-item small { color: var(--muted); font-size: 0.78rem; line-height: 1.3; }
+/* brush / lasso selection (D5.2) */
+.select-bar { display: flex; flex-direction: column; gap: 6px; margin: 2px 0 8px; }
+.select-bar .sel-modes { box-shadow: none; background: var(--line); align-self: flex-start; }
+.select-bar .sel-modes button { display: inline-flex; align-items: center; gap: 4px; }
+.select-bar .row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.select-bar label.num input { width: 56px; margin: 0 4px; }
+.select-bar button.small { display: inline-flex; align-items: center; gap: 4px; }
+.select-bar button.small.on { background: #fee2e2; border-color: #dc2626; color: #b91c1c; }
+.select-bar .sel-count { flex: 1; }
+.select-bar button.icon:disabled { opacity: 0.35; cursor: default; }
+.select-bar .sel-apply { align-self: stretch; display: flex; justify-content: center; }
+.select-bar .sel-apply:disabled { opacity: 0.5; }

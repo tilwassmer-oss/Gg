@@ -1,6 +1,7 @@
 import * as THREE from 'three';
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
 import type { TriMesh, Vec3 } from '../core/mesh';
+import { insidePolygon } from '../app/selection';
 
 export interface Marking {
   color: string;
@@ -138,6 +139,18 @@ export class Viewer {
   /** probe picking on the result surface */
   onResultPick: ((verts: [number, number, number], bary: [number, number, number], point: Vec3) => void) | null = null;
   resultPickEnabled = false;
+  /** brush / lasso selection (D5.2); 'off' = normal clicking */
+  private selectMode: 'off' | 'brush' | 'lasso' = 'off';
+  /** brush radius, mm */
+  brushRadius = 5;
+  /** remove instead of add (touch has no Alt key) */
+  eraser = false;
+  onBrush: ((tri: number, point: Vec3, remove: boolean, phase: 'start' | 'move' | 'end') => void) | null = null;
+  onLasso: ((tris: number[], remove: boolean) => void) | null = null;
+  private stroke: { kind: 'brush' | 'lasso'; pointer: number; remove: boolean; poly: number[]; pending: PointerEvent | null; raf: number } | null = null;
+  private overlay2d: HTMLCanvasElement;
+  private idScene: THREE.Scene | null = null;
+  private idTarget: THREE.WebGLRenderTarget | null = null;
   private probes = new THREE.Group();
   private env: THREE.Group = new THREE.Group();
   private bed: THREE.Group = new THREE.Group();
@@ -164,8 +177,20 @@ export class Viewer {
     this.scene.add(this.env);
     this.scene.add(this.bed);
 
+    this.overlay2d = document.createElement('canvas');
+    this.overlay2d.className = 'select-overlay';
+    this.overlay2d.style.cssText = 'position:absolute;left:0;top:0;width:100%;height:100%;pointer-events:none';
+    container.appendChild(this.overlay2d);
+
     let down: { x: number; y: number } | null = null;
     const el = this.renderer.domElement;
+    // brush / lasso: registered in the capture phase so that the orbit controls are switched off before they see
+    // the event; a brush stroke that does not start on the model still turns the view
+    el.addEventListener('pointerdown', (e) => this.strokeStart(e), { capture: true });
+    el.addEventListener('pointermove', (e) => this.strokeMove(e));
+    el.addEventListener('pointerup', (e) => this.strokeEnd(e, false));
+    el.addEventListener('pointercancel', (e) => this.strokeEnd(e, true));
+    el.addEventListener('pointerleave', () => { if (!this.stroke) this.drawOverlay(null); });
     el.addEventListener('pointerdown', (e) => (down = { x: e.clientX, y: e.clientY }));
     el.addEventListener('pointerup', (e) => {
       if (!down) return;
@@ -176,6 +201,10 @@ export class Viewer {
     // hover cursor: one raycast per 60 ms at most (the last pointer position counts)
     el.addEventListener('pointermove', (e) => {
       this.lastMove = e;
+      if (this.selectMode !== 'off') {
+        if (!this.stroke) this.hoverBrush(e);
+        return;
+      }
       if (this.hoverTimer || !(this.pickEnabled || this.resultPickEnabled)) {
         if (!this.pickEnabled && !this.resultPickEnabled) el.style.cursor = 'grab';
         return;
@@ -217,6 +246,9 @@ export class Viewer {
     this.disposed = true;
     if (this.hoverTimer) clearTimeout(this.hoverTimer);
     this.ro.disconnect();
+    this.idTarget?.dispose();
+    if (this.idScene) disposeTree(this.idScene);
+    this.overlay2d.remove();
     this.controls.dispose();
     disposeTree(this.scene);
     this.scene.clear();
@@ -230,6 +262,215 @@ export class Viewer {
     this.camera.aspect = w / h;
     this.camera.updateProjectionMatrix();
     this.dirty = true;
+  }
+
+  /** Switch between normal clicking and brush / lasso selection. */
+  setSelectMode(mode: 'off' | 'brush' | 'lasso'): void {
+    if (mode === this.selectMode) return;
+    this.selectMode = mode;
+    this.stroke = null;
+    this.controls.enabled = true;
+    // with a selection tool the left button selects; the right button turns the view, the middle one pans
+    this.controls.mouseButtons = mode === 'off'
+      ? { LEFT: THREE.MOUSE.ROTATE, MIDDLE: THREE.MOUSE.DOLLY, RIGHT: THREE.MOUSE.PAN }
+      : { LEFT: THREE.MOUSE.ROTATE, MIDDLE: THREE.MOUSE.PAN, RIGHT: THREE.MOUSE.ROTATE };
+    this.renderer.domElement.style.cursor = mode === 'off' ? 'grab' : 'crosshair';
+    this.drawOverlay(null);
+  }
+
+  private local(e: { clientX: number; clientY: number }): [number, number] {
+    const r = this.renderer.domElement.getBoundingClientRect();
+    return [e.clientX - r.left, e.clientY - r.top];
+  }
+
+  private strokeStart(e: PointerEvent) {
+    if (this.selectMode === 'off' || !this.object || this.stroke) return;
+    if (e.pointerType === 'mouse' && e.button !== 0) return;
+    if (!e.isPrimary) return;
+    const remove = e.altKey || this.eraser;
+    if (this.selectMode === 'brush') {
+      const hit = this.pickHit(e);
+      if (!hit) return;
+      this.onBrush?.(hit.tri, hit.point, remove, 'start');
+      this.drawBrush(hit.point, e);
+    }
+    this.controls.enabled = false;
+    this.stroke = { kind: this.selectMode, pointer: e.pointerId, remove, poly: [...this.local(e)], pending: null, raf: 0 };
+    this.renderer.domElement.setPointerCapture?.(e.pointerId);
+    e.preventDefault();
+  }
+
+  private strokeMove(e: PointerEvent) {
+    const st = this.stroke;
+    if (!st || e.pointerId !== st.pointer) return;
+    if (st.kind === 'lasso') {
+      const [x, y] = this.local(e);
+      const n = st.poly.length;
+      if (Math.hypot(x - st.poly[n - 2], y - st.poly[n - 1]) >= 3) st.poly.push(x, y);
+      this.drawOverlay(st.poly);
+      return;
+    }
+    // brush: at most one region per frame (the last pointer position counts)
+    st.pending = e;
+    if (st.raf) return;
+    st.raf = requestAnimationFrame(() => {
+      st.raf = 0;
+      const ev = st.pending;
+      st.pending = null;
+      if (!ev || this.stroke !== st) return;
+      const hit = this.pickHit(ev);
+      if (hit) {
+        this.onBrush?.(hit.tri, hit.point, st.remove, 'move');
+        this.drawBrush(hit.point, ev);
+      } else this.drawOverlay(null);
+    });
+  }
+
+  private strokeEnd(e: PointerEvent, cancel: boolean) {
+    const st = this.stroke;
+    if (!st || e.pointerId !== st.pointer) return;
+    this.stroke = null;
+    if (st.raf) cancelAnimationFrame(st.raf);
+    this.controls.enabled = true;
+    this.renderer.domElement.releasePointerCapture?.(e.pointerId);
+    if (st.kind === 'brush') {
+      if (!cancel && st.pending) {
+        const hit = this.pickHit(st.pending);
+        if (hit) this.onBrush?.(hit.tri, hit.point, st.remove, 'move');
+      }
+      this.onBrush?.(-1, [0, 0, 0], st.remove, 'end');
+      this.hoverBrush(e);
+      return;
+    }
+    this.drawOverlay(null);
+    if (!cancel && st.poly.length >= 6) this.onLasso?.(this.lassoTriangles(st.poly), st.remove);
+  }
+
+  /** Brush outline at the surface point under the pointer. */
+  private hoverBrush(e: PointerEvent) {
+    if (this.selectMode !== 'brush') return this.drawOverlay(null);
+    const hit = this.pickHit(e);
+    if (hit) this.drawBrush(hit.point, e);
+    else this.drawOverlay(null);
+  }
+
+  private drawBrush(p: Vec3, e: { clientX: number; clientY: number }) {
+    // screen radius: project a point one brush radius away, perpendicular to the view
+    this.camera.updateMatrixWorld();
+    const c = new THREE.Vector3(...p);
+    const right = new THREE.Vector3().setFromMatrixColumn(this.camera.matrixWorld, 0).normalize();
+    const a = c.clone().project(this.camera), b = c.clone().addScaledVector(right, this.brushRadius).project(this.camera);
+    const w = this.renderer.domElement.clientWidth;
+    const r = Math.max(2, (Math.abs(b.x - a.x) / 2) * w);
+    const [x, y] = this.local(e);
+    this.drawOverlay(null, { x, y, r });
+  }
+
+  private drawOverlay(poly: number[] | null, circle?: { x: number; y: number; r: number }) {
+    const cv = this.overlay2d, el = this.renderer.domElement;
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const w = el.clientWidth, h = el.clientHeight;
+    if (cv.width !== Math.round(w * dpr) || cv.height !== Math.round(h * dpr)) {
+      cv.width = Math.round(w * dpr);
+      cv.height = Math.round(h * dpr);
+    }
+    const g = cv.getContext('2d');
+    if (!g) return;
+    g.setTransform(dpr, 0, 0, dpr, 0, 0);
+    g.clearRect(0, 0, w, h);
+    const remove = this.stroke?.remove ?? this.eraser;
+    const color = remove ? '#dc2626' : '#f59f00';
+    if (circle) {
+      g.beginPath();
+      g.arc(circle.x, circle.y, circle.r, 0, Math.PI * 2);
+      g.fillStyle = remove ? 'rgba(220,38,38,0.12)' : 'rgba(245,159,0,0.15)';
+      g.fill();
+      g.lineWidth = 2;
+      g.strokeStyle = 'rgba(255,255,255,0.9)';
+      g.stroke();
+      g.lineWidth = 1.5;
+      g.strokeStyle = color;
+      g.stroke();
+    }
+    if (poly && poly.length >= 4) {
+      g.beginPath();
+      g.moveTo(poly[0], poly[1]);
+      for (let i = 2; i < poly.length; i += 2) g.lineTo(poly[i], poly[i + 1]);
+      g.closePath();
+      g.fillStyle = remove ? 'rgba(220,38,38,0.08)' : 'rgba(245,159,0,0.1)';
+      g.fill();
+      g.setLineDash([6, 4]);
+      g.lineWidth = 1.5;
+      g.strokeStyle = color;
+      g.stroke();
+      g.setLineDash([]);
+    }
+  }
+
+  /**
+   * Triangles visible inside the lasso polygon (canvas pixels). The model is drawn once more with the triangle
+   * index as colour, so only what is actually seen (not hidden behind the front) is selected.
+   */
+  private lassoTriangles(poly: number[]): number[] {
+    if (!this.object) return [];
+    const el = this.renderer.domElement;
+    const w = Math.max(1, el.clientWidth), h = Math.max(1, el.clientHeight);
+    let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
+    for (let i = 0; i < poly.length; i += 2) {
+      x0 = Math.min(x0, poly[i]); x1 = Math.max(x1, poly[i]);
+      y0 = Math.min(y0, poly[i + 1]); y1 = Math.max(y1, poly[i + 1]);
+    }
+    x0 = Math.max(0, Math.floor(x0)); y0 = Math.max(0, Math.floor(y0));
+    x1 = Math.min(w - 1, Math.ceil(x1)); y1 = Math.min(h - 1, Math.ceil(y1));
+    if (x1 < x0 || y1 < y0) return [];
+    if (!this.idScene) {
+      const src = this.object.geometry;
+      const n = src.getAttribute('position').count;
+      const id = new Uint8Array(n * 3);
+      for (let v = 0; v < n; v++) {
+        const t = Math.floor(v / 3) + 1;
+        id[v * 3] = t & 255; id[v * 3 + 1] = (t >> 8) & 255; id[v * 3 + 2] = (t >> 16) & 255;
+      }
+      const g = new THREE.BufferGeometry();
+      // own attribute object on the same array: disposing the pick scene must not free the model's GL buffer
+      g.setAttribute('position', new THREE.BufferAttribute((src.getAttribute('position') as THREE.BufferAttribute).array, 3));
+      g.setAttribute('tid', new THREE.BufferAttribute(id, 3, true));
+      const mat = new THREE.ShaderMaterial({
+        vertexShader: 'attribute vec3 tid; varying vec3 vId; void main() { vId = tid; gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0); }',
+        fragmentShader: 'varying vec3 vId; void main() { gl_FragColor = vec4(vId, 1.0); }',
+      });
+      this.idScene = new THREE.Scene();
+      this.idScene.add(new THREE.Mesh(g, mat));
+    }
+    if (!this.idTarget || this.idTarget.width !== w || this.idTarget.height !== h) {
+      this.idTarget?.dispose();
+      this.idTarget = new THREE.WebGLRenderTarget(w, h, { depthBuffer: true });
+    }
+    const prevColor = new THREE.Color();
+    this.renderer.getClearColor(prevColor);
+    const prevAlpha = this.renderer.getClearAlpha();
+    this.renderer.setRenderTarget(this.idTarget);
+    this.renderer.setClearColor(0x000000, 0);
+    this.renderer.clear();
+    this.renderer.render(this.idScene, this.camera);
+    const bw = x1 - x0 + 1, bh = y1 - y0 + 1;
+    const buf = new Uint8Array(bw * bh * 4);
+    // render targets start at the bottom left
+    this.renderer.readRenderTargetPixels(this.idTarget, x0, h - 1 - y1, bw, bh, buf);
+    this.renderer.setRenderTarget(null);
+    this.renderer.setClearColor(prevColor, prevAlpha);
+    this.dirty = true;
+    const found = new Set<number>();
+    for (let j = 0; j < bh; j++) {
+      const y = y1 - j + 0.5;
+      for (let i = 0; i < bw; i++) {
+        const k = (j * bw + i) * 4;
+        const t = buf[k] | (buf[k + 1] << 8) | (buf[k + 2] << 16);
+        if (t === 0 || found.has(t - 1)) continue;
+        if (insidePolygon(x0 + i + 0.5, y, poly)) found.add(t - 1);
+      }
+    }
+    return [...found];
   }
 
   private pickHit(e: PointerEvent | MouseEvent): { tri: number; point: Vec3 } | null {
@@ -257,6 +498,7 @@ export class Viewer {
   }
 
   private handleClick(e: PointerEvent) {
+    if (this.selectMode !== 'off' && !this.resultPickEnabled) return;
     if (this.resultPickEnabled && this.onResultPick) {
       const hit = this.resultHit(e);
       if (!hit || !hit.face) return;
@@ -357,6 +599,8 @@ export class Viewer {
       this.edges = null;
     }
     this.mesh = m;
+    if (this.idScene) disposeTree(this.idScene);
+    this.idScene = null;
     this.setResult(null);
     this.markings = [];
     this.clearOverlay();

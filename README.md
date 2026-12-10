@@ -21,6 +21,14 @@ und wo es zuerst versagt. Läuft komplett im Browser – keine Installation, kei
    ein Bolzen auf einer ebenen Fläche wird abgelehnt). Im 3D-Fenster zeigen Symbole die Art: schraffiertes
    Quadrat = fest, Platte mit Rollen = gleitend, gestrichelte Achse = Bolzen.
 4. **Last**: auf eine *Fläche* oder einen *Punkt* (Advanced zusätzlich: *Kreis* mit wählbarem Durchmesser).
+   **Auswahl** für *Fest*, *Gleitend* und Flächenlasten: *Klick* (ganze Fläche bis zur Winkel-Toleranz),
+   *Pinsel* (Durchmesser in mm, malt zusammenhängend auf der getroffenen Oberfläche) oder *Lasso*
+   (Schlinge im Bild; es zählen nur sichtbare Dreiecke – das Modell wird dafür einmal mit der
+   Dreiecksnummer als Farbe gezeichnet, verdeckte Rückseiten bleiben außen vor). Alt oder *Entfernen*
+   nimmt Bereiche heraus; jeder Strich ist ein Schritt für Rückgängig/Wiederholen (Strg+Z / Strg+Y,
+   bis 50 Schritte), Enter übernimmt, Esc leert. Mit Pinsel/Lasso dreht die rechte Maustaste die Ansicht
+   (ein Pinselstrich neben dem Modell dreht ebenfalls); auf dem Tablet zum Drehen wieder *Klick* wählen.
+   Code: `src/app/selection.ts`, Viewer `setSelectMode`.
 5. **Berechnen** (nach „Bearbeiten“: *Neu berechnen*; oben führt „Ergebnis ansehen“ zurück).
 
 Der **Ergebnis-Screen** spricht Laiensprache: „Hält – mit genug Reserve“ / „Hält – aber knapp“ /
@@ -136,6 +144,7 @@ npm run build      # statische Seite nach dist/
 npm run preview    # gebaute Seite lokal ansehen
 node e2e/smoke.mjs http://localhost:4173/ /tmp      # Browser-End-to-End-Test (Playwright)
 node e2e/advanced.mjs http://localhost:4173/ /tmp   # dto. für den Advanced-Modus
+node e2e/select.mjs http://localhost:4173/ /tmp     # Pinsel/Lasso, Rückgängig, Übernehmen
 ```
 
 Deployment: GitHub Actions (`.github/workflows/ci.yml`) testet jeden Push und veröffentlicht den

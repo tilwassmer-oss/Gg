@@ -1,7 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'preact/hooks';
 import type { AnalysisInput, Mode } from '../core/analysis';
 import { MODE_TARGET } from '../core/analysis';
-import { pointTriangleDist2 } from '../core/bc';
 import { contactTriangles } from '../core/contact';
 import type { Limits } from '../core/evaluate';
 import type { PrintStructure } from '../core/fill';
@@ -22,6 +21,7 @@ import { matDesc, matName } from './materialText';
 import { analysisPrint, DEFAULT_FILL, layerDirection, legacyFillEnabled, presetOf, PRINT_PRESETS, samePrint, type PrintPreset } from './printSetup';
 import { Info } from './Info';
 import { regionCentroidNormal, SUPPORT_COLORS, supportGlyph } from './glyphs';
+import { combine, commit, discRegion, emptyHistory, fillHoles, meshEps, redo, undo, type SelectMode, type SelHistory } from './selection';
 import { Icon, StepIcon, type IconName } from './icons';
 import { decodeProject, download, encodeProject, isProjectFile, PROJECT_EXT, ProjectError, type ProjectData } from './project';
 import { accuracyNote, describeResult, initialView, ResultPanel, ViewBar, type BandView, type ForceUnit, type SaveKind, type ViewState } from './ResultScreen';
@@ -41,6 +41,8 @@ const DIR_VEC: Record<Exclude<DirKey, 'normal' | 'custom'>, Vec3> = {
 };
 const LOAD_KINDS: LoadKind[] = ['force', 'remote', 'bearing', 'torque'];
 const LOAD_COLORS = ['#ea7317', '#d9480f', '#f59f00', '#c2255c'];
+/** brush / lasso draft before it becomes a support or load */
+const DRAFT_COLOR = '#facc15';
 export { SUPPORT_COLORS };
 const SUPPORT_ICON: Record<SupportType, IconName> = { fixed: 'fixed', slide: 'slide', pin: 'pin' };
 const SUPPORT_TYPES: SupportType[] = ['fixed', 'slide', 'pin'];
@@ -184,32 +186,6 @@ function dirVector(m: TriMesh, ld: LoadRegion): Vec3 {
   return DIR_VEC[ld.dir];
 }
 
-/** Triangles connected to `seed` that come within `r` of `center` (at least the seed). */
-function discRegion(m: TriMesh, adj: Int32Array, seed: number, center: Vec3, r: number): number[] {
-  const p = m.positions, ix = m.indices;
-  const a: Vec3 = [0, 0, 0], b: Vec3 = [0, 0, 0], c: Vec3 = [0, 0, 0];
-  const bb = meshBBox(m);
-  const eps = 1e-4 * Math.max(...[0, 1, 2].map((d) => bb.max[d] - bb.min[d]));
-  const near = (t: number) => {
-    for (let d = 0; d < 3; d++) { a[d] = p[ix[t * 3] * 3 + d]; b[d] = p[ix[t * 3 + 1] * 3 + d]; c[d] = p[ix[t * 3 + 2] * 3 + d]; }
-    return pointTriangleDist2(center[0], center[1], center[2], a, b, c) <= (r + eps) ** 2;
-  };
-  const seen = new Set([seed]);
-  const out: number[] = [];
-  const stack = [seed];
-  while (stack.length) {
-    const t = stack.pop()!;
-    out.push(t);
-    for (let e = 0; e < 3; e++) {
-      const o = adj[t * 3 + e];
-      if (o < 0 || seen.has(o)) continue;
-      seen.add(o);
-      if (near(o)) stack.push(o);
-    }
-  }
-  return out;
-}
-
 function useLang() {
   const [, force] = useState(0);
   useEffect(() => onLangChange(() => force((x) => x + 1)), []);
@@ -315,6 +291,16 @@ export function App() {
   const [tool, setTool] = useState<Tool>('fixed');
   const [tolerance, setTolerance] = useState(15);
   const [circleD, setCircleD] = useState(10);
+  // brush / lasso selection draft (D5.2)
+  const [selMode, setSelMode] = useState<SelectMode>('click');
+  const [brushD, setBrushD] = useState(6);
+  const [eraser, setEraser] = useState(false);
+  const [sel, setSel] = useState<SelHistory>(emptyHistory);
+  /** selection while a brush stroke is in progress (committed as one undo step when the stroke ends) */
+  const [liveSel, setLiveSel] = useState<number[] | null>(null);
+  const strokeSet = useRef<Set<number> | null>(null);
+  const selRef = useRef(sel);
+  selRef.current = sel;
   const [supports, setSupports] = useState<Support[]>([]);
   const [loads, setLoads] = useState<LoadRegion[]>([]);
   const [caseNames, setCaseNames] = useState<string[]>(['1']);
@@ -366,6 +352,9 @@ export function App() {
   const scaled = useMemo(() => (s && lambda ? { ...s.res, data: scaleResult(s.res.data, lambda) } : null), [s, lambda]);
   const result = sameSetup ? (s!.loads === loads ? s!.res : scaled) : null;
   const showResult = screen === 'result' && !!result;
+  const areaTool = tool === 'fixed' || tool === 'slide' || tool === 'face';
+  const areaSelect = selMode !== 'click' && areaTool && !!model && !running && !showResult && !assigning;
+  const draftTris = liveSel ?? sel.present;
 
   // viewer lifecycle
   useEffect(() => {
@@ -527,12 +516,13 @@ export function App() {
       [
         ...supports.map((f) => ({ color: SUPPORT_COLORS[f.type], triangles: f.triangles })),
         ...loads.filter((l) => l.shape === 'face').map((l) => ({ color: LOAD_COLORS[loads.indexOf(l) % LOAD_COLORS.length], triangles: l.triangles })),
+        ...(areaSelect && draftTris.length ? [{ color: DRAFT_COLOR, triangles: draftTris }] : []),
       ],
       // in the result, supports and load arrows share one switch
       showResult && !view.showBC ? [] : arrows,
       showResult && !view.showBC ? [] : supports.map((sp) => supportGlyph(model.mesh, sp, size)),
     );
-  }, [model, supports, loads, showResult, assigning, size, view.showBC]);
+  }, [model, supports, loads, showResult, assigning, size, view.showBC, areaSelect, draftTris]);
 
   // result display: colours only when the field, the scale or the scenario changes; section, deformation and probes
   // separately (moving the section slider does not recolour the whole surface)
@@ -573,6 +563,75 @@ export function App() {
     if (!v || !model || assigning) return;
     v.setProbes(surface ? probes.map((p, i) => ({ pos: p.pos, label: String(i + 1) })) : []);
   }, [surface, probes, model, assigning]);
+
+  // brush / lasso selection
+  const eps = useMemo(() => (model ? meshEps(model.mesh) : 0), [model]);
+  useEffect(() => {
+    setSel(emptyHistory());
+    setLiveSel(null);
+  }, [model]);
+  useEffect(() => {
+    const v = viewer.current;
+    if (!v) return;
+    v.setSelectMode(areaSelect ? (selMode as 'brush' | 'lasso') : 'off');
+    v.brushRadius = brushD / 2;
+    v.eraser = eraser;
+    v.onBrush = (tri, point, remove, phase) => {
+      if (!model) return;
+      if (phase === 'end') {
+        const done = strokeSet.current;
+        strokeSet.current = null;
+        setLiveSel(null);
+        if (done) setSel((h) => commit(h, done));
+        return;
+      }
+      if (phase === 'start' || !strokeSet.current) strokeSet.current = new Set(selRef.current.present);
+      const set = strokeSet.current;
+      for (const t of discRegion(model.mesh, model.adj, tri, point, brushD / 2, eps)) {
+        if (remove) set.delete(t);
+        else set.add(t);
+      }
+      setLiveSel([...set]);
+    };
+    v.onLasso = (tris, remove) => {
+      if (!model) return;
+      setSel((h) => commit(h, combine(h.present, fillHoles(tris, model.adj), remove)));
+    };
+  }, [areaSelect, selMode, brushD, eraser, model, eps]);
+
+  function applyDraft() {
+    const tris = sel.present;
+    if (!model || !tris.length) return;
+    if (tool === 'face') {
+      // no seed: a painted region is kept as drawn when the load kind changes
+      setLoads([...loads, {
+        id: nextId++, triangles: tris, shape: 'face', radius: 0, kind: 'force', kg: 1, dir: 'down', vec: [0, 0, -1],
+        point: null, torqueNm: 1, case: 0,
+      }]);
+    } else if (tool === 'fixed' || tool === 'slide') {
+      setSupports([...supports, { id: nextId++, type: tool, triangles: tris, axes: ALL_AXES }]);
+    } else return;
+    setSel(emptyHistory());
+  }
+
+  // keyboard: undo / redo, Enter applies, Esc clears
+  useEffect(() => {
+    if (!areaSelect) return;
+    const onKey = (e: KeyboardEvent) => {
+      const el = e.target as HTMLElement | null;
+      if (el && (el.tagName === 'INPUT' || el.tagName === 'SELECT' || el.tagName === 'TEXTAREA')) return;
+      const mod = e.ctrlKey || e.metaKey;
+      const k = e.key.toLowerCase();
+      if (mod && k === 'z' && !e.shiftKey) setSel(undo);
+      else if (mod && (k === 'y' || (k === 'z' && e.shiftKey))) setSel(redo);
+      else if (k === 'enter' && !mod) applyDraft();
+      else if (k === 'escape') setSel((h) => commit(h, []));
+      else return;
+      e.preventDefault();
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  });
 
   // picking
   useEffect(() => {
@@ -1068,6 +1127,50 @@ export function App() {
     );
   };
 
+  const selectBar = (section: 'support' | 'load') => {
+    const show = !!model && (section === 'support' ? tool === 'fixed' || tool === 'slide' : tool === 'face');
+    if (!show) return null;
+    const n = draftTris.length;
+    return (
+      <div class="select-bar">
+        <div class="row">
+          <div class="seg sel-modes" role="group" aria-label={t('sel.mode')}>
+            {(['click', 'brush', 'lasso'] as SelectMode[]).map((m) => (
+              <button class={selMode === m ? 'on' : ''} aria-pressed={selMode === m} onClick={() => setSelMode(m)}>
+                <Icon name={m === 'click' ? 'pick' : m} size={15} />{t(`sel.${m}` as Key)}
+              </button>
+            ))}
+          </div>
+          <Info text={help('sel.help', !advanced)} align="right" />
+        </div>
+        {selMode !== 'click' && (
+          <>
+            <div class="row sel-opts">
+              {selMode === 'brush' && (
+                <label class="num">{t('sel.diameter')}
+                  <input type="number" min={0.5} step={1} value={brushD}
+                    onInput={(e) => { const v = parseFloat((e.target as HTMLInputElement).value); if (v > 0) setBrushD(v); }} /> mm
+                </label>
+              )}
+              <button class={`small ${eraser ? 'on' : ''}`} aria-pressed={eraser} onClick={() => setEraser(!eraser)}>
+                <Icon name="eraser" size={15} />{t('sel.erase')}
+              </button>
+            </div>
+            <div class="row sel-actions">
+              <span class="muted small sel-count">{n ? t('sel.count', { n }) : t(selMode === 'brush' ? 'sel.hintBrush' : 'sel.hintLasso')}</span>
+              <button class="icon" title={t('sel.undo')} aria-label={t('sel.undo')} disabled={!sel.past.length} onClick={() => setSel(undo)}><Icon name="undo" size={16} /></button>
+              <button class="icon" title={t('sel.redo')} aria-label={t('sel.redo')} disabled={!sel.future.length} onClick={() => setSel(redo)}><Icon name="redo" size={16} /></button>
+              <button class="icon" title={t('sel.clear')} aria-label={t('sel.clear')} disabled={!n} onClick={() => setSel((h) => commit(h, []))}><Icon name="close" size={16} /></button>
+            </div>
+            <button class="primary small sel-apply" disabled={!n} onClick={applyDraft}>
+              {section === 'load' ? t('sel.applyLoad') : t('sel.applySupport', { type: t(`support.${tool}` as Key) })}
+            </button>
+          </>
+        )}
+      </div>
+    );
+  };
+
   const toleranceSlider = advanced && (
     <label class="slider">
       {t('bc.tolerance', { deg: tolerance })} <Info text={help('bc.toleranceHelp', !advanced)} />
@@ -1250,7 +1353,8 @@ export function App() {
           {SUPPORT_TYPES.map((ty) => toolBtn(ty, t(`support.${ty}` as Key), `sup-${ty}`, SUPPORT_ICON[ty]))}
           <Info text={help('support.help', !advanced)} align="right" />
         </div>
-        {toleranceSlider}
+        {selectBar('support')}
+        {selMode === 'click' || !areaTool ? toleranceSlider : null}
         {pickError?.at === 'support' && <p class="error" role="alert">{pickError.msg}</p>}
         {contacts.filter((c) => !usedTris(c.tris)).map((c) => (
           <div class="suggest" key={c.body.id}>
@@ -1307,7 +1411,8 @@ export function App() {
             mm
           </label>
         )}
-        {toleranceSlider}
+        {selectBar('load')}
+        {selMode === 'click' || !areaTool ? toleranceSlider : null}
         {pickError?.at === 'load' && <p class="error" role="alert">{pickError.msg}</p>}
         {contacts.filter((c) => !usedTris(c.tris)).map((c) => (
           <div class="suggest" key={c.body.id}>
@@ -1436,7 +1541,7 @@ export function App() {
           {assigning && <div class="probe-hint">{t('bodies.clickHint')}</div>}
           {model && grid > 0 && !assigning && <div class="grid-label">{t('view.grid', { mm: fmt(grid, grid < 1 ? 1 : 0) })}</div>}
           {!showResult && model && !assigning && tool !== 'none' && (
-            <div class="probe-hint">{t(`hint.${tool}` as Key)}</div>
+            <div class="probe-hint">{areaSelect ? t(selMode === 'brush' ? 'sel.tipBrush' : 'sel.tipLasso') : t(`hint.${tool}` as Key)}</div>
           )}
           {showResult && result && ev && (
             <ViewBar view={{ ...view, field }} onView={setView} ev={ev} limits={limits} advanced={advanced}
