@@ -47,7 +47,22 @@ function readStep(buffer: ArrayBuffer): Promise<Imported> {
   });
 }
 
-export async function importFile(file: File): Promise<Imported> {
+/** Y-up → Z-up (OBJ convention → BreakPoint's "down is −Z"): (x, y, z) → (x, −z, y), in place. */
+export function yUpToZUp(soup: Float32Array): Float32Array {
+  for (let i = 0; i < soup.length; i += 3) {
+    const y = soup[i + 1];
+    soup[i + 1] = -soup[i + 2];
+    soup[i + 2] = y;
+  }
+  return soup;
+}
+
+export interface ImportOptions {
+  /** OBJ only: the file uses Y as up axis. */
+  yUp?: boolean;
+}
+
+export async function importFile(file: File, opt: ImportOptions = {}): Promise<Imported> {
   const ext = file.name.toLowerCase().split('.').pop() ?? '';
   const buf = await file.arrayBuffer();
   switch (ext) {
@@ -56,8 +71,11 @@ export async function importFile(file: File): Promise<Imported> {
     case 'step':
     case 'stp':
       return readStep(buf);
-    case 'obj':
-      return soupFromObject(new OBJLoader().parse(new TextDecoder().decode(buf)));
+    case 'obj': {
+      const imp = soupFromObject(new OBJLoader().parse(new TextDecoder().decode(buf)));
+      if (opt.yUp) imp.parts.forEach((p) => yUpToZUp(p.soup));
+      return imp;
+    }
     case '3mf':
       return soupFromObject(new ThreeMFLoader().parse(buf));
     default:

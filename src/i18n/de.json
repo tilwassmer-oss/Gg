@@ -10,6 +10,8 @@
   "import.formats": "STL, STEP, OBJ, 3MF oder .breakpoint-Projekt · Einheit: mm",
   "import.loading": "Datei wird gelesen …",
   "import.error": "Datei konnte nicht gelesen werden: {msg}",
+  "import.yUp": "Oben ist Y (OBJ)",
+  "import.yUpHelp": "Viele Programme speichern OBJ mit Y nach oben. BreakPoint nimmt Z als oben, die Richtung „nach unten“ ist −Z. Häkchen setzen, wenn das Modell liegt statt steht; die Datei wird gedreht neu geladen und Halterungen/Lasten werden zurückgesetzt.",
   "import.example": "Beispiel laden (Wandwinkel)",
   "import.info": "{name}: {x} × {y} × {z} mm, {vol} cm³, {tris} Dreiecke",
   "warn.open": "Das Modell ist nicht geschlossen ({n} offene Kanten). Ergebnisse können falsch sein.",

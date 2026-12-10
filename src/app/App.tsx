@@ -288,6 +288,8 @@ export function App() {
   const [assigning, setAssigning] = useState(false);
   const [model, setModel] = useState<Model | null>(null);
   const [importing, setImporting] = useState(false);
+  const objFile = useRef<File | null>(null);
+  const [yUp, setYUp] = useState(false);
   const [importError, setImportError] = useState<string | null>(null);
   const [materials, setMaterials] = useState<Material[]>(loadMaterials);
   const [matId, setMatId] = useState<string>(() => loadMaterials()[0].id);
@@ -677,14 +679,15 @@ export function App() {
     }
   }
 
-  async function onFile(file: File | undefined) {
+  async function onFile(file: File | undefined, up = yUp) {
     if (!file) return;
+    objFile.current = /\.obj$/i.test(file.name) ? file : null;
     setImporting(true);
     setImportError(null);
     try {
       if (isProjectFile(file.name)) await openProject(file);
       else {
-        const imp = await importFile(file);
+        const imp = await importFile(file, { yUp: up });
         loadBodies(bodiesFromParts(imp.parts, file.name), file.name);
       }
     } catch (e) {
@@ -1042,6 +1045,14 @@ export function App() {
               {bodies.length > 1 && <button class="link" onClick={() => { setBodies(bodies); setAssigning(true); setModel(null); clearInputs(); }}>{t('bodies.reassign')}</button>}
               <button class="link with-ic" onClick={saveProject}><Icon name="save" size={16} />{t('project.save')}</button>
             </div>
+            {objFile.current && (
+              <label class="check">
+                <input type="checkbox" checked={yUp} disabled={importing}
+                  onChange={(e) => { const v = (e.target as HTMLInputElement).checked; setYUp(v); onFile(objFile.current ?? undefined, v); }} />
+                {t('import.yUp')}
+                <Info text={t('import.yUpHelp')} />
+              </label>
+            )}
             {model.boundaryEdges > 0 && <p class="warn">{t('warn.open', { n: model.boundaryEdges })}</p>}
             {info?.hint && (
               <div class="warn">
