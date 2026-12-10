@@ -1,6 +1,11 @@
 /**
  * Matrix-free voxel FEM: grid levels, multigrid V-cycle preconditioner and PCG solver.
  * All elements of a level are identical cubes, so a single 24x24 element matrix is used.
+ *
+ * Tried and dropped (review D1.2, Float32 V-cycle with Float64 outer CG): no speed-up – the unrolled element kernel
+ * is bound by arithmetic, not by memory traffic (bracket, 200k voxels: 18.4 s vs. 18.3 s, 54 vs. 48 iterations).
+ * Summing K·x in Float32 made it much worse (2191 iterations: the element contributions cancel for smooth x), and
+ * the flexible Polak–Ribière β needed about 60× more iterations than the classic one.
  */
 
 export interface Level {
