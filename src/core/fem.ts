@@ -546,3 +546,117 @@ export function solvePCG(levels: Level[], f: Float64Array, opts: SolveOptions = 
   }
   return { u, iterations: Math.min(it, maxIter), relResidual: rel, converged: rel < tol };
 }
+
+/** Solve the small dense SPD system A X = B (A k×k, B k×m, row-major) by Cholesky; null if A is not positive. */
+function smallCholSolve(A: Float64Array, B: Float64Array, k: number, m: number): Float64Array | null {
+  const L = new Float64Array(k * k);
+  for (let i = 0; i < k; i++)
+    for (let j = 0; j <= i; j++) {
+      let s = A[i * k + j];
+      for (let p = 0; p < j; p++) s -= L[i * k + p] * L[j * k + p];
+      if (i === j) {
+        // relative pivot test: a nearly dependent search direction makes the block step meaningless
+        if (!(s > 1e-12 * Math.abs(A[i * k + i]))) return null;
+        L[i * k + i] = Math.sqrt(s);
+      } else L[i * k + j] = s / L[j * k + j];
+    }
+  const X = new Float64Array(k * m);
+  for (let c = 0; c < m; c++) {
+    for (let i = 0; i < k; i++) {
+      let s = B[i * m + c];
+      for (let p = 0; p < i; p++) s -= L[i * k + p] * X[p * m + c];
+      X[i * m + c] = s / L[i * k + i];
+    }
+    for (let i = k - 1; i >= 0; i--) {
+      let s = X[i * m + c];
+      for (let p = i + 1; p < k; p++) s -= L[p * k + i] * X[p * m + c];
+      X[i * m + c] = s / L[i * k + i];
+    }
+  }
+  return X;
+}
+
+/**
+ * Block PCG (O'Leary) for several right-hand sides at once (review D1.4): all columns share one search space, so
+ * each column needs fewer iterations than alone. On breakdown (nearly dependent directions) the remaining
+ * residuals are finished one by one with solvePCG.
+ */
+export function solveBlockPCG(levels: Level[], F: Float64Array[], opts: SolveOptions = {}): SolveResult[] {
+  const k = F.length;
+  if (k === 1) return [solvePCG(levels, F[0], opts)];
+  const tol = opts.tol ?? 1e-8;
+  const maxIter = opts.maxIter ?? 2000;
+  const L = levels[0];
+  const n = L.nNodes * 3;
+  const work = makeWork(levels);
+  const dot = (a: Float64Array, b: Float64Array) => {
+    let s = 0;
+    for (let i = 0; i < n; i++) s += a[i] * b[i];
+    return s;
+  };
+  const X = F.map(() => new Float64Array(n));
+  const R = F.map((f) => {
+    const r = Float64Array.from(f);
+    for (let i = 0; i < n; i++) if (L.fixed[i]) r[i] = 0;
+    return r;
+  });
+  const bn = R.map((r) => Math.sqrt(dot(r, r)));
+  const rel: number[] = bn.map((b) => (b === 0 ? 0 : 1));
+  const Z = F.map(() => new Float64Array(n));
+  const P = F.map(() => new Float64Array(n));
+  const Q = F.map(() => new Float64Array(n));
+  const tmp = F.map(() => new Float64Array(n));
+  for (let j = 0; j < k; j++) {
+    vcycle(levels, work, 0, R[j], Z[j]);
+    P[j].set(Z[j]);
+  }
+  let it = 0;
+  let broke = false;
+  const PtQ = new Float64Array(k * k), PtR = new Float64Array(k * k), QtZ = new Float64Array(k * k);
+  for (it = 1; it <= maxIter; it++) {
+    for (let j = 0; j < k; j++) matvec(L, P[j], Q[j]);
+    for (let a = 0; a < k; a++)
+      for (let b = 0; b < k; b++) {
+        if (b >= a) PtQ[a * k + b] = PtQ[b * k + a] = dot(P[a], Q[b]);
+        PtR[a * k + b] = dot(P[a], R[b]);
+      }
+    const alpha = smallCholSolve(PtQ, PtR, k, k);
+    if (!alpha) { broke = true; break; }
+    for (let b = 0; b < k; b++) {
+      const x = X[b], r = R[b];
+      for (let a = 0; a < k; a++) {
+        const c = alpha[a * k + b];
+        if (c === 0) continue;
+        const p = P[a], q = Q[a];
+        for (let i = 0; i < n; i++) { x[i] += c * p[i]; r[i] -= c * q[i]; }
+      }
+      rel[b] = bn[b] === 0 ? 0 : Math.sqrt(dot(r, r)) / bn[b];
+    }
+    const worst = Math.max(...rel);
+    opts.onIteration?.(it, worst);
+    if (worst < tol) break;
+    for (let j = 0; j < k; j++) vcycle(levels, work, 0, R[j], Z[j]);
+    for (let a = 0; a < k; a++) for (let b = 0; b < k; b++) QtZ[a * k + b] = -dot(Q[a], Z[b]);
+    const beta = smallCholSolve(PtQ, QtZ, k, k)!;
+    for (let b = 0; b < k; b++) {
+      const t = tmp[b];
+      t.set(Z[b]);
+      for (let a = 0; a < k; a++) {
+        const c = beta[a * k + b];
+        if (c === 0) continue;
+        const p = P[a];
+        for (let i = 0; i < n; i++) t[i] += c * p[i];
+      }
+    }
+    for (let b = 0; b < k; b++) P[b].set(tmp[b]);
+  }
+  const iterations = Math.min(it, maxIter);
+  return X.map((x, j) => {
+    if (!broke || rel[j] < tol) return { u: x, iterations, relResidual: rel[j], converged: rel[j] < tol };
+    // finish this column alone: K d = r, x += d
+    const s = solvePCG(levels, R[j], { tol: tol / Math.max(rel[j], tol), maxIter, onIteration: opts.onIteration });
+    for (let i = 0; i < n; i++) x[i] += s.u[i];
+    const relNew = s.relResidual * rel[j];
+    return { u: x, iterations: iterations + s.iterations, relResidual: relNew, converged: relNew < tol };
+  });
+}

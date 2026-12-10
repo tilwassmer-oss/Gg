@@ -6,7 +6,7 @@ import { cellWeights, extrapolateToSurface, type PrintStructure } from './fill';
 import { gridNodeIndex, unmappedTriangles } from './bc';
 import { DEFAULT_LIMITS, type Limits, type Rating } from './evaluate';
 import { evaluateScenario, RESULT_VERSION, type CaseFields, type CaseInfo, type ResultData } from './whatif';
-import { buildHierarchy, buildLevel, elasticForce, setPenalty, solvePCG, type Level, type MatvecPool } from './fem';
+import { buildHierarchy, buildLevel, elasticForce, setPenalty, solveBlockPCG, solvePCG, type Level, type MatvecPool } from './fem';
 import { distributeLoad, loadIsActive, loadMagnitude, type LoadInput } from './loads';
 import { mapSupport, PENALTY_ALPHA, rigidRank, type SupportInput } from './supports';
 import { buildHex8, type Hex8 } from './hex8';
@@ -358,7 +358,7 @@ function normalize(d: Vec3): Vec3 {
   return [d[0] / l, d[1] / l, d[2] / l];
 }
 
-export function runAnalysis(inp: AnalysisInput, progress: ProgressFn = () => {}, opts: { pool?: MatvecPool } = {}): AnalysisResult {
+export function runAnalysis(inp: AnalysisInput, progress: ProgressFn = () => {}, opts: { pool?: MatvecPool; /** solve all right-hand sides together (default true) */ block?: boolean } = {}): AnalysisResult {
   const t0 = performance.now();
   const { mesh, material } = inp;
   const limits = inp.limits ?? DEFAULT_LIMITS;
@@ -538,18 +538,34 @@ export function runAnalysis(inp: AnalysisInput, progress: ProgressFn = () => {},
     if (!r.converged) warnings.push('notConverged');
     return r.u;
   };
-  const uCases: (Float64Array | null)[] = fCases.map((f, c) => {
+  const loaded = fCases.map((f, c) => {
     let any = false;
     for (let i = 0; i < nDof; i++) if (f[i] !== 0) { any = true; break; }
     caseInfo[c].hasLoad = any;
-    if (!any) return null;
-    const u = solve(f, 'solveLoad');
+    return any;
+  });
+  const rhs: Float64Array[] = [...fCases.filter((_, c) => loaded[c]), ...(fG ? [fG] : [])];
+  let sol: Float64Array[];
+  // review D1.4: one block PCG for all load cases and the self weight (shared search space, ~20–30 % faster)
+  if (opts.block !== false && rhs.length > 1) {
+    const rs = solveBlockPCG(levels, rhs, {
+      tol,
+      onIteration: (_it, rel) => progress('solveLoad', Math.min(1, Math.log(Math.max(rel, tol)) / logTol)),
+    });
+    iterations += Math.max(...rs.map((r) => r.iterations));
+    if (rs.some((r) => !r.converged)) warnings.push('notConverged');
+    sol = rs.map((r) => r.u);
+  } else sol = rhs.map((f, i) => solve(f, fG && i === rhs.length - 1 ? 'solveWeight' : 'solveLoad'));
+  let next = 0;
+  const uCases: (Float64Array | null)[] = fCases.map((f, c) => {
+    if (!loaded[c]) return null;
+    const u = sol[next++];
     let C = 0;
     for (let i = 0; i < nDof; i++) C += f[i] * u[i];
     caseInfo[c].compliance = C;
     return u;
   });
-  const uG = fG ? solve(fG, 'solveWeight') : null;
+  const uG = fG ? sol[next] : null;
   opts.pool?.release();
 
   // Force of the part on each support: fixed DOFs f − K_el u − S u, penalty supports S_s u
