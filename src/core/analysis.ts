@@ -10,8 +10,10 @@ import { buildHierarchy, buildLevel, elasticForce, setPenalty, solveBlockPCG, so
 import { distributeLoad, loadIsActive, loadMagnitude, type LoadInput } from './loads';
 import { mapSupport, PENALTY_ALPHA, rigidRank, type SupportInput } from './supports';
 import { buildHex8, type Hex8 } from './hex8';
+import { vonMises6 } from './tensor';
 import { densityToTonPerMm3, G_MM_S2, type Material } from './materials';
 import { cylinderFit, meshBBox, meshVolume, subdivideForDisplay, type TriMesh, type Vec3 } from './mesh';
+import { runSubmodel, sampleSubmodel } from './submodel';
 import { cellFractions, countSolid, voxelize, voxelSizeForTarget, type VoxelGrid } from './voxelize';
 
 export type Mode = 'fast' | 'accurate';
@@ -52,6 +54,11 @@ export interface AnalysisInput {
    * of it; cells of no listed body have `material`. Bodies are bonded where they touch.
    */
   parts?: AnalysisPart[];
+  /**
+   * Local refinement around the weak point (review D2.1): the region around the most utilised spot is solved again
+   * with a third of the voxel size (submodel, boundary values from the coarse solution).
+   */
+  refine?: boolean;
 }
 
 export interface AnalysisPart {
@@ -119,13 +126,13 @@ export interface FEData {
 }
 
 let hexCache: Hex8 | null = null;
-function hexFor(nu: number): Hex8 {
+export function hexFor(nu: number): Hex8 {
   if (!hexCache || hexCache.nu !== nu) hexCache = buildHex8(nu);
   return hexCache;
 }
 
 /** Keep only face-connected voxel components that touch a fixed node. */
-function filterComponents(g: VoxelGrid, fixedGridNodes: Iterable<number>): { occ: Uint8Array; removed: number; label: Int32Array } {
+export function filterComponents(g: VoxelGrid, fixedGridNodes: Iterable<number>): { occ: Uint8Array; removed: number; label: Int32Array } {
   const { nx, ny, nz } = g;
   const occ = g.occ;
   const label = new Int32Array(occ.length).fill(-1);
@@ -567,12 +574,13 @@ export function runAnalysis(inp: AnalysisInput, progress: ProgressFn = () => {},
   // Self weight (mass normalised to the exact mesh volume)
   const rho = densityToTonPerMm3(material.density);
   let fG: Float64Array | null = null;
+  const g = normalize(inp.gravity ?? [0, 0, -1]);
+  // mass distributed with the element mass weights and normalised to the material volume
+  // (components that are not held are dropped, their share of the mass with them)
+  let massPerWeight = 0;
   if (inp.selfWeight) {
     fG = new Float64Array(nDof);
-    const g = normalize(inp.gravity ?? [0, 0, -1]);
-    // mass distributed with the element mass weights and normalised to the material volume
-    // (components that are not held are dropped, their share of the mass with them)
-    const massPerWeight = (rho * solidVolume) / (massSum * (nSolid0 / Math.max(1, nKept))); // t
+    massPerWeight = (rho * solidVolume) / (massSum * (nSolid0 / Math.max(1, nKept))); // t
     for (let e = 0; e < L0.nEl; e++) {
       const dens = matInfo ? mats[matInfo.elMat[e]].density / material.density : 1;
       const fn = (massPerWeight * elMass[e] * dens * G_MM_S2) / 8; // N per node
@@ -729,7 +737,8 @@ export function runAnalysis(inp: AnalysisInput, progress: ProgressFn = () => {},
   const f32 = (a: Float64Array | null, len: number) => (a ? Float32Array.from(a) : new Float32Array(len));
   const nodeSG = f32(sG, L0.nNodes * 6), nodeUG = f32(uG, nDof);
   const nodeCases: CaseFields[] = uCases.map((uc, c) => ({ sL: f32(sCases[c], L0.nNodes * 6), uL: f32(uc, nDof) }));
-  const disp = subdivideForDisplay(mesh, Math.max(1.5 * h, 1e-9));
+  const dispSpacing = Math.max(1.5 * h, 1e-9);
+  const disp = subdivideForDisplay(mesh, dispSpacing);
   const sampled = sampleAtPoints(disp.positions, grid, L0, [
     { data: nodeSG, comps: 6 },
     { data: nodeUG, comps: 3 },
@@ -789,14 +798,78 @@ export function runAnalysis(inp: AnalysisInput, progress: ProgressFn = () => {},
     },
     reactions,
   };
+  if (inp.refine) refineWeakPoint();
   const ev = evaluateScenario(data, { material, limits, caseIndex: 0, factor: 1 });
   progress('post', 1);
+
+  /** review D2.1: submodel around the weak point of the envelope; its inner box replaces the coarse nodes there */
+  function refineWeakPoint() {
+    const coarse = evaluateScenario(data, { material, limits, caseIndex: 'envelope', factor: 1 });
+    if (!coarse.weakPoint) return;
+    const t1 = performance.now();
+    const blocked = [...supports.flatMap((sp) => sp.triangles), ...activeLoads.flatMap((ld) => ld.triangles)];
+    const loadedIdx = uCases.map((uc, c) => (uc ? c : -1)).filter((c) => c >= 0);
+    const fields: Float64Array[] = [...(uG ? [uG] : []), ...loadedIdx.map((c) => uCases[c]!)];
+    const bodyForce: (Vec3 | null)[] = [...(uG ? [[g[0] * G_MM_S2, g[1] * G_MM_S2, g[2] * G_MM_S2] as Vec3] : []), ...loadedIdx.map(() => null)];
+    const sm = runSubmodel({
+      mesh, grid, occ, L0, fields, bodyForce, massPerWeight, material, parts: parts.map((q) => ({ mesh: q.mesh, material: q.material })),
+      print: inp.print ?? null, centre: coarse.weakPoint, blocked, smoothPasses: passes, tol,
+    });
+    if ('skipped' in sm) {
+      data.base.refine = { skipped: sm.skipped };
+      return;
+    }
+    const nn = sm.L.nNodes;
+    // evaluation candidates: inner box, and not where the coarse model excludes (singular spots)
+    const cand = new Uint8Array(nn);
+    for (let q = 0; q < nn; q++) {
+      if (!sm.inner[q]) continue;
+      const i = Math.round((sm.coords[q * 3] - grid.origin[0]) / h), j = Math.round((sm.coords[q * 3 + 1] - grid.origin[1]) / h);
+      const k = Math.round((sm.coords[q * 3 + 2] - grid.origin[2]) / h);
+      cand[q] = excluded[i + gx * (j + gy * k)] ? 0 : 1;
+    }
+    const field = (r: number | null, comps: number, which: 's' | 'u') =>
+      r === null ? new Float32Array(nn * comps) : Float32Array.from(which === 's' ? sm.s[r] : sm.u[r]);
+    const gIdx = uG ? 0 : null;
+    const caseIdx = (c: number) => { const k = loadedIdx.indexOf(c); return k < 0 ? null : (uG ? 1 : 0) + k; };
+    const rn = {
+      pos: sm.coords, candidate: cand, sG: field(gIdx, 6, 's'), uG: field(gIdx, 3, 'u'),
+      cases: nodeCases.map((_, c) => ({ sL: field(caseIdx(c), 6, 's'), uL: field(caseIdx(c), 3, 'u') })),
+      ...(sm.part ? { part: sm.part } : {}),
+    };
+    // display points inside the box take the values of the submodel
+    const P = disp.positions;
+    const inside: number[] = [];
+    for (let v = 0; v < P.length / 3; v++)
+      if ([0, 1, 2].every((d) => P[v * 3 + d] >= sm.lo[d] && P[v * 3 + d] <= sm.hi[d])) inside.push(v);
+    if (inside.length) {
+      const pos = new Float32Array(inside.length * 3), nrm = new Float32Array(inside.length * 3);
+      const allN = vertexNormals(disp.positions, disp.indices);
+      inside.forEach((v, i) => { for (let d = 0; d < 3; d++) { pos[i * 3 + d] = P[v * 3 + d]; nrm[i * 3 + d] = allN[v * 3 + d]; } });
+      const src = [{ data: rn.sG, comps: 6 }, { data: rn.uG, comps: 3 }, ...rn.cases.flatMap((c) => [{ data: c.sL, comps: 6 }, { data: c.uL, comps: 3 }])];
+      const out = sampleSubmodel(sm, pos, nrm, src);
+      // the peak of a notch can be narrower than the spacing of the display points: each point shows the most
+      // loaded surface node of its own patch (facing the same way) where that one is higher than the interpolation
+      const pick = peakNodes(sm, pos, nrm, 0.6 * dispSpacing, rn, out);
+      const dst = [data.display.sG, data.display.uG, ...data.display.cases.flatMap((c) => [c.sL, c.uL])];
+      dst.forEach((arr, fi) => {
+        const comps = src[fi].comps;
+        inside.forEach((v, i) => {
+          const q = pick[i];
+          for (let c = 0; c < comps; c++) arr[v * comps + c] = q >= 0 ? src[fi].data[q * comps + c] : out[fi][i * comps + c];
+        });
+      });
+    }
+    data.refine = { lo: sm.lo, hi: sm.hi, h: sm.h, nodes: rn };
+    data.base.refine = { voxels: sm.L.nEl, iterations: sm.iterations, seconds: (performance.now() - t1) / 1000 };
+    data.base.seconds = (performance.now() - t0) / 1000;
+  }
   return {
     voxelSize: h,
     voxels: L0.nEl,
     dofs: nDof,
     iterations,
-    seconds: (performance.now() - t0) / 1000,
+    seconds: data.base.seconds,
     massG: ev.massG,
     allowable: ev.allowable,
     maxStress: ev.maxStress,
@@ -811,4 +884,62 @@ export function runAnalysis(inp: AnalysisInput, progress: ProgressFn = () => {},
     data,
     fe: { grid, level: L0, coords, u, stress: s, candidate },
   };
+}
+
+/**
+ * For display points inside the submodel: the surface node within `radius` (facing like the point) with the highest
+ * von Mises stress over all cases (self weight included), if it is higher than the interpolated value; else -1.
+ */
+function peakNodes(
+  sm: { grid: VoxelGrid; occ: Uint8Array; L: Level },
+  pos: Float32Array, nrm: Float32Array, radius: number,
+  rn: { pos: Float32Array; candidate: Uint8Array; sG: Float32Array; cases: CaseFields[] },
+  sampled: Float32Array[],
+): Int32Array {
+  const { grid: g, occ, L } = sm;
+  const { nx, ny, nz } = g;
+  const gx = nx + 1, gy = ny + 1;
+  const s = new Float64Array(6);
+  const score = (sG: ArrayLike<number>, cs: ArrayLike<number>[], i: number) => {
+    let best = 0;
+    for (const sL of cs.length ? cs : [null]) {
+      for (let k = 0; k < 6; k++) s[k] = sG[i * 6 + k] + (sL ? sL[i * 6 + k] : 0);
+      best = Math.max(best, vonMises6(s));
+    }
+    return best;
+  };
+  // surface candidate nodes with their outward direction and score
+  const nodes: { q: number; n: Vec3; v: number }[] = [];
+  for (let q = 0; q < L.nNodes; q++) {
+    if (!rn.candidate[q]) continue;
+    const gn = L.nodeGrid[q];
+    const i = gn % gx, j = Math.floor(gn / gx) % gy, k = Math.floor(gn / (gx * gy));
+    const n: Vec3 = [0, 0, 0];
+    for (let a = 0; a < 8; a++) {
+      const ox = a & 1, oy = (a >> 1) & 1, oz = a >> 2;
+      const ci = i - 1 + ox, cj = j - 1 + oy, ck = k - 1 + oz;
+      if (ci >= 0 && cj >= 0 && ck >= 0 && ci < nx && cj < ny && ck < nz && occ[ci + nx * (cj + ny * ck)]) continue;
+      n[0] += ox - 0.5; n[1] += oy - 0.5; n[2] += oz - 0.5;
+    }
+    if (n[0] === 0 && n[1] === 0 && n[2] === 0) continue;
+    nodes.push({ q, n, v: score(rn.sG, rn.cases.map((c) => c.sL), q) });
+  }
+  const nv = pos.length / 3;
+  const out = new Int32Array(nv).fill(-1);
+  const r2 = radius * radius;
+  const sCases = rn.cases.map((_, c) => sampled[2 + 2 * c]);
+  for (let v = 0; v < nv; v++) {
+    const px = pos[v * 3], py = pos[v * 3 + 1], pz = pos[v * 3 + 2];
+    const mx = nrm[v * 3], my = nrm[v * 3 + 1], mz = nrm[v * 3 + 2];
+    let best = score(sampled[0], sCases, v), bq = -1;
+    for (const { q, n, v: val } of nodes) {
+      if (val <= best) continue;
+      const dx = rn.pos[q * 3] - px, dy = rn.pos[q * 3 + 1] - py, dz = rn.pos[q * 3 + 2] - pz;
+      if (dx * dx + dy * dy + dz * dz > r2) continue;
+      if (n[0] * mx + n[1] * my + n[2] * mz <= 0) continue;
+      best = val; bq = q;
+    }
+    out[v] = bq;
+  }
+  return out;
 }

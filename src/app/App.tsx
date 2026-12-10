@@ -311,6 +311,8 @@ export function App() {
   const [loads, setLoads] = useState<LoadRegion[]>([]);
   const [caseNames, setCaseNames] = useState<string[]>(['1']);
   const [selfWeight, setSelfWeight] = useState(true);
+  // review D2.1: solve the region around the weak point again with a finer grid
+  const [refine, setRefine] = useState(true);
   const [mode, setMode] = useState<Mode>('fast');
   const [voxelTarget, setVoxelTarget] = useState(VOXEL_DEFAULT);
   const [printed, setPrinted] = useState(false);
@@ -977,6 +979,7 @@ export function App() {
       limits,
       print,
       ...(parts.length ? { parts } : {}),
+      refine,
     };
   }
 
@@ -1502,6 +1505,10 @@ export function App() {
             <input type="range" min={0} max={1} step={0.005} value={sliderFromVoxels(voxelTarget)} aria-label={t('run.resolution')}
               onInput={(e) => setVoxelTarget(voxelsFromSlider(+(e.target as HTMLInputElement).value))} />
             <div class="res-ends"><span>{t('run.fastest')}</span><span>{t('run.most')}</span></div>
+            <label class="check">
+              <input type="checkbox" checked={refine} onChange={(e) => setRefine((e.target as HTMLInputElement).checked)} />
+              {t('run.refine')} <Info text={t('details.refineHelp')} />
+            </label>
           </div>
         ) : (
           <div class="modes">

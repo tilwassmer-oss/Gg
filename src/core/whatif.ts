@@ -16,9 +16,12 @@ import { allowableStress, layerAllowable, printable, type Material } from './mat
 import type { Vec3 } from './mesh';
 import { LAYER_SHEAR_WEIGHT, layerEq, layerStress, vonMises6 } from './tensor';
 
-/** 4: optional materials per body (`base.parts`, `nodes.part`, `display.part`); version 3 results stay readable */
-export const RESULT_VERSION = 4;
-export const READABLE_RESULT_VERSIONS = [3, 4];
+/**
+ * 4: optional materials per body (`base.parts`, `nodes.part`, `display.part`); 5: optional local refinement
+ * (`refine`, `base.refine`). Older results stay readable.
+ */
+export const RESULT_VERSION = 5;
+export const READABLE_RESULT_VERSIONS = [3, 4, 5];
 
 export interface CaseInfo {
   name: string;
@@ -43,7 +46,7 @@ export interface CaseFields {
 }
 
 export interface ResultData {
-  version: 3 | 4;
+  version: 3 | 4 | 5;
   base: {
     /** material the analysis was run with */
     E: number;
@@ -63,6 +66,8 @@ export interface ResultData {
     cases: CaseInfo[];
     /** bodies with their own material; nodes / display points with part index i + 1 use parts[i] */
     parts?: ResultPart[];
+    /** local refinement around the weak point: size and cost, or why it was not done */
+    refine?: { voxels: number; iterations: number; seconds: number } | { skipped: string };
   };
   grid: { nx: number; ny: number; nz: number; h: number; origin: Vec3; occ: Uint8Array };
   nodes: {
@@ -86,6 +91,65 @@ export interface ResultData {
   };
   /** force exerted by the part on each support (N), for self weight and per load case */
   reactions: { G: Vec3; L: Vec3[] }[];
+  /**
+   * Submodel around the weak point (review D2.1): within [lo, hi] its nodes replace the coarse nodes in the
+   * evaluation (the display points there already carry its values).
+   */
+  refine?: RefineData;
+}
+
+export interface RefineData {
+  lo: Vec3;
+  hi: Vec3;
+  /** voxel size of the submodel, mm */
+  h: number;
+  nodes: {
+    /** position, 3 per node */
+    pos: Float32Array;
+    candidate: Uint8Array;
+    sG: Float32Array;
+    uG: Float32Array;
+    cases: CaseFields[];
+    part?: Uint8Array;
+  };
+}
+
+/** A set of evaluated nodes with their fields for one load case. */
+export interface NodeSet {
+  /** 1 = evaluated */
+  use: Uint8Array;
+  sG: Float32Array;
+  uG: Float32Array;
+  sL: Float32Array;
+  uL: Float32Array;
+  part?: Uint8Array;
+  pos: (n: number) => Vec3;
+}
+
+/** The node sets of the evaluation: the coarse nodes (without those the refinement replaces) and the refined ones. */
+export function evaluationNodes(d: ResultData, ci: number): NodeSet[] {
+  const r = d.refine;
+  let use = d.nodes.candidate;
+  if (r) {
+    use = Uint8Array.from(use);
+    for (let n = 0; n < use.length; n++) {
+      if (!use[n]) continue;
+      const p = nodePosition(d, n);
+      if (p[0] >= r.lo[0] && p[0] <= r.hi[0] && p[1] >= r.lo[1] && p[1] <= r.hi[1] && p[2] >= r.lo[2] && p[2] <= r.hi[2]) use[n] = 0;
+    }
+  }
+  const sets: NodeSet[] = [{
+    use, sG: d.nodes.sG, uG: d.nodes.uG, sL: d.nodes.cases[ci].sL, uL: d.nodes.cases[ci].uL, part: d.nodes.part,
+    pos: (n) => nodePosition(d, n),
+  }];
+  if (r) {
+    const P = r.nodes.pos;
+    sets.push({
+      use: r.nodes.candidate, sG: r.nodes.sG, uG: r.nodes.uG, sL: r.nodes.cases[ci].sL, uL: r.nodes.cases[ci].uL,
+      part: r.nodes.part, pos: (n) => [P[n * 3], P[n * 3 + 1], P[n * 3 + 2]],
+    });
+  }
+  return sets;
 }
 
 export interface ResultPart {
@@ -246,50 +310,50 @@ function evaluateCase(d: ResultData, sc: Scenario, ci: number): Evaluation {
   const mats = partMaterials(d, sc.material);
   const allowOf = mats.map(allowableStress);
   const layerOf = mats.map((m, i) => (b && (i === 0 || printable(m)) ? layerAllowable(m) : null));
-  const part = d.nodes.part;
-  const { candidate, sG, uG } = d.nodes;
-  const { sL, uL } = d.nodes.cases[ci];
-  const nNodes = candidate.length;
+  const sets = evaluationNodes(d, ci);
   const s = new Float64Array(6), s0 = new Float64Array(6), s1 = new Float64Array(6), u = new Float64Array(3);
-  let maxStress = 0, maxLayer = 0, maxUtil = 0, weak = -1, governing: 'vm' | 'layer' = 'vm';
+  let maxStress = 0, maxLayer = 0, maxUtil = 0, weak: Vec3 | null = null, governing: 'vm' | 'layer' = 'vm';
   let maxDisplacement = 0;
-  for (let n = 0; n < nNodes; n++) {
-    // not at excluded spots: under a point load the displacement is singular (grows with every refinement);
-    // at clamp rims it is zero anyway
-    if (!candidate[n]) continue;
-    dispAt(uG, uL, n, f, u);
-    const dm = Math.hypot(u[0], u[1], u[2]);
-    if (dm > maxDisplacement) maxDisplacement = dm;
-    stressAt(sG, sL, n, f, s);
-    const vm = vonMises6(s);
-    if (vm > maxStress) maxStress = vm;
-    const pm = part ? part[n] : 0;
-    const la = layerOf[pm];
-    let util = vm / allowOf[pm], gov: 'vm' | 'layer' = 'vm';
-    if (b && la) {
-      const { sn, tau } = layerStress(s, 0, b);
-      const le = layerEq(sn, tau);
-      if (le > maxLayer) maxLayer = le;
-      if (le / la > util) { util = le / la; gov = 'layer'; }
+  for (const { use, sG, uG, uL, sL, part, pos } of sets) {
+    for (let n = 0; n < use.length; n++) {
+      // not at excluded spots: under a point load the displacement is singular (grows with every refinement);
+      // at clamp rims it is zero anyway
+      if (!use[n]) continue;
+      dispAt(uG, uL, n, f, u);
+      const dm = Math.hypot(u[0], u[1], u[2]);
+      if (dm > maxDisplacement) maxDisplacement = dm;
+      stressAt(sG, sL, n, f, s);
+      const vm = vonMises6(s);
+      if (vm > maxStress) maxStress = vm;
+      const pm = part ? part[n] : 0;
+      const la = layerOf[pm];
+      let util = vm / allowOf[pm], gov: 'vm' | 'layer' = 'vm';
+      if (b && la) {
+        const { sn, tau } = layerStress(s, 0, b);
+        const le = layerEq(sn, tau);
+        if (le > maxLayer) maxLayer = le;
+        if (le / la > util) { util = le / la; gov = 'layer'; }
+      }
+      if (util > maxUtil) { maxUtil = util; weak = pos(n); governing = gov; }
     }
-    if (util > maxUtil) { maxUtil = util; weak = n; governing = gov; }
   }
 
   // failure load factor μ: smallest μ ≥ 0 with utilisation(ρs σG + μ σc) = target
   const loadFactorAt = (target: number) => {
     let best = Infinity;
-    for (let n = 0; n < nNodes && best > 0; n++) {
-      if (!candidate[n]) continue;
-      const pm = part ? part[n] : 0;
-      const al = allowOf[pm] * target, ll = layerOf[pm] ? layerOf[pm]! * target : null;
-      const a2 = al * al;
-      for (let k = 0; k < 6; k++) { s0[k] = f.rhoScale * sG[n * 6 + k]; s1[k] = sL[n * 6 + k]; }
-      // von Mises: A μ² + B μ + C = allow²
-      const vmA = quad(s1, s1), vmB = 2 * quad(s0, s1), vmC = quad(s0, s0) - a2;
-      let mu = firstRoot(vmA, vmB, vmC, 0, Infinity);
-      if (b && ll) mu = Math.min(mu, layerFailureFactor(s0, s1, b, ll));
-      if (mu < best) best = mu;
-    }
+    for (const { use, sG, sL, part } of sets)
+      for (let n = 0; n < use.length && best > 0; n++) {
+        if (!use[n]) continue;
+        const pm = part ? part[n] : 0;
+        const al = allowOf[pm] * target, ll = layerOf[pm] ? layerOf[pm]! * target : null;
+        const a2 = al * al;
+        for (let k = 0; k < 6; k++) { s0[k] = f.rhoScale * sG[n * 6 + k]; s1[k] = sL[n * 6 + k]; }
+        // von Mises: A μ² + B μ + C = allow²
+        const vmA = quad(s1, s1), vmB = 2 * quad(s0, s1), vmC = quad(s0, s0) - a2;
+        let mu = firstRoot(vmA, vmB, vmC, 0, Infinity);
+        if (b && ll) mu = Math.min(mu, layerFailureFactor(s0, s1, b, ll));
+        if (mu < best) best = mu;
+      }
     return best;
   };
   let holdsFactor: number | null = null;
@@ -327,7 +391,7 @@ function evaluateCase(d: ResultData, sc: Scenario, ci: number): Evaluation {
     recommendedKg: recommendedFactor !== null && info.totalKg > 0 ? recommendedFactor * info.totalKg : null,
     recommendedFactor,
     failsUnderOwnWeight,
-    weakPoint: weak >= 0 ? nodePosition(d, weak) : null,
+    weakPoint: weak,
     maxDisplacement,
     massG: massOf(d, sc.material),
     stiffness,
@@ -427,6 +491,7 @@ export function scaleResult(d: ResultData, lambda: number[]): ResultData {
     },
     nodes: { ...d.nodes, cases: d.nodes.cases.map((f, i) => sc(f, lambda[i] ?? 1)) },
     display: { ...d.display, cases: d.display.cases.map((f, i) => sc(f, lambda[i] ?? 1)) },
+    ...(d.refine ? { refine: { ...d.refine, nodes: { ...d.refine.nodes, cases: d.refine.nodes.cases.map((f, i) => sc(f, lambda[i] ?? 1)) } } } : {}),
     reactions: d.reactions.map((r) => ({ G: r.G, L: r.L.map((v, i) => v.map((x) => x * (lambda[i] ?? 1)) as Vec3) })),
   };
 }

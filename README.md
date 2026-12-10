@@ -175,6 +175,7 @@ Default-Branch auf GitHub Pages (Repo-Einstellung *Pages → Source: GitHub Acti
 | Löser | matrixfreies CG, vorkonditioniert mit geometrischem Multigrid (V-Zyklus, Chebyshev-Glätter, dichte Cholesky auf grobem Gitter); Element-Kernel zur Laufzeit generiert. Alle Lastfälle und das Eigengewicht werden zusammen als **Block-CG** (O'Leary) gelöst: gemeinsamer Suchraum, je rechter Seite 20–35 % weniger Iterationen (Winkel 100k Würfel: 1 Lastfall + Eigengewicht 10,3 → 8,1 s, 3 Lastfälle + Eigengewicht 18,3 → 13,1 s, gleiche Ergebnisse). Bei fast abhängigen Lasten (z. B. zweimal dieselbe Fläche) bricht der Block ab und die Spalten werden einzeln fertig gerechnet | `src/core/fem.ts` |
 | Mehrkern | Die Element-Schleife von K·x läuft auf bis zu 8 Threads (SharedArrayBuffer + Atomics): die z-Schichten werden in 2·P Blöcke geteilt, gerade und ungerade Blöcke in zwei Phasen – so schreiben zwei Threads nie denselben Knoten. Braucht eine cross-origin-isolierte Seite: Vite sendet COOP/COEP selbst, auf GitHub Pages ergänzt `public/coi-sw.js` sie (einmaliges Neuladen beim ersten Besuch). Sonst ein Thread, gleiches Ergebnis. 200k Würfel, 4 Kerne: 9,4 s statt 17,4 s. `?threads=1` erzwingt einen Thread | `src/core/parallel.ts`, `src/worker/pool.ts` |
 | Spannungen | Gauß-Punkt-Spannungen auf Knoten extrapoliert und gemittelt, ein Durchgang tangentialer Glättung an der Oberfläche (dämpft Treppenstufen-Artefakte; nie über die Wanddicke hinweg, damit 1-Voxel-Wände ihre Biegespannung behalten) | `src/core/analysis.ts` |
+| Feinrechnung an der Schwachstelle | Nach der Hauptrechnung wird ein Würfel von ±5 Voxeln um die am stärksten ausgelastete Stelle (Hüllkurve aller Lastfälle) mit einem Drittel der Voxelgröße neu voxelisiert und als **Submodell** gerechnet: auf den Schnittflächen die trilinear interpolierten Verschiebungen der Hauptrechnung (u = u_D, rechte Seite f − K·u_D), innen Eigengewicht und alle Lastfälle zusammen im Block-CG. Bewertet wird nur das Innere (ein grober Voxel Abstand zu den Schnittflächen); dort ersetzen die feinen Knoten die groben, auch für Was-wäre-wenn, Materialtausch und Skalieren. Die Anzeigepunkte im Bereich nehmen den höchstbelasteten feinen Oberflächenknoten ihres Umfelds (sonst würde eine schmale Kerbspitze weggemittelt). Liegt eine Halterung oder Last im Bereich, entfällt die Feinrechnung (Details zeigen den Grund). Lochplatte 100×40×5, Bohrung r = 5 unter Zug: grob 23,8 MPa, verfeinert 31,4 MPa, überall gleich fein gerechnet 30,2 MPa; Mehraufwand ≈ 0,4–1 s. Advanced: abschaltbar | `src/core/submodel.ts` |
 | Bewertung | von Mises; nur eine Zone von 2 „Schnell“-Voxeln um den *Rand* fester Lagerungen (≥ 2 gesperrte Achsen) und um Punktlasten wird ausgeklammert (Singularitäten); das Innere großer Einspannflächen wird bewertet. Max. Verformung ebenfalls ohne diese Stellen, Steifigkeit bei Punktlast nicht angegeben. Bohrungen, Bolzen, Gleitlager und Lastflächen werden ausgewertet. σ_zul = Festigkeit × Abminderung; Grenzlast löst vM(σ_G + λσ_L) = σ_zul, „empfohlen“ dasselbe mit σ_zul / SF_grün | `src/core/whatif.ts` |
 
 Teile, die mit keiner Halterung verbunden sind, werden ignoriert (Warnung).
@@ -229,8 +230,9 @@ Projektdatei-Round-Trip und Vollständigkeit der Übersetzungen (DE/EN).
 
 ## Bekannte Grenzen
 - **Scharfe Innenecken** (ohne Radius) sind mathematische Spannungssingularitäten: die Spitzenspannung
-  steigt mit feinerem Netz weiter an (Beispiel-Winkel: Schnell 10,5 MPa, feiner 11,9 MPa). Im Zweifel
-  „Genau“ verwenden bzw. reale Radien modellieren – mit Verrundung konvergiert das Ergebnis.
+  steigt mit feinerem Netz weiter an – auch durch die Feinrechnung an der Schwachstelle (Beispiel-Winkel,
+  Schnell: 11,0 MPa ohne, 15,3 MPa mit Feinrechnung). Reale Radien modellieren – mit Verrundung konvergiert
+  das Ergebnis. Entlang einer langen Kante zeigt nur der fein gerechnete Abschnitt die höhere Spitze.
 - Voxel-Treppenstufen: schräge/runde Flächen werden stufig abgebildet; Wände mit < 2 Voxeln Dicke
   werden gewarnt.
 - Wände, die dünner als ein Würfel sind und nicht auf dem Raster liegen (z. B. 0,7 Würfel): die
@@ -250,8 +252,9 @@ Projektdatei-Round-Trip und Vollständigkeit der Übersetzungen (DE/EN).
   Die starre radiale Haltung erzeugt an der Kante Bohrungswand/Oberfläche eine Singularität: feiner als
   „Genau“ wächst die Spitze dort weiter (0,5 mm: 1,22×, 0,4 mm: 1,79× der analytischen Lösung).
 - Kerbspannungen an kleinen Bohrungen brauchen genug Würfel über den Radius: im Modus „Schnell“
-  (Bohrung Ø10 ≈ 10 Würfel) liegt die Spitze bis 15 % zu niedrig, „Genau“ ≈ 6 %, feinste Stufe < 1 %. Im Zweifel
-  auf das Konvergenzband achten.
+  (Bohrung Ø10 ≈ 10 Würfel) liegt die Spitze ohne Feinrechnung bis 15 % zu niedrig, „Genau“ ≈ 6 %, feinste Stufe
+  < 1 %. Die Feinrechnung an der Schwachstelle gleicht das für die maßgebende Kerbe weitgehend aus; weitere
+  Kerben außerhalb ihres Bereichs bleiben grob. Im Zweifel auf das Konvergenzband achten.
 - *Gleitend* ist beidseitig (kein Abheben) und reibungsfrei. Eine breite Auflagefläche verhindert
   dadurch auch das Kippen und wirkt teilweise wie eine Einspannung – für eine echte „gelenkige“
   Lagerung den Bolzen verwenden.

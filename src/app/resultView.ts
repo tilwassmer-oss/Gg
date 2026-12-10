@@ -2,7 +2,7 @@
 import type { Limits } from '../core/evaluate';
 import type { Vec3 } from '../core/mesh';
 import { layerEquivalent, principal3, vonMises6 } from '../core/tensor';
-import { dispAt, stressAt, type Factors, type ResultData } from '../core/whatif';
+import { dispAt, evaluationNodes, stressAt, type Factors, type ResultData } from '../core/whatif';
 
 export type Field =
   | 'vm' | 'tc' | 's1' | 's3' | 'sx' | 'sy' | 'sz' | 'strain' | 'layer'
@@ -163,18 +163,17 @@ export function displaySource(d: ResultData, ci: number): FieldSource {
 export function autoRange(d: ResultData, ci: number, field: Field, f: Factors, c: FieldContext): [number, number] {
   const fixed = FIXED_RANGE[field];
   if (fixed) return fixed;
-  const src = nodeSource(d, ci);
   const s = new Float64Array(6), u = new Float64Array(3);
   let lo = Infinity, hi = -Infinity;
-  const n = d.nodes.candidate.length;
-  for (let i = 0; i < n; i++) {
-    if (!d.nodes.candidate[i]) continue;
-    stressAt(src.sG, src.sL, i, f, s);
-    dispAt(src.uG, src.uL, i, f, u);
-    const v = fieldValue(field, s, u, ctxFor(c, d.nodes.part?.[i]));
-    if (v < lo) lo = v;
-    if (v > hi) hi = v;
-  }
+  for (const src of evaluationNodes(d, ci))
+    for (let i = 0; i < src.use.length; i++) {
+      if (!src.use[i]) continue;
+      stressAt(src.sG, src.sL, i, f, s);
+      dispAt(src.uG, src.uL, i, f, u);
+      const v = fieldValue(field, s, u, ctxFor(c, src.part?.[i]));
+      if (v < lo) lo = v;
+      if (v > hi) hi = v;
+    }
   if (!Number.isFinite(lo)) return [0, 1];
   if (SIGNED[field]) {
     const m = Math.max(-lo, hi, 0) || 1;

@@ -157,6 +157,11 @@ export function voxelize(m: TriMesh, h: number): VoxelGrid {
     dims[d] = n;
     origin[d] = bb.min[d] - (n * h - L) / 2;
   }
+  return voxelizeIn(m, origin, dims, h);
+}
+
+/** Voxelize the part of mesh `m` inside the box origin + [0, dims]·h (used for the local fine patch, review D2.1). */
+export function voxelizeIn(m: TriMesh, origin: Vec3, dims: number[], h: number): VoxelGrid {
   const [nx, ny, nz] = dims;
   const N = nx * ny * nz;
   const strides = [1, nx, nx * ny];

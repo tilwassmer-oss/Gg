@@ -86,6 +86,8 @@ const conv = (await page.locator('table.conv').innerText()) + ' ' + (await page.
 const accuracy = await page.locator('.verdict .accuracy').innerText();
 const threadsRow = await page.locator('table.values tr', { hasText: 'Rechenkerne' }).innerText();
 const threads = Number(threadsRow.replace(/\D+/g, ''));
+const refineRow = await page.locator('table.values tr', { hasText: 'Feinrechnung' }).innerText();
+console.log('refine:', refineRow.replace(/\s+/g, ' '));
 const isolated = await page.evaluate(() => crossOriginIsolated);
 console.log('threads:', threads, 'isolated:', isolated);
 console.log('accuracy:', accuracy);
@@ -141,6 +143,7 @@ const checks = {
   slider: /100/.test(sliderLabel),
   circle: circle > 0,
   bodies: rows === 2 && objects === 2 && suggestions >= 1,
+  refine: /mm · [\d.]+ Würfel|nicht gemacht/.test(refineRow),
   noErrors: errors.length === 0,
 };
 console.log(checks, errors);

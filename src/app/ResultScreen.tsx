@@ -372,6 +372,16 @@ export function ResultPanel(props: {
               <tr><td>{t('details.iterations')}</td><td>{res.iterations}</td></tr>
               <tr><td>{t('details.time')}</td><td>{fmt(res.seconds, 1)} s</td></tr>
               <tr><td>{t('details.threads')} <Info text={t('details.threadsHelp')} /></td><td>{res.threads ?? 1}</td></tr>
+              {res.data.base.refine && (
+                <tr>
+                  <td>{t('details.refine')} <Info text={t('details.refineHelp')} /></td>
+                  <td>{'skipped' in res.data.base.refine
+                    ? t(`details.refineSkipped.${res.data.base.refine.skipped}` as Key)
+                    : t('details.refineDone', {
+                      h: fmt(res.data.refine?.h ?? 0, 3), voxels: res.data.base.refine.voxels.toLocaleString(), time: fmt(res.data.base.refine.seconds, 1),
+                    })}</td>
+                </tr>
+              )}
             </tbody>
           </table>
           <h3>{t('conv.title')} <Info text={t('conv.help')} /></h3>
