@@ -95,3 +95,28 @@ describe('surface display values', () => {
     expect(relErr(dispMax, nodeMax)).toBeLessThan(0.05);
   });
 });
+
+describe('smoothing at the edges of thin walls (B7)', () => {
+  it('one-voxel plate under bending: the edge nodes keep the bending stress (not averaged over the thickness)', () => {
+    const L = 40, b = 10, t = 1, kg = 0.02;
+    const m = boxMesh([0, 0, 0], [L, b, t]);
+    const r = runAnalysis({
+      mesh: m, material: mat, voxelSize: 1, selfWeight: false,
+      fixed: facesWithNormal(m, 0, -1), loads: [{ triangles: facesWithNormal(m, 0, 1), kg }],
+    });
+    const F = kg * G_N_PER_KG;
+    const { coords, stress } = r.fe;
+    let worst = 0, n = 0;
+    for (let i = 0; i < coords.length / 3; i++) {
+      const x = coords[i * 3], y = coords[i * 3 + 1], z = coords[i * 3 + 2];
+      if (x < 5 || x > 35 || (y > 1e-6 && y < b - 1e-6) || (z > 1e-6 && z < t - 1e-6)) continue;
+      const ref = ((z > t / 2 ? 1 : -1) * 6 * F * (L - x)) / (b * t * t);
+      worst = Math.max(worst, relErr(stress[i * 6], ref));
+      n++;
+    }
+    console.log(`thin plate edges: ${n} nodes, worst ${(100 * worst).toFixed(1)} %`);
+    expect(n).toBeGreaterThan(20);
+    // edge nodes: plane stress at the free edge, the beam value within 10 %
+    expect(worst).toBeLessThan(0.1);
+  });
+});

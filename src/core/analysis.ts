@@ -205,6 +205,8 @@ export function smoothNodal(L: Level, g: VoxelGrid, occ: Uint8Array, s: Float64A
   // node's outward normal points along that axis. Neighbours in that direction lie on the
   // opposite face of a thin wall and must not be averaged in.
   const normalAxes = new Uint8Array(L.nNodes);
+  // outward normal (sum of directions to the empty cells) per node
+  const nrm = new Float32Array(L.nNodes * 3);
   for (let n = 0; n < L.nNodes; n++) {
     const gn = L.nodeGrid[n];
     const i = gn % gx, j = Math.floor(gn / gx) % gy, k = Math.floor(gn / (gx * gy));
@@ -219,6 +221,7 @@ export function smoothNodal(L: Level, g: VoxelGrid, occ: Uint8Array, s: Float64A
     }
     const l = Math.hypot(nv[0], nv[1], nv[2]);
     if (l > 0) for (let d = 0; d < 3; d++) if (Math.abs(nv[d]) > 0.9 * l) normalAxes[n] |= 1 << d;
+    nrm[n * 3] = nv[0]; nrm[n * 3 + 1] = nv[1]; nrm[n * 3 + 2] = nv[2];
   }
   let cur = s;
   for (let p = 0; p < passes; p++) {
@@ -235,9 +238,13 @@ export function smoothNodal(L: Level, g: VoxelGrid, occ: Uint8Array, s: Float64A
       ];
       for (let qi = 0; qi < 6; qi++) {
         const q = nb[qi];
-        if (q < 0 || normalAxes[n] & (1 << (qi >> 1))) continue;
+        const ax = qi >> 1;
+        if (q < 0 || normalAxes[n] & (1 << ax)) continue;
         const m = L.gridToNode[q];
         if (m < 0 || (surface[n] && !surface[m])) continue;
+        // edges of thin walls have an oblique normal: a neighbour along an axis in which the two normals point in
+        // opposite directions lies on the other face of the wall (opposite bending stress), not on the same surface
+        if (surface[n] && nrm[n * 3 + ax] * nrm[m * 3 + ax] < 0) continue;
         cnt++;
         for (let r = 0; r < 6; r++) out[n * 6 + r] += cur[m * 6 + r];
       }
