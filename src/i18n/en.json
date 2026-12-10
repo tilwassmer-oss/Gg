@@ -313,5 +313,10 @@
   "print.preset.custom": "Custom ({wall} mm, {infill} %)",
   "print.fillHelp": "Printed parts are usually not solid: closed walls outside, a sparse lattice (infill) inside. The walls carry most of the load; the lattice counts only about half its share. Pick what you set in your slicer. One wall is about 0.4 mm thick.",
   "result.bigDeform": "Large deformation: the part bends by {pct} % of its size. The analysis assumes small deformations; real values may differ noticeably.",
-  "error.pinNoHole": "No hole detected – please click on the inner wall of a hole."
+  "error.pinNoHole": "No hole detected – please click on the inner wall of a hole.",
+  "view.util": "Utilisation",
+  "field.util": "Utilisation (% of allowable stress)",
+  "legend.utilHelp": "How heavily each spot is loaded relative to the allowable stress. Fixed scale: 100 % = allowable stress reached, red from there. If the whole part is blue-green it has plenty of reserve.",
+  "legend.allowable": "allowable {v} MPa",
+  "legend.allowableAbove": "allowable {v} MPa (above the scale)"
 }

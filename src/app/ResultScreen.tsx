@@ -10,7 +10,7 @@ import type { PublicResult } from '../worker/analysis.worker';
 import { Info } from './Info';
 import { Icon } from './icons';
 import {
-  ADVANCED_FIELDS, BASIC_FIELDS, SIGNED, UNIT, probeValues,
+  ADVANCED_FIELDS, BASIC_FIELDS, rampCss, SIGNED, UNIT, UTIL_STOPS, probeValues,
   type Axis, type Field, type FieldContext, type Probe,
 } from './resultView';
 
@@ -29,8 +29,8 @@ export interface ViewState {
   probeMode: boolean;
 }
 
-export const initialView = (): ViewState => ({
-  factor: 1, caseSel: 0, field: 'vm', deformed: true, section: null, scale: null, sfBelow: null, probeMode: false,
+export const initialView = (advanced = false): ViewState => ({
+  factor: 1, caseSel: 0, field: advanced ? 'vm' : 'util', deformed: true, section: null, scale: null, sfBelow: null, probeMode: false,
 });
 
 export interface Convergence {
@@ -388,6 +388,8 @@ export function ViewBar(props: {
   layerActive: boolean;
   range: [number, number];
   axisRange: (axis: Axis) => [number, number];
+  /** allowable stress in MPa, marked on the stress scale */
+  allowable: number;
 }) {
   const { view, advanced } = props;
   const set = (p: Partial<ViewState>) => props.onView({ ...view, ...p });
@@ -467,10 +469,18 @@ export function ViewBar(props: {
             <div class="legend">
               {view.field === 'tc' && <b class="lg-word comp">{t('legend.compression')}</b>}
               <span>{fmt(min, dec(min))}</span>
-              <div class={`ramp ${SIGNED[view.field] ? 'diverging' : ''}`} />
+              <div class={`ramp ${SIGNED[view.field] ? 'diverging' : ''}`} style={view.field === 'util' ? { background: rampCss(UTIL_STOPS) } : undefined}>
+                {view.field === 'vm' && max > min && props.allowable > min && props.allowable <= max && (
+                  <span class="ramp-mark" style={{ left: `${(100 * (props.allowable - min)) / (max - min)}%` }}
+                    title={t('legend.allowable', { v: fmt(props.allowable, 1) })} />
+                )}
+              </div>
               <span>{fmt(max, dec(max))} {unit}</span>
+              {view.field === 'vm' && (
+                <span class="lg-allow">{t(props.allowable > max ? 'legend.allowableAbove' : 'legend.allowable', { v: fmt(props.allowable, 1) })}</span>
+              )}
               {view.field === 'tc' && <b class="lg-word tens">{t('legend.tension')}</b>}
-              <Info text={t(view.field === 'vm' ? 'legend.stressHelp' : view.field === 'disp' ? 'legend.dispHelp' : `field.${view.field}Help` as Key)} align="right" up />
+              <Info text={t(view.field === 'vm' ? 'legend.stressHelp' : view.field === 'disp' ? 'legend.dispHelp' : view.field === 'util' ? 'legend.utilHelp' : `field.${view.field}Help` as Key)} align="right" up />
             </div>
             {advanced && (
               <div class="legend-opt">

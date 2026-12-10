@@ -7,22 +7,24 @@ import { dispAt, stressAt, type Factors, type ResultData } from '../core/whatif'
 export type Field =
   | 'vm' | 'tc' | 's1' | 's3' | 'sx' | 'sy' | 'sz' | 'strain' | 'layer'
   | 'disp' | 'ux' | 'uy' | 'uz'
-  | 'safety';
+  | 'safety' | 'util';
 export type Axis = 0 | 1 | 2;
 
 /** Fields offered in essential mode. */
-export const BASIC_FIELDS: Field[] = ['vm', 'tc', 'disp', 'safety'];
-export const ADVANCED_FIELDS: Field[] = ['vm', 'tc', 's1', 's3', 'sx', 'sy', 'sz', 'strain', 'layer', 'disp', 'ux', 'uy', 'uz', 'safety'];
+export const BASIC_FIELDS: Field[] = ['util', 'vm', 'tc', 'disp', 'safety'];
+export const ADVANCED_FIELDS: Field[] = ['util', 'vm', 'tc', 's1', 's3', 'sx', 'sy', 'sz', 'strain', 'layer', 'disp', 'ux', 'uy', 'uz', 'safety'];
 
 /** Signed fields get a symmetric, diverging colour scale. */
 export const SIGNED: Record<Field, boolean> = {
   vm: false, tc: true, s1: true, s3: true, sx: true, sy: true, sz: true, strain: true, layer: false,
-  disp: false, ux: true, uy: true, uz: true, safety: false,
+  disp: false, ux: true, uy: true, uz: true, safety: false, util: false,
 };
 export const UNIT: Record<Field, string> = {
   vm: 'MPa', tc: 'MPa', s1: 'MPa', s3: 'MPa', sx: 'MPa', sy: 'MPa', sz: 'MPa', strain: '%', layer: 'MPa',
-  disp: 'mm', ux: 'mm', uy: 'mm', uz: 'mm', safety: '',
+  disp: 'mm', ux: 'mm', uy: 'mm', uz: 'mm', safety: '', util: '%',
 };
+/** Fields with a fixed colour scale (not scaled to the result). */
+export const FIXED_RANGE: Partial<Record<Field, [number, number]>> = { util: [0, 100] };
 
 export interface FieldContext {
   E: number;
@@ -59,12 +61,19 @@ export function fieldValue(field: Field, s: Float64Array, u: Float64Array, c: Fi
     case 'uy': return u[1];
     case 'uz': return u[2];
     case 'safety': return localSafety(s, c);
+    case 'util': return utilization(s, c) * 100;
   }
 }
 
-export function localSafety(s: Float64Array, c: FieldContext): number {
+/** Stress / allowable stress, the larger of von Mises and the layer criterion (1 = at the allowable). */
+export function utilization(s: Float64Array, c: FieldContext): number {
   let util = vonMises6(s) / c.allowable;
   if (c.printDir && c.layerAllowable) util = Math.max(util, layerEquivalent(s, 0, c.printDir) / c.layerAllowable);
+  return util;
+}
+
+export function localSafety(s: Float64Array, c: FieldContext): number {
+  const util = utilization(s, c);
   return util > 0 ? 1 / util : Infinity;
 }
 
@@ -87,6 +96,21 @@ export const DIVERGING: [number, RGB][] = [
   [0.75, [0.96, 0.45, 0.3]],
   [1.0, [0.86, 0.13, 0.13]],
 ];
+/** Utilisation 0 … 100 %: red only from 100 % (at or above the allowable stress). */
+export const UTIL_STOPS: [number, RGB][] = [
+  [0.0, [0.06, 0.13, 0.45]],
+  [0.2, [0.13, 0.36, 0.86]],
+  [0.4, [0.1, 0.7, 0.85]],
+  [0.6, [0.2, 0.75, 0.3]],
+  [0.8, [0.98, 0.8, 0.1]],
+  [0.97, [0.96, 0.5, 0.1]],
+  [1.0, [0.86, 0.13, 0.13]],
+];
+/** CSS gradient of a colour ramp. */
+export function rampCss(stops: [number, RGB][]): string {
+  const c = (v: RGB) => `rgb(${v.map((x) => Math.round(x * 255)).join(',')})`;
+  return `linear-gradient(90deg, ${stops.map(([t, v]) => `${c(v)} ${(t * 100).toFixed(0)}%`).join(', ')})`;
+}
 export const SAFETY_RGB: Record<'green' | 'yellow' | 'red', RGB> = {
   green: [0.18, 0.62, 0.27],
   yellow: [0.94, 0.71, 0.0],
@@ -122,7 +146,7 @@ export function colorize(sc: ColorScale, v: number, out: Float32Array, o: number
     return;
   }
   const t = sc.max > sc.min ? (v - sc.min) / (sc.max - sc.min) : 0;
-  interp(SIGNED[sc.field] ? DIVERGING : STOPS, t, out, o);
+  interp(sc.field === 'util' ? UTIL_STOPS : SIGNED[sc.field] ? DIVERGING : STOPS, t, out, o);
 }
 
 export interface FieldSource {
@@ -142,6 +166,8 @@ export function displaySource(d: ResultData, ci: number): FieldSource {
 /** Automatic colour range (min … max): over evaluated nodes for stresses, over all nodes for displacements. */
 export function autoRange(d: ResultData, ci: number, field: Field, f: Factors, c: FieldContext): [number, number] {
   if (field === 'safety') return [0, 1];
+  const fixed = FIXED_RANGE[field];
+  if (fixed) return fixed;
   const src = nodeSource(d, ci);
   const isDisp = field === 'disp' || field === 'ux' || field === 'uy' || field === 'uz';
   const s = new Float64Array(6), u = new Float64Array(3);

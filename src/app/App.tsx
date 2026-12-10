@@ -23,7 +23,7 @@ import { Icon, StepIcon, type IconName } from './icons';
 import { decodeProject, download, encodeProject, isProjectFile, PROJECT_EXT, ProjectError, type ProjectData } from './project';
 import { initialView, ResultPanel, ViewBar, type Convergence, type ForceUnit, type ViewState } from './ResultScreen';
 import {
-  autoRange, axisRange, nodeLookup, probeValues, sectionView, surfaceView, type FieldContext, type Probe,
+  autoRange, axisRange, BASIC_FIELDS, nodeLookup, probeValues, sectionView, surfaceView, type FieldContext, type Probe,
 } from './resultView';
 import { loadLimits, loadMaterials, saveLimits, saveMaterials, validMaterial } from './storage';
 
@@ -301,7 +301,7 @@ export function App() {
   const [running, setRunning] = useState<{ stage: string; fraction: number } | null>(null);
   const [storedRes, setStored] = useState<StoredResult | null>(null);
   const [screen, setScreen] = useState<'edit' | 'result'>('edit');
-  const [view, setView] = useState<ViewState>(initialView);
+  const [view, setView] = useState<ViewState>(() => initialView(stored('printcheck.advanced', false)));
   const [probes, setProbes] = useState<Probe[]>([]);
   const [conv, setConv] = useState<Convergence | null>(null);
   const [runError, setRunError] = useState<string | null>(null);
@@ -361,7 +361,7 @@ export function App() {
     ? { E: material.E, nu: material.nu, allowable: ev.allowable, layerAllowable: ev.layerAllowable, printDir: layerVec }
     : null;
   const lookup = useMemo(() => (result ? nodeLookup(result.data) : null), [result]);
-  const field = view.field === 'layer' && !layerVec ? 'vm' : !advanced && !['vm', 'tc', 'disp', 'safety'].includes(view.field) ? 'vm' : view.field;
+  const field = view.field === 'layer' && !layerVec ? 'vm' : !advanced && !BASIC_FIELDS.includes(view.field) ? 'util' : view.field;
   const range = useMemo<[number, number]>(() => {
     if (!result || !fieldContext || !ev) return [0, 1];
     if (field === 'vm') return [0, ev.maxStress || 1];
@@ -537,7 +537,7 @@ export function App() {
   }, [model, tool, tolerance, circleD, supports, loads, running, showResult, advanced, view.probeMode, assigning, bodies]);
 
   function resetResultView(res: PublicResult) {
-    setView({ ...initialView(), field: view.field === 'layer' ? 'vm' : view.field, caseSel: res.data.base.cases.length > 1 ? 'envelope' : 0 });
+    setView({ ...initialView(advanced), field: view.field === 'layer' ? 'vm' : view.field, caseSel: res.data.base.cases.length > 1 ? 'envelope' : 0 });
     setProbes([]);
   }
 
@@ -1281,7 +1281,7 @@ export function App() {
           )}
           {showResult && result && ev && (
             <ViewBar view={{ ...view, field }} onView={setView} ev={ev} limits={limits} advanced={advanced}
-              layerActive={!!layerVec} range={range} axisRange={(a) => axisRange(result.data, a)} />
+              layerActive={!!layerVec} range={range} axisRange={(a) => axisRange(result.data, a)} allowable={ev.allowable} />
           )}
           {showResult && advanced && view.probeMode && <div class="probe-hint">{t('probe.hint')}</div>}
         </div>

@@ -1,0 +1,37 @@
+/** Colour fields of the result view (review D3.2). */
+import { describe, expect, it } from 'vitest';
+import { DEFAULT_LIMITS } from '../src/core/evaluate';
+import { BASIC_FIELDS, colorize, fieldValue, FIXED_RANGE, localSafety, UTIL_STOPS, type FieldContext } from '../src/app/resultView';
+import { initialView } from '../src/app/ResultScreen';
+
+const ctx: FieldContext = { E: 3500, nu: 0.35, allowable: 20, layerAllowable: 12, printDir: [0, 0, 1] };
+const uniaxial = (sx: number, sz = 0) => Float64Array.from([sx, 0, sz, 0, 0, 0]);
+const u0 = new Float64Array(3);
+
+describe('utilisation field', () => {
+  it('is stress / allowable in %, the larger of von Mises and the layer criterion (= 1 / local safety)', () => {
+    expect(fieldValue('util', uniaxial(10), u0, ctx)).toBeCloseTo(50, 6);
+    // 6 MPa across the layers: layer 6/12 = 50 % > von Mises 6/20 = 30 %
+    expect(fieldValue('util', uniaxial(0, 6), u0, ctx)).toBeCloseTo(50, 6);
+    const s = uniaxial(7, 3);
+    expect(fieldValue('util', s, u0, ctx)).toBeCloseTo(100 / localSafety(s, ctx), 6);
+  });
+
+  it('has a fixed scale 0 … 100 %; red only at or above 100 %', () => {
+    expect(FIXED_RANGE.util).toEqual([0, 100]);
+    const sc = { field: 'util' as const, min: 0, max: 100, limits: DEFAULT_LIMITS, sfBelow: null };
+    const red = UTIL_STOPS[UTIL_STOPS.length - 1][1];
+    const c = new Float32Array(3);
+    const isRed = () => Math.abs(c[0] - red[0]) < 0.02 && Math.abs(c[1] - red[1]) < 0.02 && Math.abs(c[2] - red[2]) < 0.02;
+    colorize(sc, 100, c, 0); expect(isRed()).toBe(true);
+    colorize(sc, 250, c, 0); expect(isRed()).toBe(true);
+    colorize(sc, 90, c, 0); expect(isRed()).toBe(false);
+    colorize(sc, 5, c, 0); expect(c[2]).toBeGreaterThan(c[0]); // blue end
+  });
+
+  it('is the default view in essential mode, von Mises in advanced', () => {
+    expect(BASIC_FIELDS[0]).toBe('util');
+    expect(initialView(false).field).toBe('util');
+    expect(initialView(true).field).toBe('vm');
+  });
+});
