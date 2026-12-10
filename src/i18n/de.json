@@ -312,5 +312,6 @@
   "print.preset.strong": "Stabil (4 Wände, 40 %)",
   "print.preset.custom": "Eigene ({wall} mm, {infill} %)",
   "print.fillHelp": "Gedruckte Teile sind meist nicht massiv: außen geschlossene Wände, innen ein lockeres Gitter (Infill). Die Wände tragen den Großteil der Last, das Gitter zählt nur etwa halb so viel wie sein Anteil. Wähle, was du im Slicer einstellst. Eine Wand ist etwa 0,4 mm dick.",
-  "result.bigDeform": "Große Verformung: Das Teil biegt sich um {pct} % seiner Größe. Die Rechnung geht von kleinen Verformungen aus, die echten Werte können deutlich abweichen."
+  "result.bigDeform": "Große Verformung: Das Teil biegt sich um {pct} % seiner Größe. Die Rechnung geht von kleinen Verformungen aus, die echten Werte können deutlich abweichen.",
+  "error.pinNoHole": "Keine Bohrung erkannt – bitte auf die Innenwand einer Bohrung klicken."
 }

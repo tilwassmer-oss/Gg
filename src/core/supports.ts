@@ -6,7 +6,9 @@
  * slide and pin are imposed with stiff penalty springs u·n = 0 in arbitrary directions.
  */
 import { surfaceNodeData } from './bc';
-import { triangleNormal, type TriMesh, type Vec3 } from './mesh';
+import { eigSym3, triangleNormal, type TriMesh, type Vec3 } from './mesh';
+
+export { eigSym3 };
 import type { VoxelGrid } from './voxelize';
 
 export type SupportType = 'fixed' | 'slide' | 'pin';
@@ -29,42 +31,6 @@ export interface GridSupport {
   dirs: Map<number, Vec3[]>;
 }
 
-/** Eigen decomposition of a symmetric 3x3 matrix (Jacobi). Returns eigenvalues and column eigenvectors. */
-export function eigSym3(A: number[][]): { values: number[]; vectors: Vec3[] } {
-  const a = A.map((r) => [...r]);
-  const v = [[1, 0, 0], [0, 1, 0], [0, 0, 1]];
-  for (let sweep = 0; sweep < 50; sweep++) {
-    let off = 0;
-    for (let p = 0; p < 3; p++) for (let q = p + 1; q < 3; q++) off += a[p][q] ** 2;
-    if (off < 1e-30) break;
-    for (let p = 0; p < 3; p++)
-      for (let q = p + 1; q < 3; q++) {
-        if (Math.abs(a[p][q]) < 1e-300) continue;
-        const theta = (a[q][q] - a[p][p]) / (2 * a[p][q]);
-        const t = Math.sign(theta || 1) / (Math.abs(theta) + Math.sqrt(theta * theta + 1));
-        const c = 1 / Math.sqrt(t * t + 1), s = t * c;
-        for (let k = 0; k < 3; k++) {
-          const akp = a[k][p], akq = a[k][q];
-          a[k][p] = c * akp - s * akq;
-          a[k][q] = s * akp + c * akq;
-        }
-        for (let k = 0; k < 3; k++) {
-          const apk = a[p][k], aqk = a[q][k];
-          a[p][k] = c * apk - s * aqk;
-          a[q][k] = s * apk + c * aqk;
-        }
-        for (let k = 0; k < 3; k++) {
-          const vkp = v[k][p], vkq = v[k][q];
-          v[k][p] = c * vkp - s * vkq;
-          v[k][q] = s * vkp + c * vkq;
-        }
-      }
-  }
-  return {
-    values: [a[0][0], a[1][1], a[2][2]],
-    vectors: [0, 1, 2].map((j) => [v[0][j], v[1][j], v[2][j]] as Vec3),
-  };
-}
 
 function solve3(M: number[][], b: number[]): Vec3 | null {
   const [[a, b1, c], [d, e, f], [g, h, i]] = M;

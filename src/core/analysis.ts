@@ -11,7 +11,7 @@ import { distributeLoad, loadIsActive, loadMagnitude, type LoadInput } from './l
 import { mapSupport, PENALTY_ALPHA, rigidRank, type SupportInput } from './supports';
 import { buildHex8, type Hex8 } from './hex8';
 import { densityToTonPerMm3, G_MM_S2, type Material } from './materials';
-import { meshBBox, meshVolume, subdivideForDisplay, type TriMesh, type Vec3 } from './mesh';
+import { cylinderFit, meshBBox, meshVolume, subdivideForDisplay, type TriMesh, type Vec3 } from './mesh';
 import { countSolid, voxelize, voxelSizeForTarget, type VoxelGrid } from './voxelize';
 
 export type Mode = 'fast' | 'accurate';
@@ -59,7 +59,7 @@ export type ProgressFn = (stage: Stage, fraction: number) => void;
 export type WarningCode = 'floatingRemoved' | 'thinWalls' | 'notConverged' | 'loadOnRemoved' | 'coarse';
 
 export class AnalysisError extends Error {
-  constructor(public code: 'noFixed' | 'noLoad' | 'empty' | 'fixedNotOnPart' | 'underconstrained') {
+  constructor(public code: 'noFixed' | 'noLoad' | 'empty' | 'fixedNotOnPart' | 'underconstrained' | 'pinNoHole') {
     super(code);
   }
 }
@@ -328,6 +328,8 @@ export function runAnalysis(inp: AnalysisInput, progress: ProgressFn = () => {})
   progress('setup', 0);
   if (inp.fractions === false) { delete grid.frac; delete grid.ends; }
   grid.weight = cellWeights(grid, grid.occ, inp.print ?? null).stiff;
+  // a pin needs a (partial) cylindrical hole wall; on a flat face it would have no meaningful axis
+  for (const sp of supports) if (sp.type === 'pin' && !cylinderFit(mesh, sp.triangles)) throw new AnalysisError('pinNoHole');
   const mapped = supports.map((sp) => mapSupport(grid, mesh, sp));
   const supportNodes = new Set<number>();
   for (const ms of mapped) for (const gn of ms.weights.keys()) supportNodes.add(gn);

@@ -305,6 +305,9 @@ export function App() {
   const [probes, setProbes] = useState<Probe[]>([]);
   const [conv, setConv] = useState<Convergence | null>(null);
   const [runError, setRunError] = useState<string | null>(null);
+  /** rejected click (e.g. a pin on a face that is no hole), shown under the tools */
+  const [pickError, setPickErrorState] = useState<{ msg: string; at: 'support' | 'load' } | null>(null);
+  const setPickError = (msg: string | null, at: 'support' | 'load' = 'support') => setPickErrorState(msg ? { msg, at } : null);
   const [dragOver, setDragOver] = useState(false);
   const [grid, setGrid] = useState(0);
 
@@ -510,6 +513,7 @@ export function App() {
         return;
       }
       if (tool === 'face' || tool === 'point' || tool === 'circle') {
+        setPickError(null);
         const radius = tool === 'circle' ? Math.max(0, circleD / 2) : 0;
         const triangles = tool === 'face' ? floodSelect(model.mesh, model.adj, tri, tolerance) : discRegion(model.mesh, model.adj, tri, point, radius);
         setLoads([...loads, {
@@ -517,9 +521,16 @@ export function App() {
           kind: 'force', kg: 1, dir: 'down', vec: [0, 0, -1], point: null, torqueNm: 1, case: 0,
         }]);
       } else if (tool !== 'none') {
-        const sel = tool === 'pin'
-          ? floodSelectHole(model.mesh, model.adj, tri, Math.max(tolerance, PIN_MIN_TOLERANCE)).triangles
-          : floodSelect(model.mesh, model.adj, tri, tolerance);
+        let sel: number[];
+        if (tool === 'pin') {
+          const hole = floodSelectHole(model.mesh, model.adj, tri, Math.max(tolerance, PIN_MIN_TOLERANCE));
+          if (!hole.axis) {
+            setPickError(t('error.pinNoHole'));
+            return;
+          }
+          sel = hole.triangles;
+        } else sel = floodSelect(model.mesh, model.adj, tri, tolerance);
+        setPickError(null);
         setSupports([...supports, { id: nextId++, type: tool, triangles: sel, axes: ALL_AXES }]);
       }
     };
@@ -854,10 +865,16 @@ export function App() {
                 if (model && ld.seed !== undefined) {
                   const wall = kind === 'bearing' || kind === 'torque';
                   const wasWall = ld.kind === 'bearing' || ld.kind === 'torque';
-                  if (wall !== wasWall)
-                    patch.triangles = wall
-                      ? floodSelectHole(model.mesh, model.adj, ld.seed, Math.max(tolerance, PIN_MIN_TOLERANCE)).triangles
-                      : floodSelect(model.mesh, model.adj, ld.seed, tolerance);
+                  if (wall !== wasWall) {
+                    const hole = wall ? floodSelectHole(model.mesh, model.adj, ld.seed, Math.max(tolerance, PIN_MIN_TOLERANCE)) : null;
+                    if (hole && !hole.axis && kind === 'bearing') {
+                      // a bearing load needs a hole; a torque on a flat face (about its normal) stays allowed
+                      setPickError(t('error.pinNoHole'), 'load');
+                      return;
+                    }
+                    patch.triangles = hole?.axis ? hole.triangles : floodSelect(model.mesh, model.adj, ld.seed, tolerance);
+                  }
+                  setPickError(null);
                 }
                 if (kind === 'remote' && !ld.point) {
                   const { c, n } = centroid();
@@ -1076,6 +1093,7 @@ export function App() {
           <Info text={t('support.help')} align="right" />
         </div>
         {toleranceSlider}
+        {pickError?.at === 'support' && <p class="error" role="alert">{pickError.msg}</p>}
         {contacts.filter((c) => !usedTris(c.tris)).map((c) => (
           <div class="suggest" key={c.body.id}>
             <span class="with-ic"><Icon name="link" size={15} />{t('contact.touches', { name: c.body.name })}</span>
@@ -1132,6 +1150,7 @@ export function App() {
           </label>
         )}
         {toleranceSlider}
+        {pickError?.at === 'load' && <p class="error" role="alert">{pickError.msg}</p>}
         {contacts.filter((c) => !usedTris(c.tris)).map((c) => (
           <div class="suggest" key={c.body.id}>
             <span class="with-ic"><Icon name="link" size={15} />{t('contact.touches', { name: c.body.name })}</span>

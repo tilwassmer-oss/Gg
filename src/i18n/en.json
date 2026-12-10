@@ -312,5 +312,6 @@
   "print.preset.strong": "Strong (4 walls, 40 %)",
   "print.preset.custom": "Custom ({wall} mm, {infill} %)",
   "print.fillHelp": "Printed parts are usually not solid: closed walls outside, a sparse lattice (infill) inside. The walls carry most of the load; the lattice counts only about half its share. Pick what you set in your slicer. One wall is about 0.4 mm thick.",
-  "result.bigDeform": "Large deformation: the part bends by {pct} % of its size. The analysis assumes small deformations; real values may differ noticeably."
+  "result.bigDeform": "Large deformation: the part bends by {pct} % of its size. The analysis assumes small deformations; real values may differ noticeably.",
+  "error.pinNoHole": "No hole detected – please click on the inner wall of a hole."
 }

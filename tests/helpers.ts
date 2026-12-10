@@ -84,6 +84,16 @@ export function gridBox(L: number, b: number, h: number, cell = 1): TriMesh {
 
 /** Box [0,L]x[0,b]x[0,h] with a through hole along y, centre (cx, cz), radius r. */
 export function boxWithHoleY(L: number, b: number, h: number, cx: number, cz: number, r: number, seg = 48): TriMesh {
+  return boxWithChamferedHoleY(L, b, h, cx, cz, r, 0, 0, seg);
+}
+
+/**
+ * Plate L (x) × b (y) × h (z) with a hole along y of radius r; 45° chamfer of size cTop at y = b and cBot at y = 0
+ * (cTop = cBot = 0: plain hole; one side only: countersink).
+ */
+export function boxWithChamferedHoleY(
+  L: number, b: number, h: number, cx: number, cz: number, r: number, cTop: number, cBot: number, seg = 48,
+): TriMesh {
   const soup: number[] = [];
   const push = (pts: number[][], want: number[]) => {
     const [a, c, d] = pts;
@@ -101,32 +111,47 @@ export function boxWithHoleY(L: number, b: number, h: number, cx: number, cz: nu
     const k = e % 2 === 0 ? nE : Math.max(2, Math.round(nE * h / L));
     for (let i = 0; i < k; i++) outline.push([p[0] + ((q[0] - p[0]) * i) / k, p[1] + ((q[1] - p[1]) * i) / k]);
   }
-  const ring: [number, number][] = [];
-  for (let i = 0; i < seg; i++) ring.push([cx + r * Math.cos((-2 * Math.PI * i) / seg), cz + r * Math.sin((-2 * Math.PI * i) / seg)]);
-  const all = [...outline, ...ring];
-  const tris = THREE.ShapeUtils.triangulateShape(
-    outline.map(([x, z]) => new THREE.Vector2(x, z)),
-    [ring.map(([x, z]) => new THREE.Vector2(x, z))],
-  );
-  for (const [i, j, k] of tris) {
-    for (const [y, ny] of [[0, -1], [b, 1]] as const)
-      push([[all[i][0], y, all[i][1]], [all[j][0], y, all[j][1]], [all[k][0], y, all[k][1]]], [0, ny, 0]);
+  const ringOf = (rr: number) => {
+    const ring: [number, number][] = [];
+    for (let i = 0; i < seg; i++) ring.push([cx + rr * Math.cos((-2 * Math.PI * i) / seg), cz + rr * Math.sin((-2 * Math.PI * i) / seg)]);
+    return ring;
+  };
+  for (const [y, ny, rr] of [[0, -1, r + cBot], [b, 1, r + cTop]] as const) {
+    const ring = ringOf(rr);
+    const all = [...outline, ...ring];
+    const tris = THREE.ShapeUtils.triangulateShape(
+      outline.map(([x, z]) => new THREE.Vector2(x, z)),
+      [ring.map(([x, z]) => new THREE.Vector2(x, z))],
+    );
+    for (const [i, j, k] of tris) push([[all[i][0], y, all[i][1]], [all[j][0], y, all[j][1]], [all[k][0], y, all[k][1]]], [0, ny, 0]);
   }
-  const walls = (loop: [number, number][], inward: boolean) => {
-    for (let i = 0; i < loop.length; i++) {
-      const p = loop[i], q = loop[(i + 1) % loop.length];
-      const mx = (p[0] + q[0]) / 2, mz = (p[1] + q[1]) / 2;
-      // outward normal of the material
-      let want: number[];
-      if (inward) want = [cx - mx, 0, cz - mz];
-      else want = [Math.abs(mx - L) < 1e-9 ? 1 : Math.abs(mx) < 1e-9 ? -1 : 0, 0, Math.abs(mz - h) < 1e-9 ? 1 : Math.abs(mz) < 1e-9 ? -1 : 0];
-      const A = [p[0], 0, p[1]], B = [q[0], 0, q[1]], C = [q[0], b, q[1]], D = [p[0], b, p[1]];
+  // outer walls
+  for (let i = 0; i < outline.length; i++) {
+    const p = outline[i], q = outline[(i + 1) % outline.length];
+    const mx = (p[0] + q[0]) / 2, mz = (p[1] + q[1]) / 2;
+    const want = [Math.abs(mx - L) < 1e-9 ? 1 : Math.abs(mx) < 1e-9 ? -1 : 0, 0, Math.abs(mz - h) < 1e-9 ? 1 : Math.abs(mz) < 1e-9 ? -1 : 0];
+    push([[p[0], 0, p[1]], [q[0], 0, q[1]], [q[0], b, q[1]]], want);
+    push([[p[0], 0, p[1]], [q[0], b, q[1]], [p[0], b, p[1]]], want);
+  }
+  // hole wall: bands between rings (y, radius), normal points into the hole
+  const bands: [number, number][] = [];
+  if (cBot > 0) bands.push([0, r + cBot]);
+  bands.push([cBot, r], [b - cTop, r]);
+  if (cTop > 0) bands.push([b, r + cTop]);
+  if (cBot === 0) bands[0] = [0, r];
+  if (cTop === 0) bands[bands.length - 1] = [b, r];
+  for (let s2 = 0; s2 + 1 < bands.length; s2++) {
+    const [y0, r0] = bands[s2], [y1, r1] = bands[s2 + 1];
+    const R0 = ringOf(r0), R1 = ringOf(r1);
+    for (let i = 0; i < seg; i++) {
+      const j = (i + 1) % seg;
+      const ang = (-2 * Math.PI * (i + 0.5)) / seg;
+      const want = [-Math.cos(ang), r1 > r0 ? 1 : r1 < r0 ? -1 : 0, -Math.sin(ang)];
+      const A = [R0[i][0], y0, R0[i][1]], B = [R0[j][0], y0, R0[j][1]], C = [R1[j][0], y1, R1[j][1]], D = [R1[i][0], y1, R1[i][1]];
       push([A, B, C], want);
       push([A, C, D], want);
     }
-  };
-  walls(outline, false);
-  walls(ring, true);
+  }
   return fromSoup(soup);
 }
 
