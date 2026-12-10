@@ -1,7 +1,7 @@
 /** Colour fields of the result view (review D3.2). */
 import { describe, expect, it } from 'vitest';
 import { DEFAULT_LIMITS } from '../src/core/evaluate';
-import { BASIC_FIELDS, colorize, fieldValue, FIXED_RANGE, localSafety, UTIL_STOPS, type FieldContext } from '../src/app/resultView';
+import { BASIC_FIELDS, colorize, deformScale, fieldValue, FIXED_RANGE, localSafety, UTIL_STOPS, type FieldContext } from '../src/app/resultView';
 import { initialView } from '../src/app/ResultScreen';
 
 const ctx: FieldContext = { E: 3500, nu: 0.35, allowable: 20, layerAllowable: 12, printDir: [0, 0, 1] };
@@ -33,5 +33,19 @@ describe('utilisation field', () => {
     expect(BASIC_FIELDS[0]).toBe('util');
     expect(initialView(false).field).toBe('util');
     expect(initialView(true).field).toBe('vm');
+  });
+});
+
+describe('deformation exaggeration (D3.3)', () => {
+  it('rounds the factor to 1 / 2 / 5 × 10ⁿ, never below 1, 1:1 on request, 0 when off', () => {
+    // 100 mm part, 0.04 mm displacement: raw 200 → 200
+    expect(deformScale(100, 0.04, true, false)).toBe(200);
+    // raw 8 / 0.83 ≈ 9.6 → 5
+    expect(deformScale(100, 0.83, true, false)).toBe(5);
+    // raw 8 / 0.03 ≈ 267 → 200
+    expect(deformScale(100, 0.03, true, false)).toBe(200);
+    expect(deformScale(100, 20, true, false)).toBe(1);
+    expect(deformScale(100, 0.04, true, true)).toBe(1);
+    expect(deformScale(100, 0.04, false, false)).toBe(0);
   });
 });

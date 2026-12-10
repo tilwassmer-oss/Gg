@@ -323,3 +323,18 @@ export function probeValues(d: ResultData, ci: number, p: Probe, f: Factors, c: 
     sf: localSafety(s, c),
   };
 }
+
+/**
+ * Exaggeration of the deformed shape: the largest displacement is drawn as ~8 % of the part size, rounded down
+ * to 1 / 2 / 5 × 10ⁿ so that the label is readable; never below 1 (large deformations are drawn as they are).
+ * trueScale = 1:1. Returns 0 when the deformed shape is off.
+ */
+export function deformScale(size: number, maxDisp: number, deformed: boolean, trueScale: boolean): number {
+  if (!deformed) return 0;
+  if (trueScale || !(maxDisp > 0)) return 1;
+  const raw = (0.08 * size) / maxDisp;
+  if (raw <= 1) return 1;
+  const p = 10 ** Math.floor(Math.log10(raw));
+  const m = raw / p;
+  return (m >= 5 ? 5 : m >= 2 ? 2 : 1) * p;
+}

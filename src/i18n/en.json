@@ -318,5 +318,8 @@
   "field.util": "Utilisation (% of allowable stress)",
   "legend.utilHelp": "How heavily each spot is loaded relative to the allowable stress. Fixed scale: 100 % = allowable stress reached, red from there. If the whole part is blue-green it has plenty of reserve.",
   "legend.allowable": "allowable {v} MPa",
-  "legend.allowableAbove": "allowable {v} MPa (above the scale)"
+  "legend.allowableAbove": "allowable {v} MPa (above the scale)",
+  "view.exaggerated": "× {f} exaggerated",
+  "view.trueScale": "1:1",
+  "view.maxDisp": "max. {v} mm"
 }

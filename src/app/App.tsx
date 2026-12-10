@@ -23,7 +23,7 @@ import { Icon, StepIcon, type IconName } from './icons';
 import { decodeProject, download, encodeProject, isProjectFile, PROJECT_EXT, ProjectError, type ProjectData } from './project';
 import { initialView, ResultPanel, ViewBar, type Convergence, type ForceUnit, type ViewState } from './ResultScreen';
 import {
-  autoRange, axisRange, BASIC_FIELDS, nodeLookup, probeValues, sectionView, surfaceView, type FieldContext, type Probe,
+  autoRange, axisRange, BASIC_FIELDS, deformScale, nodeLookup, probeValues, sectionView, surfaceView, type FieldContext, type Probe,
 } from './resultView';
 import { loadLimits, loadMaterials, saveLimits, saveMaterials, validMaterial } from './storage';
 
@@ -457,7 +457,7 @@ export function App() {
     const scale = { field, min, max, limits, sfBelow: view.sfBelow };
     const { colors, disp } = surfaceView(d, displayCase, f, fieldContext, scale);
     const size = modelSize(model.mesh);
-    const dispScale = view.deformed && ev.maxDisplacement > 0 ? (0.08 * size) / ev.maxDisplacement : 0;
+    const dispScale = deformScale(size, ev.maxDisplacement, view.deformed, view.trueScale);
     v.setResult({ positions: d.display.positions, indices: d.display.indices, colors, disp, dispScale, weakPoint: ev.weakPoint });
     if (view.section && lookup) {
       const sec = sectionView(d, lookup, view.section.axis, view.section.at, displayCase, f, fieldContext, scale);
@@ -1281,7 +1281,8 @@ export function App() {
           )}
           {showResult && result && ev && (
             <ViewBar view={{ ...view, field }} onView={setView} ev={ev} limits={limits} advanced={advanced}
-              layerActive={!!layerVec} range={range} axisRange={(a) => axisRange(result.data, a)} allowable={ev.allowable} />
+              layerActive={!!layerVec} range={range} axisRange={(a) => axisRange(result.data, a)} allowable={ev.allowable}
+              deformFactor={deformScale(modelSize(model!.mesh), ev.maxDisplacement, view.deformed, view.trueScale)} maxDisp={ev.maxDisplacement} />
           )}
           {showResult && advanced && view.probeMode && <div class="probe-hint">{t('probe.hint')}</div>}
         </div>

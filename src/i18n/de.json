@@ -318,5 +318,8 @@
   "field.util": "Auslastung (% der zulässigen Spannung)",
   "legend.utilHelp": "Wie stark jede Stelle im Verhältnis zur zulässigen Spannung belastet ist. Feste Skala: 100 % = zulässige Spannung erreicht, ab da rot. Ist das ganze Teil blau-grün, hat es viel Reserve.",
   "legend.allowable": "zulässig {v} MPa",
-  "legend.allowableAbove": "zulässig {v} MPa (über der Skala)"
+  "legend.allowableAbove": "zulässig {v} MPa (über der Skala)",
+  "view.exaggerated": "× {f} überhöht",
+  "view.trueScale": "1:1",
+  "view.maxDisp": "max. {v} mm"
 }

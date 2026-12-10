@@ -22,6 +22,8 @@ export interface ViewState {
   caseSel: CaseSel;
   field: Field;
   deformed: boolean;
+  /** draw the deformation 1:1 instead of exaggerated */
+  trueScale: boolean;
   section: { axis: Axis; at: number } | null;
   /** manual colour range, null = automatic */
   scale: { min: number; max: number } | null;
@@ -30,7 +32,7 @@ export interface ViewState {
 }
 
 export const initialView = (advanced = false): ViewState => ({
-  factor: 1, caseSel: 0, field: advanced ? 'vm' : 'util', deformed: true, section: null, scale: null, sfBelow: null, probeMode: false,
+  factor: 1, caseSel: 0, field: advanced ? 'vm' : 'util', deformed: true, trueScale: false, section: null, scale: null, sfBelow: null, probeMode: false,
 });
 
 export interface Convergence {
@@ -390,6 +392,9 @@ export function ViewBar(props: {
   axisRange: (axis: Axis) => [number, number];
   /** allowable stress in MPa, marked on the stress scale */
   allowable: number;
+  /** exaggeration of the drawn deformation (0 = off) and the real largest displacement in mm */
+  deformFactor: number;
+  maxDisp: number;
 }) {
   const { view, advanced } = props;
   const set = (p: Partial<ViewState>) => props.onView({ ...view, ...p });
@@ -421,6 +426,13 @@ export function ViewBar(props: {
           <input type="checkbox" checked={view.deformed} onChange={(e) => set({ deformed: (e.target as HTMLInputElement).checked })} />
           {t('result.showDeformed')}
         </label>
+        {view.deformed && (
+          <span class="seg deform-info">
+            <span class="seg-label">{props.deformFactor > 1 ? t('view.exaggerated', { f: fmt(props.deformFactor, 0) }) : t('view.trueScale')}
+              {' · '}{t('view.maxDisp', { v: fmt(props.maxDisp, props.maxDisp >= 1 ? 2 : 3) })}</span>
+            <button class={view.trueScale ? 'on' : ''} aria-pressed={view.trueScale} onClick={() => set({ trueScale: !view.trueScale })}>1:1</button>
+          </span>
+        )}
         <div class="seg" role="group" aria-label={t('view.section')}>
           <span class="seg-label">{t('view.section')}</span>
           <button class={!sec ? 'on' : ''} onClick={() => set({ section: null })}>{t('view.off')}</button>
