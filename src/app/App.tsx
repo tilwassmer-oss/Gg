@@ -12,7 +12,7 @@ import {
   subMesh, triangleAdjacency, triangleComponents, triangleNormal, type TriMesh, type Vec3,
 } from '../core/mesh';
 import type { SupportType } from '../core/supports';
-import { evaluateScenario, factors, RESULT_VERSION } from '../core/whatif';
+import { evaluateScenario, factors, loadScaling, RESULT_VERSION, scaleResult, type ScalableLoad } from '../core/whatif';
 import { fmt, getLang, onLangChange, setLang, t, type Key } from '../i18n';
 import { Viewer, type ArrowSpec, type Marking } from '../viewer/viewer';
 import type { PublicResult, WorkerOut } from '../worker/analysis.worker';
@@ -104,6 +104,28 @@ interface StoredResult {
 }
 
 let nextId = 1;
+
+/** identity of a triangle selection (arrays are replaced, never mutated, when a region changes) */
+const regionIds = new WeakMap<number[], number>();
+let nextRegion = 1;
+function regionId(tris: number[]): number {
+  let id = regionIds.get(tris);
+  if (id === undefined) regionIds.set(tris, (id = nextRegion++));
+  return id;
+}
+
+/** loads reduced to case, magnitude and everything else (for rescaling a result instead of recomputing) */
+function scalableLoads(ls: LoadRegion[]): ScalableLoad[] {
+  return ls.map((l) => {
+    const torque = l.kind === 'torque';
+    return {
+      case: l.case,
+      magnitude: torque ? l.torqueNm : l.kg,
+      key: JSON.stringify([regionId(l.triangles), l.shape, l.center ?? null, l.radius, l.kind, l.dir,
+        l.dir === 'custom' ? l.vec : null, l.kind === 'remote' ? l.point : null]),
+    };
+  });
+}
 
 type PrintPreset = 'solid' | 'light' | 'standard' | 'strong';
 /** typical slicer settings: wall = perimeters × 0.4 mm line width */
@@ -322,11 +344,15 @@ export function App() {
   // a result stays valid as long as geometry, supports, loads and self weight are unchanged; material and print
   // direction are handled exactly by the evaluation. A different resolution (or switching Essential/Advanced) keeps
   // the result – "Neu berechnen" uses the new one.
+  // Only load magnitudes changed (same ratio within each case): the result is rescaled instead of recomputed.
   const s = storedRes;
-  const result =
-    s && s.model === model && s.supports === supports && s.loads === loads && s.selfWeight === selfWeight
-      ? s.res
-      : null;
+  const sameSetup = !!s && s.model === model && s.supports === supports && s.selfWeight === selfWeight;
+  const scaled = useMemo(() => {
+    if (!s || !sameSetup || s.loads === loads) return null;
+    const lambda = loadScaling(scalableLoads(s.loads), scalableLoads(loads), s.res.data.base.cases.length);
+    return lambda ? { ...s.res, data: scaleResult(s.res.data, lambda) } : null;
+  }, [s, sameSetup, loads]);
+  const result = sameSetup ? (s!.loads === loads ? s!.res : scaled) : null;
   const showResult = screen === 'result' && !!result;
 
   // viewer lifecycle

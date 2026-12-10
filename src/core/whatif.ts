@@ -328,3 +328,56 @@ export function reactionsFor(d: ResultData, sc: Scenario): Vec3[] {
   const f = factors(d, { ...sc, caseIndex: ci });
   return d.reactions.map((r) => [0, 1, 2].map((k) => f.rhoScale * r.G[k] + f.lambda * (r.L[ci]?.[k] ?? 0)) as Vec3);
 }
+
+/** A load reduced to what matters for rescaling: its case, its magnitude and everything else as a key. */
+export interface ScalableLoad {
+  case: number;
+  /** kg for forces, N·m for torques */
+  magnitude: number;
+  /** all other properties (region, kind, direction, point, …); equal keys = same load up to its magnitude */
+  key: string;
+}
+
+/**
+ * Factors per load case that turn the computed loads into the edited ones, or null if a new analysis is needed.
+ * Possible when only magnitudes changed and, within each case, all loads changed by the same ratio (always the case
+ * with one load per case). Linear elasticity: every case field then simply scales with its factor.
+ */
+export function loadScaling(computed: ScalableLoad[], edited: ScalableLoad[], nCases: number): number[] | null {
+  if (computed.length !== edited.length) return null;
+  const lambda: (number | null)[] = new Array(nCases).fill(null);
+  for (let i = 0; i < computed.length; i++) {
+    const a = computed[i], b = edited[i];
+    if (a.key !== b.key || a.case !== b.case || a.case < 0 || a.case >= nCases) return null;
+    if (!(a.magnitude !== 0) || !(b.magnitude !== 0)) {
+      if (a.magnitude === b.magnitude) continue; // both zero: nothing to scale
+      return null; // a load switched on or off changes the case shape
+    }
+    const l = b.magnitude / a.magnitude;
+    const prev = lambda[a.case];
+    if (prev === null) lambda[a.case] = l;
+    else if (Math.abs(l - prev) > 1e-9 * Math.abs(prev)) return null;
+  }
+  return lambda.map((l) => l ?? 1);
+}
+
+/** The result for loads scaled per case (see loadScaling); self weight and the geometry stay as they are. */
+export function scaleResult(d: ResultData, lambda: number[]): ResultData {
+  if (lambda.every((l) => l === 1)) return d;
+  const sc = (f: CaseFields, l: number): CaseFields => (l === 1 ? f : {
+    sL: f.sL.map((v) => v * l), uL: f.uL.map((v) => v * l),
+  });
+  return {
+    ...d,
+    base: {
+      ...d.base,
+      cases: d.base.cases.map((c, i) => {
+        const l = lambda[i] ?? 1;
+        return { ...c, totalKg: c.totalKg * l, forceN: c.forceN * l, torqueNmm: c.torqueNmm * l, compliance: c.compliance * l * l };
+      }),
+    },
+    nodes: { ...d.nodes, cases: d.nodes.cases.map((f, i) => sc(f, lambda[i] ?? 1)) },
+    display: { ...d.display, cases: d.display.cases.map((f, i) => sc(f, lambda[i] ?? 1)) },
+    reactions: d.reactions.map((r) => ({ G: r.G, L: r.L.map((v, i) => v.map((x) => x * (lambda[i] ?? 1)) as Vec3) })),
+  };
+}
