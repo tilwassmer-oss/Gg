@@ -206,7 +206,9 @@ export function ResultPanel(props: {
   const [showAllMat, setShowAllMat] = useState(false);
   const [allCategories, setAllCategories] = useState(false);
   const scen = { limits: props.limits, caseIndex: sel, factor: view.factor, printDir: props.printVec };
-  const shown = comparedMaterials(props.materials, props.material, allCategories);
+  // several materials (review D2.4): no comparison – swapping the main material needs a new analysis
+  const parts = d.base.parts ?? [];
+  const shown = parts.length ? [] : comparedMaterials(props.materials, props.material, allCategories);
   // the print direction (layer check) only applies to plastics
   const rows = useMemo(() => shown.map((m) => compareMaterials(d, [m], { ...scen, printDir: printable(m) ? props.printVec : null })[0]),
     [res, shown.map((m) => m.id).join(), props.materials, view.factor, sel, props.limits, props.printVec]);
@@ -377,6 +379,17 @@ export function ResultPanel(props: {
         </section>
       )}
 
+      {parts.length > 0 ? (
+        <section>
+          <h3>{t('parts.title')} <Info text={help('parts.help', !advanced)} /></h3>
+          <table class="compare parts">
+            <tbody>
+              <tr class="current"><td>{t('parts.main')}</td><td>{matName(props.material)}</td></tr>
+              {parts.map((p) => <tr><td>{p.name}</td><td>{matName(p.material)}</td></tr>)}
+            </tbody>
+          </table>
+        </section>
+      ) : (
       <section>
         <h3>{t('compare.title')} <Info text={help('compare.help', !advanced)} /></h3>
         <table class="compare">
@@ -403,6 +416,7 @@ export function ResultPanel(props: {
             onChange={(e) => setAllCategories((e.target as HTMLInputElement).checked)} />{t('compare.allCategories')}</label>
         )}
       </section>
+      )}
 
       <section class="actions">
         <SaveMenu onSave={props.onSave} />
@@ -523,6 +537,8 @@ function ReactionTab(props: {
 /** Toolbar over the 3D view: field, deformed shape, section plane, probes, legend. */
 export function ViewBar(props: {
   view: ViewState;
+  /** several materials: the allowable stress differs per body (review D2.4) */
+  multiMaterial?: boolean;
   onView: (v: ViewState) => void;
   ev: Evaluation;
   limits: Limits;
@@ -612,7 +628,7 @@ export function ViewBar(props: {
               {view.field === 'tc' && <b class="lg-word comp">{t('legend.compression')}</b>}
               <span>{fmt(min, dec(min))}</span>
               <div class={`ramp ${SIGNED[view.field] ? 'diverging' : ''}`} style={view.field === 'util' ? { background: rampCss(UTIL_STOPS) } : undefined}>
-                {view.field === 'vm' && max > min && props.allowable > min && props.allowable <= max && (
+                {view.field === 'vm' && !props.multiMaterial && max > min && props.allowable > min && props.allowable <= max && (
                   <span class="ramp-mark" style={{ left: `${(100 * (props.allowable - min)) / (max - min)}%` }}
                     title={t('legend.allowable', { v: fmt(props.allowable, 1) })} />
                 )}
@@ -622,7 +638,8 @@ export function ViewBar(props: {
               <Info text={help(view.field === 'vm' ? 'legend.stressHelp' : view.field === 'disp' ? 'legend.dispHelp' : view.field === 'util' ? 'legend.utilHelp' : `field.${view.field}Help` as Key, !advanced)} align="right" up />
             </div>
             {view.field === 'vm' && (
-              <div class="lg-allow">{t(props.allowable > max ? 'legend.allowableAbove' : 'legend.allowable', { v: fmt(props.allowable, 1) })}</div>
+              <div class="lg-allow">{props.multiMaterial ? t('legend.allowablePerMaterial')
+                : t(props.allowable > max ? 'legend.allowableAbove' : 'legend.allowable', { v: fmt(props.allowable, 1) })}</div>
             )}
             {props.hasExcluded && !['disp', 'ux', 'uy', 'uz'].includes(view.field) && (
               <div class="legend-opt"><span class="chip excluded" />{t('legend.excluded')}<Info text={help('legend.excludedHelp', !advanced)} align="right" up /></div>

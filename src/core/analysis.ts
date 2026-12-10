@@ -12,7 +12,7 @@ import { mapSupport, PENALTY_ALPHA, rigidRank, type SupportInput } from './suppo
 import { buildHex8, type Hex8 } from './hex8';
 import { densityToTonPerMm3, G_MM_S2, type Material } from './materials';
 import { cylinderFit, meshBBox, meshVolume, subdivideForDisplay, type TriMesh, type Vec3 } from './mesh';
-import { countSolid, voxelize, voxelSizeForTarget, type VoxelGrid } from './voxelize';
+import { cellFractions, countSolid, voxelize, voxelSizeForTarget, type VoxelGrid } from './voxelize';
 
 export type Mode = 'fast' | 'accurate';
 
@@ -47,6 +47,17 @@ export interface AnalysisInput {
   print?: PrintStructure | null;
   /** use the sub-voxel fill fractions (default true; false = plain voxel body, for comparisons) */
   fractions?: boolean;
+  /**
+   * Bodies with their own material (review D2.4). Every solid cell takes the material of the body that fills most
+   * of it; cells of no listed body have `material`. Bodies are bonded where they touch.
+   */
+  parts?: AnalysisPart[];
+}
+
+export interface AnalysisPart {
+  name: string;
+  mesh: TriMesh;
+  material: Material;
 }
 
 export const SMOOTH_PASSES = 1;
@@ -56,7 +67,7 @@ export const EXCLUDE_FAST_VOXELS = 2;
 export type Stage = 'voxelize' | 'setup' | 'solveLoad' | 'solveWeight' | 'post';
 export type ProgressFn = (stage: Stage, fraction: number) => void;
 
-export type WarningCode = 'floatingRemoved' | 'thinWalls' | 'notConverged' | 'loadOnRemoved' | 'coarse' | 'unmapped';
+export type WarningCode = 'floatingRemoved' | 'thinWalls' | 'notConverged' | 'loadOnRemoved' | 'coarse' | 'unmapped' | 'nuMixed';
 
 /** share of the surface not represented by the voxels above which a warning is given */
 export const UNMAPPED_WARN = 0.005;
@@ -161,7 +172,11 @@ function filterComponents(g: VoxelGrid, fixedGridNodes: Iterable<number>): { occ
 }
 
 /** Averaged nodal stresses (6 per node) from nodal displacements. */
-export function nodalStress(L: Level, hex: Hex8, E: number, u: Float64Array, weight?: Float64Array): Float64Array {
+export function nodalStress(
+  L: Level, hex: Hex8, E: number, u: Float64Array, weight?: Float64Array,
+  /** per element: E relative to `E`, material index; per node: material it is evaluated with (multi-material) */
+  mat?: { elE: Float64Array; elMat: Uint8Array; nodeMat: Uint8Array },
+): Float64Array {
   const s = new Float64Array(L.nNodes * 6);
   const cnt = new Float64Array(L.nNodes);
   const ue = new Float64Array(24);
@@ -174,14 +189,17 @@ export function nodalStress(L: Level, hex: Hex8, E: number, u: Float64Array, wei
     }
     // elements are weighted with their fill fraction, so nearly empty boundary voxels count little
     const wq = weight ? weight[e] : 1;
+    const fe = mat ? f * mat.elE[e] : f;
     for (let k = 0; k < 8; k++) {
       const n = L.elNodes[e * 8 + k];
+      // at a material boundary each node averages only the elements of its own material (no smeared stress jump)
+      if (mat && mat.elMat[e] !== mat.nodeMat[n]) continue;
       const base = k * 144;
       for (let r = 0; r < 6; r++) {
         let v = 0;
         const row = base + r * 24;
         for (let c = 0; c < 24; c++) v += S[row + c] * ue[c];
-        s[n * 6 + r] += wq * f * v;
+        s[n * 6 + r] += wq * fe * v;
       }
       cnt[n] += wq;
     }
@@ -196,7 +214,7 @@ export function nodalStress(L: Level, hex: Hex8, E: number, u: Float64Array, wei
  * smoothing), so bending stresses at flat surfaces are not pulled towards the interior.
  * This removes the artificial peaks at re-entrant voxel corners of staircase surfaces.
  */
-export function smoothNodal(L: Level, g: VoxelGrid, occ: Uint8Array, s: Float64Array, passes: number): Float64Array {
+export function smoothNodal(L: Level, g: VoxelGrid, occ: Uint8Array, s: Float64Array, passes: number, nodeMat?: Uint8Array): Float64Array {
   if (passes <= 0) return s;
   const gx = g.nx + 1, gy = g.ny + 1, gz = g.nz + 1;
   const { nx, ny, nz } = g;
@@ -241,7 +259,7 @@ export function smoothNodal(L: Level, g: VoxelGrid, occ: Uint8Array, s: Float64A
         const ax = qi >> 1;
         if (q < 0 || normalAxes[n] & (1 << ax)) continue;
         const m = L.gridToNode[q];
-        if (m < 0 || (surface[n] && !surface[m])) continue;
+        if (m < 0 || (surface[n] && !surface[m]) || (nodeMat && nodeMat[m] !== nodeMat[n])) continue;
         // edges of thin walls have an oblique normal: a neighbour along an axis in which the two normals point in
         // opposite directions lies on the other face of the wall (opposite bending stress), not on the same surface
         if (surface[n] && nrm[n * 3 + ax] * nrm[m * 3 + ax] < 0) continue;
@@ -395,12 +413,52 @@ export function runAnalysis(inp: AnalysisInput, progress: ProgressFn = () => {},
   const hex = hexFor(material.nu);
   const E = material.E;
   const cw = cellWeights(grid, occ, inp.print ?? null);
+  // review D2.4: material per cell (0 = main material, i + 1 = parts[i]); stiffness and mass scaled per cell
+  const parts = inp.parts ?? [];
+  const mats = [material, ...parts.map((p) => p.material)];
+  let cellMat: Uint8Array | null = null;
+  if (parts.length) {
+    cellMat = new Uint8Array(occ.length);
+    const pf = parts.map((p) => cellFractions(p.mesh, grid));
+    for (let c = 0; c < occ.length; c++) {
+      if (!occ[c]) continue;
+      let rest = grid.frac ? grid.frac[c] : 1;
+      for (const f of pf) rest -= f[c];
+      let best = 0, bv = rest;
+      pf.forEach((f, i) => { if (f[c] > bv) { bv = f[c]; best = i + 1; } });
+      cellMat[c] = best;
+      const r = mats[best].E / E;
+      cw.stiff[c] *= r;
+    }
+    // one element matrix for all materials (Poisson's ratio of the main material)
+    if (parts.some((p) => Math.abs(p.material.nu - material.nu) > 0.06)) warnings.push('nuMixed');
+  }
   const L0 = buildLevel(grid.nx, grid.ny, grid.nz, h, cw.stiff, hex.K, E, true);
   const elGeom = new Float64Array(L0.nEl), elMass = new Float64Array(L0.nEl);
   let geomSum = 0, massSum = 0;
   for (let e = 0; e < L0.nEl; e++) {
     elGeom[e] = cw.geom[L0.elCell[e]];
     elMass[e] = cw.mass[L0.elCell[e]];
+  }
+  let matInfo: { elE: Float64Array; elMat: Uint8Array; nodeMat: Uint8Array } | undefined;
+  if (cellMat) {
+    const nm = mats.length;
+    const elMat = new Uint8Array(L0.nEl), elE = new Float64Array(L0.nEl);
+    const share = new Float64Array(L0.nNodes * nm);
+    for (let e = 0; e < L0.nEl; e++) {
+      const m = cellMat[L0.elCell[e]];
+      elMat[e] = m;
+      elE[e] = mats[m].E / E;
+      for (let a = 0; a < 8; a++) share[L0.elNodes[e * 8 + a] * nm + m] += elGeom[e];
+    }
+    // a node is evaluated with the material that fills most of its surroundings
+    const nodeMat = new Uint8Array(L0.nNodes);
+    for (let n = 0; n < L0.nNodes; n++) {
+      let best = 0;
+      for (let m = 1; m < nm; m++) if (share[n * nm + m] > share[n * nm + best]) best = m;
+      nodeMat[n] = best;
+    }
+    matInfo = { elE, elMat, nodeMat };
   }
   // over all cells: with zero infill the inner cells carry nothing and are no elements
   let nKept = 0;
@@ -516,7 +574,8 @@ export function runAnalysis(inp: AnalysisInput, progress: ProgressFn = () => {},
     // (components that are not held are dropped, their share of the mass with them)
     const massPerWeight = (rho * solidVolume) / (massSum * (nSolid0 / Math.max(1, nKept))); // t
     for (let e = 0; e < L0.nEl; e++) {
-      const fn = (massPerWeight * elMass[e] * G_MM_S2) / 8; // N per node
+      const dens = matInfo ? mats[matInfo.elMat[e]].density / material.density : 1;
+      const fn = (massPerWeight * elMass[e] * dens * G_MM_S2) / 8; // N per node
       for (let a = 0; a < 8; a++) {
         const n3 = L0.elNodes[e * 8 + a] * 3;
         fG[n3] += fn * g[0];
@@ -598,7 +657,7 @@ export function runAnalysis(inp: AnalysisInput, progress: ProgressFn = () => {},
   progress('post', 0);
   const passes = inp.smoothPasses ?? SMOOTH_PASSES;
   const stressOf = (uu: Float64Array) => {
-    const sn = smoothNodal(L0, grid, occ, nodalStress(L0, hex, E, uu, elGeom), passes);
+    const sn = smoothNodal(L0, grid, occ, nodalStress(L0, hex, E, uu, elGeom, matInfo), passes, matInfo?.nodeMat);
     extrapolateToSurface(L0, grid, occ, sn);
     return sn;
   };
@@ -693,16 +752,41 @@ export function runAnalysis(inp: AnalysisInput, progress: ProgressFn = () => {},
   const um = unmappedTriangles({ ...grid, occ }, mesh);
   if (um.share > UNMAPPED_WARN) warnings.push('unmapped');
 
+  // material of each display point: the solid cells around it vote (surface points lie on cell faces)
+  let dispPart: Uint8Array | undefined;
+  if (cellMat) {
+    const P = disp.positions, np = P.length / 3;
+    dispPart = new Uint8Array(np);
+    const votes = new Float64Array(mats.length);
+    for (let v = 0; v < np; v++) {
+      votes.fill(0);
+      for (let a = 0; a < 8; a++) {
+        const ix = Math.floor((P[v * 3] - grid.origin[0]) / h + ((a & 1) ? 0.25 : -0.25));
+        const iy = Math.floor((P[v * 3 + 1] - grid.origin[1]) / h + (((a >> 1) & 1) ? 0.25 : -0.25));
+        const iz = Math.floor((P[v * 3 + 2] - grid.origin[2]) / h + ((a >> 2) ? 0.25 : -0.25));
+        if (ix < 0 || iy < 0 || iz < 0 || ix >= grid.nx || iy >= grid.ny || iz >= grid.nz) continue;
+        const c = ix + grid.nx * (iy + grid.ny * iz);
+        if (occ[c]) votes[cellMat[c]] += 1;
+      }
+      let best = 0;
+      for (let m = 1; m < mats.length; m++) if (votes[m] > votes[best]) best = m;
+      dispPart[v] = best;
+    }
+  }
   const data: ResultData = {
     version: RESULT_VERSION,
     base: {
       E, nu: material.nu, density: material.density, selfWeight: !!uG,
       volume, solidVolume, voxelSize: h, voxels: L0.nEl, dofs: nDof, iterations,
       seconds: (performance.now() - t0) / 1000, warnings: [...new Set(warnings)], cases: caseInfo,
+      ...(parts.length ? { parts: parts.map((p) => ({ name: p.name, material: p.material, volume: Math.abs(meshVolume(p.mesh)) })) } : {}),
     },
     grid: { nx: grid.nx, ny: grid.ny, nz: grid.nz, h, origin: grid.origin, occ },
-    nodes: { grid: L0.nodeGrid, candidate, sG: nodeSG, uG: nodeUG, cases: nodeCases },
-    display: { positions: disp.positions, indices: disp.indices, sG: sampled[0], uG: sampled[1], cases: dispCases },
+    nodes: { grid: L0.nodeGrid, candidate, sG: nodeSG, uG: nodeUG, cases: nodeCases, ...(matInfo ? { part: matInfo.nodeMat } : {}) },
+    display: {
+      positions: disp.positions, indices: disp.indices, sG: sampled[0], uG: sampled[1], cases: dispCases,
+      ...(dispPart ? { part: dispPart } : {}),
+    },
     reactions,
   };
   const ev = evaluateScenario(data, { material, limits, caseIndex: 0, factor: 1 });

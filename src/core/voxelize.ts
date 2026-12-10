@@ -47,6 +47,31 @@ export function voxelSizeForTarget(volume: number, target: number, bbox?: BBox):
 /** Sub-rays per cell edge for the fill fractions (SUB² rays per cell column). */
 export const SUB = 4;
 
+/** Fill fraction per cell from the z rays (SUB² rays per cell column). */
+function fractionsFromRays(zc: { ra: number; iv: (number[] | undefined)[] }, nx: number, ny: number, nz: number): Float32Array {
+  const S = SUB, wRay = 1 / (S * S);
+  const frac = new Float32Array(nx * ny * nz);
+  for (let r = 0; r < zc.iv.length; r++) {
+    const iv = zc.iv[r];
+    if (!iv) continue;
+    const ci = Math.floor((r % zc.ra) / S) + nx * Math.floor(Math.floor(r / zc.ra) / S);
+    for (let q = 0; q < iv.length; q += 2) {
+      const a = Math.max(0, iv[q]), b = Math.min(nz, iv[q + 1]);
+      for (let k = Math.floor(a); k < b; k++) {
+        const ov = Math.min(b, k + 1) - Math.max(a, k);
+        if (ov > 0) frac[ci + nx * ny * k] += ov * wRay;
+      }
+    }
+  }
+  for (let c = 0; c < frac.length; c++) if (frac[c] > 1) frac[c] = 1;
+  return frac;
+}
+
+/** Fill fraction of each cell of grid `g` covered by mesh `m` (used to give the cells of a body its material). */
+export function cellFractions(m: TriMesh, g: Pick<VoxelGrid, 'nx' | 'ny' | 'nz' | 'h' | 'origin'>): Float32Array {
+  return fractionsFromRays(castRays(m, g.origin, [g.nx, g.ny, g.nz], g.h, 2), g.nx, g.ny, g.nz);
+}
+
 /**
  * Inside intervals along rays parallel to `axis`, SUB×SUB rays per cell column. Returns per ray (index
  * a + ra*b over the two other axes in cyclic order) the flat list [z0, z1, z0, z1, ...] in cell units along
@@ -135,26 +160,11 @@ export function voxelize(m: TriMesh, h: number): VoxelGrid {
   const [nx, ny, nz] = dims;
   const N = nx * ny * nz;
   const strides = [1, nx, nx * ny];
-  const S = SUB, wRay = 1 / (S * S);
-  const frac = new Float32Array(N);
+  const S = SUB;
   const zc = castRays(m, origin, dims, h, 2);
-  for (let r = 0; r < zc.iv.length; r++) {
-    const iv = zc.iv[r];
-    if (!iv) continue;
-    const ci = Math.floor((r % zc.ra) / S) + nx * Math.floor(Math.floor(r / zc.ra) / S);
-    for (let q = 0; q < iv.length; q += 2) {
-      const a = Math.max(0, iv[q]), b = Math.min(nz, iv[q + 1]);
-      for (let k = Math.floor(a); k < b; k++) {
-        const ov = Math.min(b, k + 1) - Math.max(a, k);
-        if (ov > 0) frac[ci + nx * ny * k] += ov * wRay;
-      }
-    }
-  }
+  const frac = fractionsFromRays(zc, nx, ny, nz);
   const occ = new Uint8Array(N);
-  for (let c = 0; c < N; c++) {
-    if (frac[c] > 1) frac[c] = 1;
-    if (frac[c] >= 0.5 - 1e-6) occ[c] = 1;
-  }
+  for (let c = 0; c < N; c++) if (frac[c] >= 0.5 - 1e-6) occ[c] = 1;
   // surface offsets at run ends: per cell, axis and side (lo = 0, hi = 1): sum of offsets and ray counts
   const endSum = new Float32Array(N * 6), endCnt = new Uint16Array(N * 6);
   for (let ax = 0; ax < 3; ax++) {

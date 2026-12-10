@@ -506,3 +506,8 @@ table.mat tr.sel td { background: var(--accent-soft, rgba(13, 148, 136, 0.08)); 
 .select-bar button.icon:disabled { opacity: 0.35; cursor: default; }
 .select-bar .sel-apply { align-self: stretch; display: flex; justify-content: center; }
 .select-bar .sel-apply:disabled { opacity: 0.5; }
+/* material per body (D2.4) */
+.objects li { flex-wrap: wrap; }
+.objects .body-mat { flex-basis: 100%; display: flex; align-items: center; gap: 6px; margin: 0; }
+.objects .body-mat select { flex: 1; min-width: 0; }
+table.compare.parts td:last-child { text-align: right; font-weight: 600; }

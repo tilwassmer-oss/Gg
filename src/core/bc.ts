@@ -161,12 +161,16 @@ export function unmappedTriangles(g: VoxelGrid, m: TriMesh): { triangles: number
   for (let t = 0; t < nT; t++) {
     const A = triangleNormal(m, t, n);
     if (!(A > 0)) continue;
-    total += A;
     for (let d = 0; d < 3; d++) {
       a[d] = p[ix[t * 3] * 3 + d];
       b[d] = p[ix[t * 3 + 1] * 3 + d];
       c[d] = p[ix[t * 3 + 2] * 3 + d];
     }
+    // inner faces (two touching bodies of an assembly): solid on both sides, nothing to represent
+    const cell = (s: number) => [0, 1, 2].map((d) => Math.floor(((a[d] + b[d] + c[d]) / 3 + s * 0.5 * h * n[d] - origin[d]) / h));
+    const [o1, o2] = [cell(1), cell(-1)];
+    if (solid(o1[0], o1[1], o1[2]) && solid(o2[0], o2[1], o2[2])) continue;
+    total += A;
     const lo = [0, 0, 0], hi = [0, 0, 0];
     for (let d = 0; d < 3; d++) {
       lo[d] = Math.max(0, Math.floor((Math.min(a[d], b[d], c[d]) - 1.87 * h - origin[d]) / h));

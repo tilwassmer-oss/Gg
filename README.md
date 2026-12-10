@@ -7,7 +7,15 @@ und wo es zuerst versagt. Läuft komplett im Browser – keine Installation, kei
 
 1. **Modell** laden (STL/STEP/OBJ/3MF, mm). Enthält die Datei mehrere Körper, wird jeder als
    *Testobjekt*, *Umgebung* oder *Entfernen* zugeordnet (Knöpfe oder Klick im 3D-Fenster). Mehrere
-   Testobjekte werden zu einem Teil vereinigt; Umgebungskörper werden halbtransparent angezeigt, nicht
+   Testobjekte werden zu einem Teil vereinigt und gelten an den Berührflächen als fest verbunden (verklebt). Jedes
+   Testobjekt kann ein **eigenes Material** bekommen (z. B. PLA-Körper mit Stahlstift; „wie oben“ = Material aus
+   Schritt 2). Jede Zelle bekommt das Material des Körpers, der sie am meisten füllt (eigene Strahlen je Körper auf
+   demselben Gitter); Steifigkeit und Eigengewicht werden je Zelle skaliert, Spannungen an Materialgrenzen nur aus den
+   Elementen des eigenen Materials gemittelt und mit dessen zulässiger Spannung bewertet. Grenzen: ein gemeinsames ν
+   (das des Hauptmaterials; Hinweis ab 0,06 Unterschied), kein Kontakt/Gleiten, Materialvergleich und
+   Material-Was-wäre-wenn entfallen (ein anderes Hauptmaterial braucht eine neue Rechnung). Prüfung: Kragarm halb PLA,
+   halb 10-fach steif → Durchbiegung 0,881 statt 0,8875 (Balkentheorie). Code: `parts` in `src/core/analysis.ts`.
+   Umgebungskörper werden halbtransparent angezeigt, nicht
    mitgerechnet, und ihre Berührflächen werden als Halterung bzw. Last vorgeschlagen. Danach ersetzt
    eine Objektliste (mit ✕) die Ablagefläche. Bei OBJ-Dateien gibt es das Häkchen *Oben ist Y*: viele
    Programme speichern OBJ mit Y nach oben, BreakPoint nimmt Z als oben („nach unten“ = −Z).
@@ -145,6 +153,7 @@ npm run preview    # gebaute Seite lokal ansehen
 node e2e/smoke.mjs http://localhost:4173/ /tmp      # Browser-End-to-End-Test (Playwright)
 node e2e/advanced.mjs http://localhost:4173/ /tmp   # dto. für den Advanced-Modus
 node e2e/select.mjs http://localhost:4173/ /tmp     # Pinsel/Lasso, Rückgängig, Übernehmen
+node e2e/parts.mjs http://localhost:4173/ /tmp      # Baugruppe mit zwei Materialien, Speichern/Öffnen
 ```
 
 Deployment: GitHub Actions (`.github/workflows/ci.yml`) testet jeden Push und veröffentlicht den

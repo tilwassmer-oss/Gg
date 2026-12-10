@@ -32,6 +32,13 @@ export interface FieldContext {
   allowable: number;
   layerAllowable: number | null;
   printDir: Vec3 | null;
+  /** contexts of the bodies with their own material (part index i + 1), review D2.4 */
+  parts?: FieldContext[];
+}
+
+/** Context for part index k (0 = main material). */
+export function ctxFor(c: FieldContext, k: number | undefined): FieldContext {
+  return k && c.parts ? c.parts[k - 1] ?? c : c;
 }
 
 /** Scalar value of a field from stress tensor s (6) and displacement u (3). */
@@ -164,7 +171,7 @@ export function autoRange(d: ResultData, ci: number, field: Field, f: Factors, c
     if (!d.nodes.candidate[i]) continue;
     stressAt(src.sG, src.sL, i, f, s);
     dispAt(src.uG, src.uL, i, f, u);
-    const v = fieldValue(field, s, u, c);
+    const v = fieldValue(field, s, u, ctxFor(c, d.nodes.part?.[i]));
     if (v < lo) lo = v;
     if (v > hi) hi = v;
   }
@@ -220,7 +227,7 @@ export function surfaceView(
     dispAt(src.uG, src.uL, i, f, u);
     disp[i * 3] = u[0]; disp[i * 3 + 1] = u[1]; disp[i * 3 + 2] = u[2];
     if (excluded?.[i] && sc.field !== 'disp' && sc.field !== 'ux' && sc.field !== 'uy' && sc.field !== 'uz') colors.set(EXCLUDED_RGB, i * 3);
-    else colorize(sc, fieldValue(sc.field, s, u, c), colors, i * 3);
+    else colorize(sc, fieldValue(sc.field, s, u, ctxFor(c, d.display.part?.[i])), colors, i * 3);
   }
   return { colors, disp };
 }
@@ -273,7 +280,7 @@ export function sectionView(
       dispAt(src.uG, src.uL, n0, f, u0); dispAt(src.uG, src.uL, n1, f, u1);
       for (let i = 0; i < 6; i++) s0[i] = (1 - t) * s0[i] + t * s1[i];
       for (let i = 0; i < 3; i++) u0[i] = (1 - t) * u0[i] + t * u1[i];
-      val = fieldValue(sc.field, s0, u0, c);
+      val = fieldValue(sc.field, s0, u0, ctxFor(c, d.nodes.part?.[t < 0.5 ? n0 : n1]));
     }
     cache.set(key, val);
     return val;
@@ -336,6 +343,8 @@ export function probeValues(d: ResultData, ci: number, p: Probe, f: Factors, c: 
     for (let i = 0; i < 3; i++) u[i] += p.bary[k] * tu[i];
   }
   const pr = principal3(s);
+  const main = p.verts[p.bary.indexOf(Math.max(...p.bary))];
+  c = ctxFor(c, d.display.part?.[main]);
   return {
     vm: vonMises6(s), s1: pr[0], s3: pr[2], disp: Math.hypot(u[0], u[1], u[2]),
     layer: c.printDir ? layerEquivalent(s, 0, c.printDir) : null,

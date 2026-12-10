@@ -6,13 +6,19 @@
  *   σ = ρs·σ_G + λ·σ_c,     u = (ρs·u_G + λ·u_c) · E0/E,     R = ρs·R_G + λ·R_c
  * with ρs = ρ/ρ0 (0 if self weight is off). Stress tensors are stored per node, so every derived
  * quantity (von Mises, principal stresses, layer adhesion for any print direction) can be evaluated.
+ *
+ * Several materials (review D2.4, `base.parts`): every node carries its material (allowable stress, layer check);
+ * the main material can then not be swapped without a new analysis (E no longer scales uniformly), so
+ * the scaling factors for E and density stay 1.
  */
 import { rate, type Limits, type Rating } from './evaluate';
-import { allowableStress, layerAllowable, type Material } from './materials';
+import { allowableStress, layerAllowable, printable, type Material } from './materials';
 import type { Vec3 } from './mesh';
 import { LAYER_SHEAR_WEIGHT, layerEq, layerStress, vonMises6 } from './tensor';
 
-export const RESULT_VERSION = 3;
+/** 4: optional materials per body (`base.parts`, `nodes.part`, `display.part`); version 3 results stay readable */
+export const RESULT_VERSION = 4;
+export const READABLE_RESULT_VERSIONS = [3, 4];
 
 export interface CaseInfo {
   name: string;
@@ -37,7 +43,7 @@ export interface CaseFields {
 }
 
 export interface ResultData {
-  version: 3;
+  version: 3 | 4;
   base: {
     /** material the analysis was run with */
     E: number;
@@ -55,6 +61,8 @@ export interface ResultData {
     seconds: number;
     warnings: string[];
     cases: CaseInfo[];
+    /** bodies with their own material; nodes / display points with part index i + 1 use parts[i] */
+    parts?: ResultPart[];
   };
   grid: { nx: number; ny: number; nz: number; h: number; origin: Vec3; occ: Uint8Array };
   nodes: {
@@ -65,6 +73,8 @@ export interface ResultData {
     sG: Float32Array;
     uG: Float32Array;
     cases: CaseFields[];
+    /** material per node: 0 = main material, i + 1 = base.parts[i] (absent = all main material) */
+    part?: Uint8Array;
   };
   display: {
     positions: Float32Array;
@@ -72,12 +82,25 @@ export interface ResultData {
     sG: Float32Array;
     uG: Float32Array;
     cases: CaseFields[];
+    part?: Uint8Array;
   };
   /** force exerted by the part on each support (N), for self weight and per load case */
   reactions: { G: Vec3; L: Vec3[] }[];
 }
 
+export interface ResultPart {
+  name: string;
+  material: Material;
+  /** body volume, mm³ */
+  volume: number;
+}
+
 export type CaseSel = number | 'envelope';
+
+/** Material of every part index (0 = the scenario's main material). */
+export function partMaterials(d: ResultData, main: Material): Material[] {
+  return [main, ...(d.base.parts ?? []).map((p) => p.material)];
+}
 
 export interface Scenario {
   material: Material;
@@ -133,10 +156,11 @@ export function caseOf(d: ResultData, sel: CaseSel | undefined): number {
 export function factors(d: ResultData, sc: Pick<Scenario, 'kg' | 'factor' | 'material' | 'caseIndex'>): Factors {
   const c = d.base.cases[caseOf(d, sc.caseIndex)];
   const lambda = sc.factor ?? (sc.kg !== undefined && c && c.totalKg > 0 ? sc.kg / c.totalKg : 1);
+  const multi = !!d.base.parts?.length;
   return {
     lambda: c?.hasLoad ? lambda : 0,
-    rhoScale: d.base.selfWeight ? sc.material.density / d.base.density : 0,
-    eScale: d.base.E / sc.material.E,
+    rhoScale: d.base.selfWeight ? (multi ? 1 : sc.material.density / d.base.density) : 0,
+    eScale: multi ? 1 : d.base.E / sc.material.E,
   };
 }
 
@@ -218,6 +242,11 @@ function evaluateCase(d: ResultData, sc: Scenario, ci: number): Evaluation {
   const allowable = allowableStress(sc.material);
   const b = sc.printDir ?? null;
   const lAllow = b ? layerAllowable(sc.material) : null;
+  // per material: allowable stress and layer allowable (bodies that cannot be printed get no layer check)
+  const mats = partMaterials(d, sc.material);
+  const allowOf = mats.map(allowableStress);
+  const layerOf = mats.map((m, i) => (b && (i === 0 || printable(m)) ? layerAllowable(m) : null));
+  const part = d.nodes.part;
   const { candidate, sG, uG } = d.nodes;
   const { sL, uL } = d.nodes.cases[ci];
   const nNodes = candidate.length;
@@ -234,12 +263,14 @@ function evaluateCase(d: ResultData, sc: Scenario, ci: number): Evaluation {
     stressAt(sG, sL, n, f, s);
     const vm = vonMises6(s);
     if (vm > maxStress) maxStress = vm;
-    let util = vm / allowable, gov: 'vm' | 'layer' = 'vm';
-    if (b && lAllow) {
+    const pm = part ? part[n] : 0;
+    const la = layerOf[pm];
+    let util = vm / allowOf[pm], gov: 'vm' | 'layer' = 'vm';
+    if (b && la) {
       const { sn, tau } = layerStress(s, 0, b);
       const le = layerEq(sn, tau);
       if (le > maxLayer) maxLayer = le;
-      if (le / lAllow > util) { util = le / lAllow; gov = 'layer'; }
+      if (le / la > util) { util = le / la; gov = 'layer'; }
     }
     if (util > maxUtil) { maxUtil = util; weak = n; governing = gov; }
   }
@@ -247,10 +278,11 @@ function evaluateCase(d: ResultData, sc: Scenario, ci: number): Evaluation {
   // failure load factor μ: smallest μ ≥ 0 with utilisation(ρs σG + μ σc) = target
   const loadFactorAt = (target: number) => {
     let best = Infinity;
-    const al = allowable * target, ll = lAllow ? lAllow * target : null;
-    const a2 = al * al;
     for (let n = 0; n < nNodes && best > 0; n++) {
       if (!candidate[n]) continue;
+      const pm = part ? part[n] : 0;
+      const al = allowOf[pm] * target, ll = layerOf[pm] ? layerOf[pm]! * target : null;
+      const a2 = al * al;
       for (let k = 0; k < 6; k++) { s0[k] = f.rhoScale * sG[n * 6 + k]; s1[k] = sL[n * 6 + k]; }
       // von Mises: A μ² + B μ + C = allow²
       const vmA = quad(s1, s1), vmB = 2 * quad(s0, s1), vmC = quad(s0, s0) - a2;
@@ -297,9 +329,21 @@ function evaluateCase(d: ResultData, sc: Scenario, ci: number): Evaluation {
     failsUnderOwnWeight,
     weakPoint: weak >= 0 ? nodePosition(d, weak) : null,
     maxDisplacement,
-    massG: (sc.material.density * (d.base.solidVolume ?? d.base.volume)) / 1000,
+    massG: massOf(d, sc.material),
     stiffness,
   };
+}
+
+/** Mass in g: main material for everything that is no listed body. */
+function massOf(d: ResultData, main: Material): number {
+  const total = d.base.solidVolume ?? d.base.volume;
+  let rest = total, g = 0;
+  for (const p of d.base.parts ?? []) {
+    const v = Math.min(p.volume, rest);
+    g += p.material.density * v;
+    rest -= v;
+  }
+  return (g + main.density * rest) / 1000;
 }
 
 function quad(a: Float64Array, b: Float64Array): number {

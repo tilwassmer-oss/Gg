@@ -1,17 +1,17 @@
 import { useEffect, useMemo, useRef, useState } from 'preact/hooks';
-import type { AnalysisInput, Mode } from '../core/analysis';
+import type { AnalysisInput, AnalysisPart, Mode } from '../core/analysis';
 import { MODE_TARGET } from '../core/analysis';
 import { contactTriangles } from '../core/contact';
 import type { Limits } from '../core/evaluate';
 import type { PrintStructure } from '../core/fill';
 import { torqueAxis, type LoadInput, type LoadKind } from '../core/loads';
-import { DEFAULT_LAYER_FACTOR, DEFAULT_MATERIALS, G_N_PER_KG, isFdm, printable, withCategory, type Material } from '../core/materials';
+import { allowableStress, DEFAULT_LAYER_FACTOR, DEFAULT_MATERIALS, G_N_PER_KG, isFdm, layerAllowable, printable, withCategory, type Material } from '../core/materials';
 import {
   checkMesh, floodSelect, floodSelectHole, fromSoup, meshBBox, meshVolume, mergeMeshes, refineMesh, scaleHint, scaleMesh,
   subMesh, triangleAdjacency, triangleComponents, triangleNormal, type TriMesh, type Vec3,
 } from '../core/mesh';
 import type { SupportType } from '../core/supports';
-import { evaluateScenario, factors, loadScaling, RESULT_VERSION, scaleResult, type ScalableLoad } from '../core/whatif';
+import { evaluateScenario, factors, loadScaling, READABLE_RESULT_VERSIONS, scaleResult, type ScalableLoad } from '../core/whatif';
 import { fmt, getLang, onLangChange, setLang, t, help, type Key } from '../i18n';
 import { Viewer, type ArrowSpec, type Marking } from '../viewer/viewer';
 import type { PublicResult, WorkerIn, WorkerOut } from '../worker/analysis.worker';
@@ -58,6 +58,10 @@ interface Body {
   name: string;
   mesh: TriMesh;
   role: Role | null;
+  /** own material of a test body (review D2.4); absent = the main material */
+  matId?: string;
+  /** reopened project: the body is already part of the merged model mesh (only its material is kept) */
+  inMain?: boolean;
 }
 const BODY_COLORS = ['#94a3b8', '#a78bfa', '#f472b6', '#60a5fa', '#fbbf24', '#34d399', '#f87171', '#22d3ee'];
 const ROLE_COLOR: Record<Role, string> = { test: '#0d9488', env: '#cbd5e1', remove: '#fecaca' };
@@ -122,6 +126,8 @@ interface StoredResult {
   print: PrintStructure | null;
   /** input of the run, for the extra levels of the convergence band (absent after reopening a project) */
   input?: AnalysisInput;
+  /** bodies with their own material and the main material ('' = one material) */
+  partsKey: string;
 }
 
 /** Extra levels of the automatic convergence band, computed in the background for one stored result. */
@@ -337,6 +343,16 @@ export function App() {
   const nAdvanced = advancedCount({ loads, supports });
   const target = advanced ? voxelTarget : MODE_TARGET[mode];
   const envBodies = useMemo(() => bodies.filter((b) => b.role === 'env'), [bodies]);
+  // bodies with their own material (review D2.4)
+  const testCount = bodies.filter((b) => b.role === 'test').length;
+  const parts = useMemo<AnalysisPart[]>(() => bodies.flatMap((b) => {
+    if (b.role !== 'test' || !b.matId || b.matId === material.id) return [];
+    const m = materials.find((x) => x.id === b.matId);
+    return m ? [{ name: b.name, mesh: b.mesh, material: m }] : [];
+  }), [bodies, materials, material]);
+  const partsKey = parts.length
+    ? JSON.stringify([material.id, material.E, material.nu, material.density, ...parts.map((p) => [p.name, p.material.id, p.material.E, p.material.nu, p.material.density])])
+    : '';
   const accent = advanced ? ACCENT.advanced : ACCENT.essential;
 
   // a result stays valid as long as geometry, supports, loads and self weight are unchanged; material and print
@@ -344,7 +360,8 @@ export function App() {
   // the result – "Neu berechnen" uses the new one.
   // Only load magnitudes changed (same ratio within each case): the result is rescaled instead of recomputed.
   const s = storedRes;
-  const sameSetup = !!s && s.model === model && s.supports === supports && s.selfWeight === selfWeight && samePrint(s.print, print);
+  const sameSetup = !!s && s.model === model && s.supports === supports && s.selfWeight === selfWeight && samePrint(s.print, print) &&
+    s.partsKey === partsKey;
   const lambda = useMemo(
     () => (!s || !sameSetup || s.loads === loads ? null : loadScaling(scalableLoads(s.loads), scalableLoads(loads), s.res.data.base.cases.length)),
     [s, sameSetup, loads],
@@ -434,7 +451,13 @@ export function App() {
     [result, view.caseSel, material, limits, printed, printVec],
   );
   const fieldContext: FieldContext | null = ev
-    ? { E: material.E, nu: material.nu, allowable: ev.allowable, layerAllowable: ev.layerAllowable, printDir: layerVec }
+    ? {
+      E: material.E, nu: material.nu, allowable: ev.allowable, layerAllowable: ev.layerAllowable, printDir: layerVec,
+      parts: result?.data.base.parts?.map((p) => ({
+        E: p.material.E, nu: p.material.nu, allowable: allowableStress(p.material), printDir: layerVec,
+        layerAllowable: layerVec && printable(p.material) ? layerAllowable(p.material) : null,
+      })),
+    }
     : null;
   const lookup = useMemo(() => (result ? nodeLookup(result.data) : null), [result]);
   const size = useMemo(() => (model ? modelSize(model.mesh) : 1), [model]);
@@ -780,13 +803,19 @@ export function App() {
       seed: typeof l.seed === 'number' && l.seed >= 0 && l.seed < nTri ? l.seed : undefined,
     }));
     const pm = p.material && validMaterial(p.material) ? withCategory(p.material) : null;
-    if (pm && !materials.some((x) => x.id === pm.id)) setMaterials([...materials, pm]);
+    const addMats = [...(pm && !materials.some((x) => x.id === pm.id) ? [pm] : [])];
     if (p.material) setMatId(p.material.id);
     const st = p.settings ?? {};
     const envList: Body[] = (p.env ?? []).map((e) => ({ id: nextId++, name: e.name, mesh: e.mesh, role: 'env' }));
+    // bodies with their own material: already inside the merged model mesh, only their material is kept
+    const partMats = (p.parts ?? []).filter((x) => x.material && validMaterial(x.material)).map((x) => ({ ...x, material: withCategory(x.material) }));
+    const newMats = partMats.map((x) => x.material).filter((pmat, i, arr) => !materials.some((m) => m.id === pmat.id) && arr.findIndex((q) => q.id === pmat.id) === i);
+    const partList: Body[] = partMats.map((x) => ({ id: nextId++, name: x.name, mesh: x.mesh, role: 'test', matId: x.material.id, inMain: true }));
     setFileName(p.name);
     setAssigning(false);
-    setBodies([{ id: nextId++, name: p.name, mesh: p.mesh, role: 'test' }, ...envList]);
+    for (const nm of newMats) if (!addMats.some((x) => x.id === nm.id)) addMats.push(nm);
+    if (addMats.length) setMaterials([...materials, ...addMats]);
+    setBodies([{ id: nextId++, name: p.name, mesh: p.mesh, role: 'test' }, ...partList, ...envList]);
     setModel(m);
     viewer.current?.setMesh(m.mesh);
     viewer.current?.setEnvironment(envList.length ? mergeMeshes(envList.map((b) => b.mesh)) : null);
@@ -803,14 +832,18 @@ export function App() {
     const fe = st.fillEnabled ?? legacyFillEnabled(st);
     setFillEnabled(fe);
     setRunError(null);
-    const res = p.result && p.result.data?.version === RESULT_VERSION ? p.result : null;
+    const res = p.result && READABLE_RESULT_VERSIONS.includes(p.result.data?.version) ? p.result : null;
     if (p.result && !res) setImportError(t('project.oldResult'));
     if (res) {
       const tgt = st.mode === 'custom' || st.advanced ? (st.voxelTarget ?? VOXEL_DEFAULT) : MODE_TARGET[p.mode];
       if (st.advanced !== undefined) setAdvanced(st.advanced);
       const savedMat = pm ?? materials.find((x) => x.id === p.material?.id) ?? material;
       const savedPrint = analysisPrint({ material: savedMat, printed: !!pv && st.printed !== false, fillEnabled: fe, fill: st.fill ?? DEFAULT_FILL });
-      setStored({ res, model: m, supports: sups, loads: lds, selfWeight: p.selfWeight, target: tgt, print: savedPrint });
+      const mainMat = savedMat;
+      const savedKey = partMats.length
+        ? JSON.stringify([mainMat.id, mainMat.E, mainMat.nu, mainMat.density, ...partMats.filter((x) => x.material.id !== mainMat.id).map((x) => [x.name, x.material.id, x.material.E, x.material.nu, x.material.density])])
+        : '';
+      setStored({ res, model: m, supports: sups, loads: lds, selfWeight: p.selfWeight, target: tgt, print: savedPrint, partsKey: savedKey });
       resetResultView(res);
       setScreen('result');
     } else {
@@ -845,6 +878,7 @@ export function App() {
       mesh: model.mesh,
       bodies: 1,
       env: envBodies.map((b) => ({ name: b.name, mesh: b.mesh })),
+      ...(parts.length ? { parts: parts.map((x) => ({ name: x.name, mesh: x.mesh, material: x.material })) } : {}),
       material,
       limits,
       mode,
@@ -883,12 +917,12 @@ export function App() {
     const printText = !layerVec ? t('report.solid')
       : `${t('report.printDir')}: (${layerVec.map((x) => fmt(x, 2)).join(', ')})${print ? ` · ${t('print.walls')} ${fmt(print.wall, 1)} mm, ${t('print.infill')} ${Math.round(print.infill * 100)} %` : ''}`;
     if (kind === 'values') {
-      const head: [string, string][] = [[t('report.model'), model.name], [t('report.material'), matName(material)], [t('report.load'), desc.load ?? '']];
+      const head: [string, string][] = [[t('report.model'), model.name], [t('report.material'), [matName(material), ...(result.data.base.parts ?? []).map((p) => `${p.name}: ${matName(p.material)}`)].join(' · ')], [t('report.load'), desc.load ?? '']];
       download(new TextEncoder().encode(valuesCsv(resultValues(), head)), `${baseName(model.name)}-values.csv`);
       return;
     }
     const html = reportHtml({
-      name: model.name, dims: info?.dims ?? [], material: matName(material), print: printText, load: desc.load,
+      name: model.name, dims: info?.dims ?? [], material: [matName(material), ...(result.data.base.parts ?? []).map((p) => `${p.name}: ${matName(p.material)}`)].join(' · '), print: printText, load: desc.load,
       rating: ev.rating, title: desc.title, text: desc.text, breakAt: desc.breakAt, rec: desc.rec,
       accuracy: ((n) => (n && n.kind !== 'running' ? n.text : null))(accuracyNote(bandShown, ev, desc.times, advanced)),
       warnings: result.warnings.filter((w) => w !== 'unmapped').map((w) => t(`warn.${w}` as Key)),
@@ -942,6 +976,7 @@ export function App() {
       selfWeight,
       limits,
       print,
+      ...(parts.length ? { parts } : {}),
     };
   }
 
@@ -986,7 +1021,7 @@ export function App() {
       return;
     }
     setRunError(null);
-    const snapshot = { model, supports, loads, selfWeight, target, print: input.print ?? null, input };
+    const snapshot = { model, supports, loads, selfWeight, target, print: input.print ?? null, input, partsKey };
     // the background levels of the previous result would only slow the new run down
     bandWorker.current?.terminate();
     bandWorker.current = null;
@@ -1242,8 +1277,26 @@ export function App() {
               {bodies.map((b) => (
                 <li key={b.id}>
                   <span class={`role-tag ${b.role}`}>{t(`bodies.${b.role ?? 'test'}` as Key)}</span>
-                  <span class="body-name" title={b.name}>{b.role === 'test' && bodies.filter((x) => x.role === 'test').length === 1 ? model.name : b.name}</span>
-                  <button class="icon" title={t('bodies.delete')} aria-label={t('bodies.delete')} onClick={() => removeBody(b.id)}><Icon name="close" size={15} /></button>
+                  <span class="body-name" title={b.name}>{b.role === 'test' && testCount === 1 ? model.name : b.name}</span>
+                  {!b.inMain && <button class="icon" title={t('bodies.delete')} aria-label={t('bodies.delete')} onClick={() => removeBody(b.id)}><Icon name="close" size={15} /></button>}
+                  {b.role === 'test' && testCount > 1 && (b.inMain || !bodies.some((x) => x.inMain)) && (
+                    <label class="body-mat">
+                      <span class="muted small">{t('bodies.material')}</span>
+                      <select value={b.matId && b.matId !== material.id ? b.matId : ''} aria-label={t('bodies.material')}
+                        onChange={(e) => {
+                          const v = (e.target as HTMLSelectElement).value;
+                          setBodies(bodies.map((x) => (x.id === b.id ? { ...x, matId: v || undefined } : x)));
+                        }}>
+                        <option value="">{t('bodies.mainMaterial', { name: matName(material) })}</option>
+                        {materialGroups(materials).map((g) => (
+                          <optgroup label={t(g.label)}>
+                            {g.items.map((m) => <option value={m.id}>{matName(m)}</option>)}
+                          </optgroup>
+                        ))}
+                      </select>
+                      <Info text={help('bodies.materialHelp', !advanced)} align="right" />
+                    </label>
+                  )}
                 </li>
               ))}
             </ul>
@@ -1253,7 +1306,7 @@ export function App() {
               </p>
             )}
             <div class="row between">
-              {bodies.length > 1 && <button class="link" onClick={() => { setBodies(bodies); setAssigning(true); setModel(null); clearInputs(); }}>{t('bodies.reassign')}</button>}
+              {bodies.length > 1 && !bodies.some((x) => x.inMain) && <button class="link" onClick={() => { setBodies(bodies); setAssigning(true); setModel(null); clearInputs(); }}>{t('bodies.reassign')}</button>}
               <button class="link with-ic" onClick={() => saveProject()}><Icon name="save" size={16} />{t('project.save')}</button>
             </div>
             {objFile.current && (
@@ -1291,6 +1344,7 @@ export function App() {
           <span class="mat-pick-cat">{t(materialGroups([material])[0].label)}</span>
           <Icon name="chevron" size={16} />
         </button>
+        {parts.length > 0 && <p class="muted small">{t('parts.recompute')}</p>}
         {printAvailable && <button class={`print-toggle ${printed ? 'on' : ''}`} aria-pressed={printed} onClick={() => setPrinted(!printed)}>
           <span class="box">{printed && <Icon name="check" size={13} />}</span><Icon name="printer" size={18} />{t('print.toggle')}
         </button>}
@@ -1545,6 +1599,7 @@ export function App() {
           )}
           {showResult && result && ev && (
             <ViewBar view={{ ...view, field }} onView={setView} ev={ev} limits={limits} advanced={advanced}
+              multiMaterial={!!result.data.base.parts?.length}
               layerActive={!!layerVec} range={range} axisRange={(a) => axisRange(result.data, a)} allowable={ev.allowable} hasExcluded={!!excluded?.some((x) => x === 1)}
               deformFactor={deformScale(size, refDisp, view.deformed && !view.section, advanced && view.trueScale)} maxDisp={ev.maxDisplacement} />
           )}

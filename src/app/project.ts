@@ -28,6 +28,8 @@ export interface ProjectData {
   bodies: number;
   /** surrounding bodies (not analysed), shown translucent */
   env?: { name: string; mesh: { positions: Float64Array; indices: Uint32Array } }[];
+  /** bodies with their own material (review D2.4); their geometry is also part of `mesh` */
+  parts?: { name: string; mesh: { positions: Float64Array; indices: Uint32Array }; material: Material }[];
   material: Material;
   limits: Limits;
   mode: 'fast' | 'accurate';
@@ -162,6 +164,10 @@ export async function decodeProject(bytes: Uint8Array): Promise<ProjectData> {
     env: Array.isArray(doc.env)
       ? doc.env.filter((e) => e?.mesh?.positions instanceof Float64Array && e.mesh.indices instanceof Uint32Array)
         .map((e) => ({ name: String(e.name ?? ''), mesh: e.mesh }))
+      : [],
+    parts: Array.isArray(doc.parts)
+      ? doc.parts.filter((e) => e?.mesh?.positions instanceof Float64Array && e.mesh.indices instanceof Uint32Array && e.material)
+        .map((e) => ({ name: String(e.name ?? ''), mesh: e.mesh, material: e.material }))
       : [],
     material: doc.material,
     limits: doc.limits,
