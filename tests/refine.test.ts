@@ -61,6 +61,16 @@ describe('submodel refinement', () => {
     expect(maxR).toBeGreaterThan(0.95 * refined.maxStress);
   });
 
+  it('a printed part keeps its sparse inside at the cut faces of the box', () => {
+    const print = { wall: 1.2, infill: 0.2 };
+    const c = runAnalysis(input({ print }));
+    const r = runAnalysis(input({ print, refine: true }));
+    const f = runAnalysis(input({ print, voxelSize: c.voxelSize / 3 }));
+    expect('skipped' in r.data.base.refine!).toBe(false);
+    // without the margin the cut faces became solid walls and the box carried far too much
+    expect(Math.abs(r.maxStress / f.maxStress - 1)).toBeLessThan(0.1);
+  });
+
   it('is skipped when a support or load lies in the box', () => {
     // short plate: the clamp and the loaded face are within a few voxels of the hole
     const short = boxWithChamferedHoleY(10, 5, 40, 5, 20, 3, 0, 0, 32);

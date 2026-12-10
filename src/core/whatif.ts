@@ -126,16 +126,25 @@ export interface NodeSet {
   pos: (n: number) => Vec3;
 }
 
+const replacedCache = new WeakMap<Uint8Array, { lo: Vec3; use: Uint8Array }>();
+
 /** The node sets of the evaluation: the coarse nodes (without those the refinement replaces) and the refined ones. */
 export function evaluationNodes(d: ResultData, ci: number): NodeSet[] {
   const r = d.refine;
   let use = d.nodes.candidate;
   if (r) {
-    use = Uint8Array.from(use);
-    for (let n = 0; n < use.length; n++) {
-      if (!use[n]) continue;
-      const p = nodePosition(d, n);
-      if (p[0] >= r.lo[0] && p[0] <= r.hi[0] && p[1] >= r.lo[1] && p[1] <= r.hi[1] && p[2] >= r.lo[2] && p[2] <= r.hi[2]) use[n] = 0;
+    // the mask depends only on the candidates and the box: computed once (scaled results share both)
+    const cached = replacedCache.get(use);
+    if (cached && cached.lo === r.lo) use = cached.use;
+    else {
+      const own = Uint8Array.from(use);
+      for (let n = 0; n < own.length; n++) {
+        if (!own[n]) continue;
+        const p = nodePosition(d, n);
+        if (p[0] >= r.lo[0] && p[0] <= r.hi[0] && p[1] >= r.lo[1] && p[1] <= r.hi[1] && p[2] >= r.lo[2] && p[2] <= r.hi[2]) own[n] = 0;
+      }
+      replacedCache.set(use, { lo: r.lo, use: own });
+      use = own;
     }
   }
   const sets: NodeSet[] = [{

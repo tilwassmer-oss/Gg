@@ -59,6 +59,8 @@ export interface AnalysisInput {
    * with a third of the voxel size (submodel, boundary values from the coarse solution).
    */
   refine?: boolean;
+  /** layer direction of a printed part: the refinement then follows the weak point including layer adhesion */
+  printDir?: Vec3 | null;
 }
 
 export interface AnalysisPart {
@@ -74,7 +76,7 @@ export const EXCLUDE_FAST_VOXELS = 2;
 export type Stage = 'voxelize' | 'setup' | 'solveLoad' | 'solveWeight' | 'post';
 export type ProgressFn = (stage: Stage, fraction: number) => void;
 
-export type WarningCode = 'floatingRemoved' | 'thinWalls' | 'notConverged' | 'loadOnRemoved' | 'coarse' | 'unmapped' | 'nuMixed';
+export type WarningCode = 'floatingRemoved' | 'thinWalls' | 'notConverged' | 'loadOnRemoved' | 'unmapped' | 'nuMixed';
 
 /** share of the surface not represented by the voxels above which a warning is given */
 export const UNMAPPED_WARN = 0.005;
@@ -531,8 +533,6 @@ export function runAnalysis(inp: AnalysisInput, progress: ProgressFn = () => {},
     for (let n = 0; n < L0.nNodes; n++) if (!byComp.has(compOfNode[n])) throw new AnalysisError('underconstrained');
     for (const { pts, dirs } of byComp.values()) if (rigidRank(pts, dirs) < 6) throw new AnalysisError('underconstrained');
   }
-  const fixedW = new Map<number, number>();
-  for (const gn of supportNodes) fixedW.set(gn, 1);
   const nDof = L0.nNodes * 3;
 
   // User loads, one force vector per load case
@@ -544,6 +544,8 @@ export function runAnalysis(inp: AnalysisInput, progress: ProgressFn = () => {},
   // point and small circular loads: their singular peak is excluded from the evaluation like a clamp
   const smallLoads: { nodes: number[]; radius: number }[] = [];
   const gravityDir = normalize(inp.gravity ?? [0, 0, -1]);
+  // grid nodes that carry a load (a refined box must not contain them)
+  const loadNodes = new Set<number>();
   for (const ld of activeLoads) {
     const nodalF = distributeLoad(grid, mesh, ld, (gn) => L0.gridToNode[gn] >= 0, gravityDir);
     if (!nodalF) {
@@ -552,6 +554,7 @@ export function runAnalysis(inp: AnalysisInput, progress: ProgressFn = () => {},
     }
     const c = ld.case ?? 0;
     const f = fCases[c];
+    for (const gn of nodalF.keys()) loadNodes.add(gn);
     if (ld.center) smallLoads.push({ nodes: [...nodalF.keys()], radius: ld.radius ?? 0 });
     // a load on less than a voxel is a point load: its compliance contains the (mesh-dependent) indentation
     if (ld.center && (ld.radius ?? 0) < h) caseInfo[c].pointLoad = true;
@@ -574,7 +577,7 @@ export function runAnalysis(inp: AnalysisInput, progress: ProgressFn = () => {},
   // Self weight (mass normalised to the exact mesh volume)
   const rho = densityToTonPerMm3(material.density);
   let fG: Float64Array | null = null;
-  const g = normalize(inp.gravity ?? [0, 0, -1]);
+  const g = gravityDir;
   // mass distributed with the element mass weights and normalised to the material volume
   // (components that are not held are dropped, their share of the mass with them)
   let massPerWeight = 0;
@@ -804,16 +807,25 @@ export function runAnalysis(inp: AnalysisInput, progress: ProgressFn = () => {},
 
   /** review D2.1: submodel around the weak point of the envelope; its inner box replaces the coarse nodes there */
   function refineWeakPoint() {
-    const coarse = evaluateScenario(data, { material, limits, caseIndex: 'envelope', factor: 1 });
+    const coarse = evaluateScenario(data, { material, limits, caseIndex: 'envelope', factor: 1, printDir: inp.printDir ?? null });
     if (!coarse.weakPoint) return;
     const t1 = performance.now();
-    const blocked = [...supports.flatMap((sp) => sp.triangles), ...activeLoads.flatMap((ld) => ld.triangles)];
+    // positions of all support and load nodes
+    const blockedGn = new Set<number>(loadNodes);
+    for (const ms of mapped) for (const gn of ms.weights.keys()) blockedGn.add(gn);
+    const blocked = new Float64Array(blockedGn.size * 3);
+    let bi = 0;
+    for (const gn of blockedGn) {
+      blocked[bi++] = grid.origin[0] + (gn % gx) * h;
+      blocked[bi++] = grid.origin[1] + (Math.floor(gn / gx) % gy) * h;
+      blocked[bi++] = grid.origin[2] + Math.floor(gn / (gx * gy)) * h;
+    }
     const loadedIdx = uCases.map((uc, c) => (uc ? c : -1)).filter((c) => c >= 0);
     const fields: Float64Array[] = [...(uG ? [uG] : []), ...loadedIdx.map((c) => uCases[c]!)];
     const bodyForce: (Vec3 | null)[] = [...(uG ? [[g[0] * G_MM_S2, g[1] * G_MM_S2, g[2] * G_MM_S2] as Vec3] : []), ...loadedIdx.map(() => null)];
     const sm = runSubmodel({
       mesh, grid, occ, L0, fields, bodyForce, massPerWeight, material, parts: parts.map((q) => ({ mesh: q.mesh, material: q.material })),
-      print: inp.print ?? null, centre: coarse.weakPoint, blocked, smoothPasses: passes, tol,
+      print: inp.print ?? null, centre: coarse.weakPoint, blocked, smoothPasses: passes, tol, fractions: inp.fractions !== false,
     });
     if ('skipped' in sm) {
       data.base.refine = { skipped: sm.skipped };
@@ -851,13 +863,22 @@ export function runAnalysis(inp: AnalysisInput, progress: ProgressFn = () => {},
       // the peak of a notch can be narrower than the spacing of the display points: each point shows the most
       // loaded surface node of its own patch (facing the same way) where that one is higher than the interpolation
       const pick = peakNodes(sm, pos, nrm, 0.6 * dispSpacing, rn, out);
-      const dst = [data.display.sG, data.display.uG, ...data.display.cases.flatMap((c) => [c.sL, c.uL])];
-      dst.forEach((arr, fi) => {
-        const comps = src[fi].comps;
-        inside.forEach((v, i) => {
-          const q = pick[i];
-          for (let c = 0; c < comps; c++) arr[v * comps + c] = q >= 0 ? src[fi].data[q * comps + c] : out[fi][i * comps + c];
-        });
+      const nc = rn.cases.length;
+      const dG = data.display.sG;
+      inside.forEach((v, i) => {
+        // self weight alone: the most loaded node of the patch, else the interpolation
+        const qG = pick[0][i];
+        for (let c = 0; c < 6; c++) dG[v * 6 + c] = qG >= 0 ? rn.sG[qG * 6 + c] : out[0][i * 6 + c];
+        for (let c = 0; c < 3; c++) data.display.uG[v * 3 + c] = out[1][i * 3 + c];
+        // each case: the node that is most loaded in that case (self weight included); its case stress is stored
+        // relative to the self weight shown at this point, so that their sum is the node's total
+        for (let k = 0; k < nc; k++) {
+          const q = pick[1 + k][i];
+          const sL = data.display.cases[k].sL, uL = data.display.cases[k].uL;
+          for (let c = 0; c < 6; c++)
+            sL[v * 6 + c] = q >= 0 ? rn.sG[q * 6 + c] + rn.cases[k].sL[q * 6 + c] - dG[v * 6 + c] : out[2 + 2 * k][i * 6 + c];
+          for (let c = 0; c < 3; c++) uL[v * 3 + c] = out[3 + 2 * k][i * 3 + c];
+        }
       });
     }
     data.refine = { lo: sm.lo, hi: sm.hi, h: sm.h, nodes: rn };
@@ -887,29 +908,27 @@ export function runAnalysis(inp: AnalysisInput, progress: ProgressFn = () => {},
 }
 
 /**
- * For display points inside the submodel: the surface node within `radius` (facing like the point) with the highest
- * von Mises stress over all cases (self weight included), if it is higher than the interpolated value; else -1.
+ * For display points inside the submodel: per field group (self weight alone, then each case with self weight) the
+ * surface node within `radius` (facing like the point) with the highest von Mises stress, if that is higher than the
+ * interpolated value; else -1. The peak of a notch can be narrower than the spacing of the display points.
  */
 function peakNodes(
   sm: { grid: VoxelGrid; occ: Uint8Array; L: Level },
   pos: Float32Array, nrm: Float32Array, radius: number,
   rn: { pos: Float32Array; candidate: Uint8Array; sG: Float32Array; cases: CaseFields[] },
   sampled: Float32Array[],
-): Int32Array {
+): Int32Array[] {
   const { grid: g, occ, L } = sm;
   const { nx, ny, nz } = g;
   const gx = nx + 1, gy = ny + 1;
   const s = new Float64Array(6);
-  const score = (sG: ArrayLike<number>, cs: ArrayLike<number>[], i: number) => {
-    let best = 0;
-    for (const sL of cs.length ? cs : [null]) {
-      for (let k = 0; k < 6; k++) s[k] = sG[i * 6 + k] + (sL ? sL[i * 6 + k] : 0);
-      best = Math.max(best, vonMises6(s));
-    }
-    return best;
+  const vm = (a: ArrayLike<number>, b: ArrayLike<number> | null, i: number) => {
+    for (let k = 0; k < 6; k++) s[k] = a[i * 6 + k] + (b ? b[i * 6 + k] : 0);
+    return vonMises6(s);
   };
-  // surface candidate nodes with their outward direction and score
-  const nodes: { q: number; n: Vec3; v: number }[] = [];
+  const groups = 1 + rn.cases.length;
+  // surface candidate nodes with their outward direction and their value per group
+  const nodes: { q: number; n: Vec3; v: Float64Array }[] = [];
   for (let q = 0; q < L.nNodes; q++) {
     if (!rn.candidate[q]) continue;
     const gn = L.nodeGrid[q];
@@ -922,24 +941,29 @@ function peakNodes(
       n[0] += ox - 0.5; n[1] += oy - 0.5; n[2] += oz - 0.5;
     }
     if (n[0] === 0 && n[1] === 0 && n[2] === 0) continue;
-    nodes.push({ q, n, v: score(rn.sG, rn.cases.map((c) => c.sL), q) });
+    const v = new Float64Array(groups);
+    v[0] = vm(rn.sG, null, q);
+    rn.cases.forEach((c, k) => { v[1 + k] = vm(rn.sG, c.sL, q); });
+    nodes.push({ q, n, v });
   }
   const nv = pos.length / 3;
-  const out = new Int32Array(nv).fill(-1);
+  const out = Array.from({ length: groups }, () => new Int32Array(nv).fill(-1));
   const r2 = radius * radius;
-  const sCases = rn.cases.map((_, c) => sampled[2 + 2 * c]);
+  const best = new Float64Array(groups);
   for (let v = 0; v < nv; v++) {
     const px = pos[v * 3], py = pos[v * 3 + 1], pz = pos[v * 3 + 2];
     const mx = nrm[v * 3], my = nrm[v * 3 + 1], mz = nrm[v * 3 + 2];
-    let best = score(sampled[0], sCases, v), bq = -1;
+    best[0] = vm(sampled[0], null, v);
+    for (let k = 1; k < groups; k++) best[k] = vm(sampled[0], sampled[2 + 2 * (k - 1)], v);
     for (const { q, n, v: val } of nodes) {
-      if (val <= best) continue;
+      let higher = false;
+      for (let k = 0; k < groups && !higher; k++) higher = val[k] > best[k];
+      if (!higher) continue;
       const dx = rn.pos[q * 3] - px, dy = rn.pos[q * 3 + 1] - py, dz = rn.pos[q * 3 + 2] - pz;
       if (dx * dx + dy * dy + dz * dz > r2) continue;
       if (n[0] * mx + n[1] * my + n[2] * mz <= 0) continue;
-      best = val; bq = q;
+      for (let k = 0; k < groups; k++) if (val[k] > best[k]) { best[k] = val[k]; out[k][v] = q; }
     }
-    out[v] = bq;
   }
   return out;
 }

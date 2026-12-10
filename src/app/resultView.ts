@@ -2,7 +2,7 @@
 import type { Limits } from '../core/evaluate';
 import type { Vec3 } from '../core/mesh';
 import { layerEquivalent, principal3, vonMises6 } from '../core/tensor';
-import { dispAt, evaluationNodes, stressAt, type Factors, type ResultData } from '../core/whatif';
+import { dispAt, evaluationNodes, stressAt, type Factors, type RefineData, type ResultData } from '../core/whatif';
 
 export type Field =
   | 'vm' | 'tc' | 's1' | 's3' | 'sx' | 'sy' | 'sz' | 'strain' | 'layer'
@@ -231,6 +231,23 @@ export function surfaceView(
   return { colors, disp };
 }
 
+const refineCache = new WeakMap<object, { at: (g: number[]) => number }>();
+/** Fine node at integer fine-grid coordinates relative to the refined box (-1 = none). */
+function refineLookup(r: RefineData): { at: (g: number[]) => number } {
+  let l = refineCache.get(r.nodes.pos);
+  if (l) return l;
+  const P = r.nodes.pos;
+  const n = [0, 1, 2].map((x) => Math.round((r.hi[x] - r.lo[x]) / r.h) + 1);
+  const map = new Int32Array(n[0] * n[1] * n[2]).fill(-1);
+  for (let q = 0; q < P.length / 3; q++) {
+    const g = [0, 1, 2].map((x) => Math.round((P[q * 3 + x] - r.lo[x]) / r.h));
+    if (g.every((v, x) => v >= 0 && v < n[x])) map[g[0] + n[0] * (g[1] + n[1] * g[2])] = q;
+  }
+  l = { at: (g) => (g.every((v, x) => v >= 0 && v < n[x]) ? map[g[0] + n[0] * (g[1] + n[1] * g[2])] : -1) };
+  refineCache.set(r.nodes.pos, l);
+  return l;
+}
+
 /** Map from grid node index to FE node index (-1 = none). */
 export function nodeLookup(d: ResultData): Int32Array {
   const { nx, ny, nz } = d.grid;
@@ -265,6 +282,7 @@ export function sectionView(
   const src = nodeSource(d, ci);
   const s0 = new Float64Array(6), s1 = new Float64Array(6), u0 = new Float64Array(3), u1 = new Float64Array(3);
   const cache = new Map<number, number | null>();
+  const fine = d.refine ? refineLookup(d.refine) : null;
   const corner = (uu: number, vv: number): number | null => {
     const key = uu + (dims[a1] + 1) * vv;
     if (cache.has(key)) return cache.get(key)!;
@@ -274,6 +292,31 @@ export function sectionView(
     q[axis] = k + 1;
     const n1 = lookup[gIdx(q)];
     let val: number | null = null;
+    // inside the refined box the fine solution (two fine layers around the plane)
+    if (fine) {
+      const p: Vec3 = [0, 0, 0];
+      p[axis] = at; p[a1] = origin[a1] + uu * h; p[a2] = origin[a2] + vv * h;
+      const r = d.refine!;
+      if ([0, 1, 2].every((x) => p[x] >= r.lo[x] - 1e-6 && p[x] <= r.hi[x] + 1e-6)) {
+        const fi = (p[axis] - r.lo[axis]) / r.h, fk = Math.floor(fi), ft = fi - fk;
+        const pick = (layer: number) => {
+          const g = [0, 0, 0];
+          g[axis] = layer; g[a1] = Math.round((p[a1] - r.lo[a1]) / r.h); g[a2] = Math.round((p[a2] - r.lo[a2]) / r.h);
+          return fine.at(g);
+        };
+        const m0 = pick(fk), m1 = ft > 1e-9 ? pick(fk + 1) : m0;
+        if (m0 >= 0 && m1 >= 0) {
+          const R = r.nodes;
+          stressAt(R.sG, R.cases[ci].sL, m0, f, s0); stressAt(R.sG, R.cases[ci].sL, m1, f, s1);
+          dispAt(R.uG, R.cases[ci].uL, m0, f, u0); dispAt(R.uG, R.cases[ci].uL, m1, f, u1);
+          for (let i = 0; i < 6; i++) s0[i] = (1 - ft) * s0[i] + ft * s1[i];
+          for (let i = 0; i < 3; i++) u0[i] = (1 - ft) * u0[i] + ft * u1[i];
+          val = fieldValue(sc.field, s0, u0, ctxFor(c, R.part?.[ft < 0.5 ? m0 : m1]));
+          cache.set(key, val);
+          return val;
+        }
+      }
+    }
     if (n0 >= 0 && n1 >= 0) {
       stressAt(src.sG, src.sL, n0, f, s0); stressAt(src.sG, src.sL, n1, f, s1);
       dispAt(src.uG, src.uL, n0, f, u0); dispAt(src.uG, src.uL, n1, f, u1);

@@ -439,6 +439,7 @@
   "details.refineSkipped.blocked": "not done – a support or load is too close",
   "details.refineSkipped.edge": "not done – region too small",
   "details.refineSkipped.empty": "not done – no material in the region",
+  "details.refineSkipped.notConverged": "not done – fine run did not converge",
   "save.title": "Save",
   "save.project": "Project with result",
   "save.projectHelp": "To continue later – the result is there right away when opened.",

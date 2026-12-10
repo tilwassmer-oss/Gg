@@ -10,7 +10,7 @@
  */
 import { filterComponents, hexFor, nodalStress, sampleAtPoints, smoothNodal } from './analysis';
 import { buildHierarchy, buildLevel, elasticForce, solveBlockPCG, type Level } from './fem';
-import { cellWeights, extrapolateToSurface, type PrintStructure } from './fill';
+import { cellWeights, extrapolateToSurface, THIN_RUN, type PrintStructure } from './fill';
 import type { Material } from './materials';
 import type { TriMesh, Vec3 } from './mesh';
 import { cellFractions, voxelizeIn, type VoxelGrid } from './voxelize';
@@ -36,8 +36,10 @@ export interface SubmodelInput {
   print: PrintStructure | null;
   /** coarse node with the highest utilisation */
   centre: Vec3;
-  /** triangles of supports and loads: a box touching them is not refined */
-  blocked: number[];
+  /** positions (3 per point) of the support and load nodes: a box touching them is not refined */
+  blocked: ArrayLike<number>;
+  /** use the sub-voxel fill fractions (as the coarse model) */
+  fractions: boolean;
   smoothPasses: number;
   tol: number;
 }
@@ -62,7 +64,7 @@ export interface Submodel {
   iterations: number;
 }
 
-export type SubmodelOutcome = Submodel | { skipped: 'blocked' | 'edge' | 'empty' };
+export type SubmodelOutcome = Submodel | { skipped: 'blocked' | 'edge' | 'empty' | 'notConverged' };
 
 export function runSubmodel(inp: SubmodelInput): SubmodelOutcome {
   const g = inp.grid, h = g.h;
@@ -80,32 +82,65 @@ export function runSubmodel(inp: SubmodelInput): SubmodelOutcome {
   const lo: Vec3 = [0, 1, 2].map((d) => g.origin[d] + c0[d] * h) as Vec3;
   const hi: Vec3 = [0, 1, 2].map((d) => lo[d] + n[d] * h) as Vec3;
   // supports and loads must stay outside (with one coarse voxel margin)
-  const p = inp.mesh.positions, ix = inp.mesh.indices;
-  for (const t of inp.blocked)
-    for (let k = 0; k < 3; k++) {
-      const v = ix[t * 3 + k] * 3;
-      if ([0, 1, 2].every((d) => p[v + d] > lo[d] - h && p[v + d] < hi[d] + h)) return { skipped: 'blocked' };
-    }
+  const B = inp.blocked;
+  for (let q = 0; q < B.length; q += 3)
+    if ([0, 1, 2].every((d) => B[q + d] > lo[d] - h && B[q + d] < hi[d] + h)) return { skipped: 'blocked' };
 
   const dims = n.map((x) => x * PATCH_FACTOR);
-  const fg = voxelizeIn(inp.mesh, lo, dims, hf);
   // cut faces of the box: a face lies on the grid boundary unless that boundary is the coarse grid's own boundary
   const cut = [0, 1, 2].map((d) => [c0[d] > 0, c0[d] + n[d] < dimsC[d]]);
+  // Voxelized with a margin beyond the cut faces: thin-wall weights and the wall zone of printed parts depend on
+  // the material next to a cell, and the material continues beyond a cut face. Without the margin the cells at the
+  // cut would count as surface (a stiff printed "wall" around the box, runs cut short as thin walls).
+  const P = Math.max(THIN_RUN + 2, inp.print && inp.print.infill < 1 ? Math.ceil(inp.print.wall / hf) + 2 : 0);
+  const padLo = cut.map((c) => (c[0] ? P : 0)), padHi = cut.map((c) => (c[1] ? P : 0));
+  const dimsP = dims.map((x, d) => x + padLo[d] + padHi[d]);
+  const fgP = voxelizeIn(inp.mesh, [0, 1, 2].map((d) => lo[d] - padLo[d] * hf) as Vec3, dimsP, hf);
+  if (!inp.fractions) { delete fgP.frac; delete fgP.ends; }
   const [nx, ny, nz] = dims;
   const gx = nx + 1, gy = ny + 1;
   const onCut = (i: number, j: number, k: number) =>
     (cut[0][0] && i === 0) || (cut[0][1] && i === nx) || (cut[1][0] && j === 0) || (cut[1][1] && j === ny) ||
     (cut[2][0] && k === 0) || (cut[2][1] && k === nz);
-  // keep only material connected to a cut face (an unconnected piece would float)
+  // keep only material connected to the outer faces of the margin (an unconnected piece would float)
+  const [px, py, pz] = dimsP;
+  const pgx = px + 1, pgy = py + 1;
   const cutNodes: number[] = [];
-  for (let k = 0; k <= nz; k++) for (let j = 0; j <= ny; j++) for (let i = 0; i <= nx; i++) if (onCut(i, j, k)) cutNodes.push(i + gx * (j + gy * k));
-  const { occ } = filterComponents(fg, cutNodes);
+  for (let k = 0; k <= pz; k++)
+    for (let j = 0; j <= py; j++)
+      for (let i = 0; i <= px; i++)
+        if ((cut[0][0] && i === 0) || (cut[0][1] && i === px) || (cut[1][0] && j === 0) || (cut[1][1] && j === py) ||
+          (cut[2][0] && k === 0) || (cut[2][1] && k === pz)) cutNodes.push(i + pgx * (j + pgy * k));
+  const occP = filterComponents(fgP, cutNodes).occ;
+  const cwP = cellWeights(fgP, occP, inp.print);
+  // crop the margin away
+  const N = nx * ny * nz;
+  const crop = <T extends Float32Array | Float64Array | Uint8Array>(src: T, per: number, make: (len: number) => T): T => {
+    const out = make(N * per);
+    for (let k = 0; k < nz; k++)
+      for (let j = 0; j < ny; j++)
+        for (let i = 0; i < nx; i++) {
+          const a = (i + padLo[0]) + px * ((j + padLo[1]) + py * (k + padLo[2]));
+          const b = i + nx * (j + ny * k);
+          for (let q = 0; q < per; q++) out[b * per + q] = src[a * per + q];
+        }
+    return out;
+  };
+  const occ = crop(occP, 1, (l) => new Uint8Array(l));
+  const fg: VoxelGrid = {
+    nx, ny, nz, h: hf, origin: lo, occ: crop(fgP.occ, 1, (l) => new Uint8Array(l)),
+    ...(fgP.frac ? { frac: crop(fgP.frac, 1, (l) => new Float32Array(l)) } : {}),
+    ...(fgP.ends ? { ends: crop(fgP.ends, 6, (l) => new Float32Array(l)) } : {}),
+  };
+  const cw = {
+    geom: crop(cwP.geom, 1, (l) => new Float64Array(l)), stiff: crop(cwP.stiff, 1, (l) => new Float64Array(l)),
+    mass: crop(cwP.mass, 1, (l) => new Float64Array(l)),
+  };
   let any = false;
   for (let c = 0; c < occ.length && !any; c++) any = occ[c] === 1;
   if (!any) return { skipped: 'empty' };
 
   const mats = [inp.material, ...inp.parts.map((q) => q.material)];
-  const cw = cellWeights(fg, occ, inp.print);
   let cellMat: Uint8Array | null = null;
   if (inp.parts.length) {
     cellMat = new Uint8Array(occ.length);
@@ -203,6 +238,8 @@ export function runSubmodel(inp: SubmodelInput): SubmodelOutcome {
   });
   const levels = buildHierarchy(L, hex.K, E);
   const sol = solveBlockPCG(levels, rhs, { tol: inp.tol });
+  // an unconverged fine solution must not replace the coarse one
+  if (sol.some((r) => !r.converged)) return { skipped: 'notConverged' };
   const u = sol.map((r, k) => {
     const w = r.u;
     for (let i = 0; i < nDof; i++) w[i] = L.fixed[i] ? uD[k][i] : w[i];

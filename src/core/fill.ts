@@ -80,7 +80,7 @@ export function cellWeights(g: VoxelGrid, occ: Uint8Array, print: PrintStructure
  * in thick material, and at curved or oblique surfaces where the axis rays meet the surface at a grazing angle, the
  * cell simply carries its volume fraction (area exact), which keeps notch stresses at holes unbiased.
  */
-const THIN_RUN = 8;
+export const THIN_RUN = 8;
 
 function runWeights(g: VoxelGrid, occ: Uint8Array, geom: Float64Array): Float64Array {
   const { nx, ny, nz } = g;

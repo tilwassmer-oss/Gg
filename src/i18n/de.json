@@ -439,6 +439,7 @@
   "details.refineSkipped.blocked": "nicht gemacht – Halterung oder Last liegt zu nah",
   "details.refineSkipped.edge": "nicht gemacht – Bereich zu klein",
   "details.refineSkipped.empty": "nicht gemacht – kein Material im Bereich",
+  "details.refineSkipped.notConverged": "nicht gemacht – Feinrechnung nicht konvergiert",
   "save.title": "Speichern",
   "save.project": "Projekt mit Ergebnis",
   "save.projectHelp": "Zum Weiterarbeiten – das Ergebnis ist beim Öffnen sofort da.",

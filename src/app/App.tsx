@@ -405,6 +405,8 @@ export function App() {
   // convergence band: the extra levels evaluated for the same scenario (and the same load scaling) as the result
   const bandView = useMemo((): BandView | null => {
     if (!band || band.key !== storedRes || !result || !ev) return null;
+    // a level refined at the weak point and one that is not (box blocked at another voxel size) are not comparable
+    if (band.levels.some((r) => !!r.data.refine !== !!result.data.refine)) return null;
     const evs = band.levels.map((r) => evaluateScenario(lambda ? scaleResult(r.data, lambda) : r.data, scenario));
     const levels = [
       { voxels: result.voxels, h: result.voxelSize, ev, main: true },
@@ -980,6 +982,7 @@ export function App() {
       print,
       ...(parts.length ? { parts } : {}),
       refine,
+      printDir: layerVec,
     };
   }
 
