@@ -38,6 +38,18 @@ function voxelDims(r: AnalysisResult) {
   };
 }
 
+/** Smallest value of `key` over evaluated (candidate) nodes; key returns null for nodes to skip. */
+function firstEvaluated(r: AnalysisResult, key: (x: number, y: number, z: number) => number | null): number {
+  const { coords, candidate } = r.fe;
+  let best = Infinity;
+  for (let n = 0; n < candidate.length; n++) {
+    if (!candidate[n]) continue;
+    const v = key(coords[n * 3], coords[n * 3 + 1], coords[n * 3 + 2]);
+    if (v !== null && v < best) best = v;
+  }
+  return best;
+}
+
 /** Nodes on a section x = xs (closest grid plane), top fibre z = ztop */
 function sectionX(r: AnalysisResult, xs: number) {
   const h = r.fe.grid.h, ox = r.fe.grid.origin[0];
@@ -70,6 +82,13 @@ for (const mode of ['accurate', 'fast'] as Mode[]) {
       // Reported maximum must match beam theory at the reported weak point
       const xw = r.weakPoint![0];
       checks.maxStressAtWeakPoint = [r.maxStress, (F * (L - xw) * (H / 2)) / I];
+      // Reference independent of the FE weak point: F·(L − xe)·c/I at the clamp, shifted by the exclusion zone to
+      // the first evaluated section xe of the top fibre. TOL as above: the clamp disturbs the fibre stress over
+      // ≈ H/2 (Saint-Venant), which beam theory ignores.
+      const xe = firstEvaluated(r, (x, _y, z) => (Math.abs(z - d.z1) < 1e-6 ? x : null)) - d.x0;
+      checks.maxStressAtClamp = [r.maxStress, (F * (L - xe) * (H / 2)) / I];
+      expect(r.maxStress).toBeLessThanOrEqual((F * L * (H / 2)) / I); // no clamp-edge singularity left
+      expect(xw - d.x0).toBeLessThan(H / 2 + r.voxelSize); // the maximum is at the clamp, not elsewhere
       report('cantilever', mode, r, checks);
       // failure load is linear: holds = kg * allowable / sigma_max
       expect(relErr(r.holdsKg!, kg * r.allowable / r.maxStress)).toBeLessThan(1e-6);

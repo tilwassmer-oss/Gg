@@ -58,4 +58,16 @@ it('cantilever rotated 30° about z: tip deflection and max stress', () => {
   console.log(`rotated: voxels=${r.voxels} tip=${tip.toFixed(4)} ref=${tipRef.toFixed(4)} max=${r.maxStress.toFixed(3)} refAtWeak=${sRef.toFixed(3)} xw=${xw.toFixed(2)}`);
   expect(relErr(tip, tipRef)).toBeLessThan(0.05);
   expect(relErr(r.maxStress, sRef)).toBeLessThan(0.05);
+  // independent of the FE weak point: F·(L − xe)·c/I with xe = first evaluated top-fibre position along the axis
+  // (clamp shifted by the exclusion zone); same 5 % as above, the clamp disturbs the fibre stress over ≈ H/2
+  let zt = -Infinity, xe = Infinity;
+  for (let n = 0; n < coords.length / 3; n++) zt = Math.max(zt, coords[n * 3 + 2]);
+  for (let n = 0; n < coords.length / 3; n++) {
+    if (r.fe.candidate[n] && coords[n * 3 + 2] > zt - 1e-6) xe = Math.min(xe, coords[n * 3] * ax[0] + coords[n * 3 + 1] * ax[1]);
+  }
+  const sClamp = (F * (L - xe) * (H / 2)) / I;
+  console.log(`rotated: xe=${xe.toFixed(2)} refAtClamp=${sClamp.toFixed(3)} FLc/I=${((F * L * H / 2) / I).toFixed(3)}`);
+  expect(relErr(r.maxStress, sClamp)).toBeLessThan(0.05);
+  expect(r.maxStress).toBeLessThanOrEqual((F * L * (H / 2)) / I);
+  expect(xw).toBeLessThan(H / 2 + r.voxelSize);
 });
