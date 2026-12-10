@@ -7,21 +7,21 @@ import { dispAt, evaluationNodes, stressAt, type Factors, type RefineData, type 
 export type Field =
   | 'vm' | 'tc' | 's1' | 's3' | 'sx' | 'sy' | 'sz' | 'strain' | 'layer'
   | 'disp' | 'ux' | 'uy' | 'uz'
-  | 'util';
+  | 'util' | 'peeq';
 export type Axis = 0 | 1 | 2;
 
 /** Fields offered in essential mode. */
-export const BASIC_FIELDS: Field[] = ['vm', 'util', 'tc', 'disp'];
-export const ADVANCED_FIELDS: Field[] = ['util', 'vm', 'tc', 's1', 's3', 'sx', 'sy', 'sz', 'strain', 'layer', 'disp', 'ux', 'uy', 'uz'];
+export const BASIC_FIELDS: Field[] = ['vm', 'util', 'tc', 'disp', 'peeq'];
+export const ADVANCED_FIELDS: Field[] = ['util', 'vm', 'tc', 's1', 's3', 'sx', 'sy', 'sz', 'strain', 'layer', 'peeq', 'disp', 'ux', 'uy', 'uz'];
 
 /** Signed fields get a symmetric, diverging colour scale. */
 export const SIGNED: Record<Field, boolean> = {
   vm: false, tc: true, s1: true, s3: true, sx: true, sy: true, sz: true, strain: true, layer: false,
-  disp: false, ux: true, uy: true, uz: true, util: false,
+  disp: false, ux: true, uy: true, uz: true, util: false, peeq: false,
 };
 export const UNIT: Record<Field, string> = {
   vm: 'MPa', tc: 'MPa', s1: 'MPa', s3: 'MPa', sx: 'MPa', sy: 'MPa', sz: 'MPa', strain: '%', layer: 'MPa',
-  disp: 'mm', ux: 'mm', uy: 'mm', uz: 'mm', util: '%',
+  disp: 'mm', ux: 'mm', uy: 'mm', uz: 'mm', util: '%', peeq: '%',
 };
 /** Fields with a fixed colour scale (not scaled to the result). */
 export const FIXED_RANGE: Partial<Record<Field, [number, number]>> = { util: [0, 100] };
@@ -41,9 +41,10 @@ export function ctxFor(c: FieldContext, k: number | undefined): FieldContext {
   return k && c.parts ? c.parts[k - 1] ?? c : c;
 }
 
-/** Scalar value of a field from stress tensor s (6) and displacement u (3). */
-export function fieldValue(field: Field, s: Float64Array, u: Float64Array, c: FieldContext): number {
+/** Scalar value of a field from stress tensor s (6), displacement u (3) and equivalent plastic strain p. */
+export function fieldValue(field: Field, s: Float64Array, u: Float64Array, c: FieldContext, p = 0): number {
   switch (field) {
+    case 'peeq': return p * 100;
     case 'vm': return vonMises6(s);
     case 'tc': {
       // tension / compression: the principal stress with the larger magnitude, signed
@@ -170,7 +171,7 @@ export function autoRange(d: ResultData, ci: number, field: Field, f: Factors, c
       if (!src.use[i]) continue;
       stressAt(src.sG, src.sL, i, f, s);
       dispAt(src.uG, src.uL, i, f, u);
-      const v = fieldValue(field, s, u, ctxFor(c, src.part?.[i]));
+      const v = fieldValue(field, s, u, ctxFor(c, src.part?.[i]), src.peeq?.[i]);
       if (v < lo) lo = v;
       if (v > hi) hi = v;
     }
@@ -226,7 +227,7 @@ export function surfaceView(
     dispAt(src.uG, src.uL, i, f, u);
     disp[i * 3] = u[0]; disp[i * 3 + 1] = u[1]; disp[i * 3 + 2] = u[2];
     if (excluded?.[i] && sc.field !== 'disp' && sc.field !== 'ux' && sc.field !== 'uy' && sc.field !== 'uz') colors.set(EXCLUDED_RGB, i * 3);
-    else colorize(sc, fieldValue(sc.field, s, u, ctxFor(c, d.display.part?.[i])), colors, i * 3);
+    else colorize(sc, fieldValue(sc.field, s, u, ctxFor(c, d.display.part?.[i]), d.display.peeq?.[i]), colors, i * 3);
   }
   return { colors, disp };
 }
@@ -322,7 +323,8 @@ export function sectionView(
       dispAt(src.uG, src.uL, n0, f, u0); dispAt(src.uG, src.uL, n1, f, u1);
       for (let i = 0; i < 6; i++) s0[i] = (1 - t) * s0[i] + t * s1[i];
       for (let i = 0; i < 3; i++) u0[i] = (1 - t) * u0[i] + t * u1[i];
-      val = fieldValue(sc.field, s0, u0, ctxFor(c, d.nodes.part?.[t < 0.5 ? n0 : n1]));
+      const pq = d.nodes.peeq ? (1 - t) * d.nodes.peeq[n0] + t * d.nodes.peeq[n1] : 0;
+      val = fieldValue(sc.field, s0, u0, ctxFor(c, d.nodes.part?.[t < 0.5 ? n0 : n1]), pq);
     }
     cache.set(key, val);
     return val;

@@ -176,6 +176,8 @@ Default-Branch auf GitHub Pages (Repo-Einstellung *Pages → Source: GitHub Acti
 | Mehrkern | Die Element-Schleife von K·x läuft auf bis zu 8 Threads (SharedArrayBuffer + Atomics): die z-Schichten werden in 2·P Blöcke geteilt, gerade und ungerade Blöcke in zwei Phasen – so schreiben zwei Threads nie denselben Knoten. Braucht eine cross-origin-isolierte Seite: Vite sendet COOP/COEP selbst, auf GitHub Pages ergänzt `public/coi-sw.js` sie (einmaliges Neuladen beim ersten Besuch). Sonst ein Thread, gleiches Ergebnis. 200k Würfel, 4 Kerne: 9,4 s statt 17,4 s. `?threads=1` erzwingt einen Thread | `src/core/parallel.ts`, `src/worker/pool.ts` |
 | Spannungen | Gauß-Punkt-Spannungen auf Knoten extrapoliert und gemittelt, ein Durchgang tangentialer Glättung an der Oberfläche (dämpft Treppenstufen-Artefakte; nie über die Wanddicke hinweg, damit 1-Voxel-Wände ihre Biegespannung behalten) | `src/core/analysis.ts` |
 | Feinrechnung an der Schwachstelle | Nach der Hauptrechnung wird ein Würfel von ±5 Voxeln um die am stärksten ausgelastete Stelle (Hüllkurve aller Lastfälle) mit einem Drittel der Voxelgröße neu voxelisiert und als **Submodell** gerechnet: auf den Schnittflächen die trilinear interpolierten Verschiebungen der Hauptrechnung (u = u_D, rechte Seite f − K·u_D), innen Eigengewicht und alle Lastfälle zusammen im Block-CG. Bewertet wird nur das Innere (ein grober Voxel Abstand zu den Schnittflächen); dort ersetzen die feinen Knoten die groben, auch für Was-wäre-wenn, Materialtausch und Skalieren. Die Anzeigepunkte im Bereich nehmen den höchstbelasteten feinen Oberflächenknoten ihres Umfelds (sonst würde eine schmale Kerbspitze weggemittelt). Liegt eine Halterung oder Last im Bereich, entfällt die Feinrechnung (Details zeigen den Grund). Lochplatte 100×40×5, Bohrung r = 5 unter Zug: grob 23,8 MPa, verfeinert 31,4 MPa, überall gleich fein gerechnet 30,2 MPa; Mehraufwand ≈ 0,4–1 s. Advanced: abschaltbar | `src/core/submodel.ts` |
+| Knicken | lineare Eigenwert-Knickanalyse je Lastfall (standardmäßig an, Advanced abschaltbar): kleinster Lastfaktor λ_cr mit (K + λ K_σ) φ = 0, K_σ = Anfangsspannungsmatrix aus den Elementmittelspannungen des Lastfalls. Gelöst als größter Eigenwert von −K_σ φ = μ K φ mit LOBPCG (ein Vektor, K-orthonormal), vorkonditioniert mit einem Multigrid-V-Zyklus – keine inneren Lösungen, ≈ +30 % Rechenzeit. Zulässig = λ_cr × Abminderung, geht als weiteres Kriterium in Sicherheitsfaktor, Grenzlast und Empfehlung ein; λ_cr skaliert mit E (Materialwechsel) und mit der Last. Knickform als Ansicht. Eigengewicht nicht in K_σ | `src/core/buckling.ts` |
+| Nichtlinear (Advanced/Essential optional) | Für einen Lastfall: **Plastizität** (J2, radiale Rückprojektion, stückweise lineare Fließkurve Streckgrenze → Rm bei ε_u, danach ideal plastisch bis Bruchdehnung; Metalle: Re/Rm/A aus der Tabelle, Kunststoffe: Fließbeginn 0,8·Rm) und/oder **große Verformungen** (Total-Lagrange, Green-Lagrange-Dehnung, 2. Piola-Kirchhoff-Spannung; inkompatible Moden als eigene Unbekannte). Newton-Verfahren mit matrixfreier konsistenter Tangente, CG mit Block-Vorkonditionierung (elastischer Multigrid-V-Zyklus), Energie-Liniensuche; Laststeigerung mit Schrittweitensteuerung, Eigengewicht konstant. Versagen: Bruchdehnung, Festigkeit (elastisch) oder Schichthaftung erreicht; kein Gleichgewicht mehr ⇒ Kollaps (Fließgelenk-Mechanismus, Durchschlagen/Knicken). Grenzlast auf 2 % eingegabelt; zulässig = Versagenslast × Abminderung. Last-Verformungs-Kurve und bis zu 8 Lastschritte (Spannung, Verformung, plastische Dehnung) | `src/core/nonlinear.ts` |
 | Bewertung | von Mises; nur eine Zone von 2 „Schnell“-Voxeln um den *Rand* fester Lagerungen (≥ 2 gesperrte Achsen) und um Punktlasten wird ausgeklammert (Singularitäten); das Innere großer Einspannflächen wird bewertet. Max. Verformung ebenfalls ohne diese Stellen, Steifigkeit bei Punktlast nicht angegeben. Bohrungen, Bolzen, Gleitlager und Lastflächen werden ausgewertet. σ_zul = Festigkeit × Abminderung; Grenzlast löst vM(σ_G + λσ_L) = σ_zul, „empfohlen“ dasselbe mit σ_zul / SF_grün | `src/core/whatif.ts` |
 
 Teile, die mit keiner Halterung verbunden sind, werden ignoriert (Warnung).
@@ -223,6 +225,12 @@ CAD-Geometrie):
 | Grenzlast / empfohlen | mit Eigengewicht und Schichtkriterium: SF genau 1 bzw. SF_grün | < 10⁻⁶ |
 | Mehrere Körper | Vereinigung überlappender Körper, Schalen-Erkennung, Verfeinerung (dicht, Volumen exakt), Kontaktfläche | exakt |
 | Punkt-/Kreislast | Gesamtkraft, Radius, Lagerkraft | < 10⁻⁶ |
+| Euler-Knickstab (eingespannt–frei) 100×4, 200×6, 60×10 | Knicklast vs. π²EI/(4L²) | 0,1 % / 0,1 % / 1,4 % (Schub) |
+| Zugstab | kein Knicken (λ_cr = ∞) | – |
+| Zugstab S235 plastisch | Versagenslast vs. Rm·A | 0,3 % |
+| Kragbalken ideal plastisch | Fließgelenk-Last vs. M_p/L (kurzer Balken, Einspannung behindert) | +15 % (Grenze +20 %) |
+| Elastica (PL²/EI = 1, große Verformung) | Spitzenabsenkung vs. 0,302·L (linear: L/3) | < 6 % (fein: 0,1 %) |
+| Nichtlinear: Skalieren, Materialwechsel | Versagenslast in kg bleibt, anderes Material ⇒ linear | exakt |
 
 Dazu Element-Tests (Symmetrie, Starrkörpermoden, Patch-Test), Voxelisierung, Import,
 Fehlerfälle (u. a. nur ein Bolzen / nur eine Auflage ⇒ „nicht ausreichend gelagert“),
@@ -263,15 +271,20 @@ Projektdatei-Round-Trip und Vollständigkeit der Übersetzungen (DE/EN).
 - Infill (experimentell) ist „verschmiert“ (homogenes Ersatzmaterial, Faktor 0,5·ρ für typische
   Gitter/Gyroid-Muster); Spannungen und Knicken einzelner Infill-Stege werden nicht aufgelöst – bei wenig
   Infill wird die Festigkeit deutlich überschätzt. Deckschichten oben/unten zählen wie Wände.
-- Metalle: linear-elastisch bis zur Streckgrenze; Plastizität, Kerbwirkung bei Dauerlast und Schweißnähte
+- Lineare Rechnung (Standard): linear-elastisch bis zur Festigkeit, kleine Verformungen; biegt sich das Teil
+  um mehr als 3 % seiner Größe, erscheint eine Warnung. Die nichtlineare Rechnung (Plastizität / große
+  Verformungen) gilt für einen Lastfall und das gerechnete Material; Materialwechsel und Hüllkurve fallen
+  auf die lineare Bewertung zurück. Kunststoffe sind dort vereinfacht elastisch-plastisch (keine
+  Viskoelastizität/Kriechen, keine Zug-Druck-Asymmetrie). Kerbwirkung bei Dauerlast und Schweißnähte
   werden nicht betrachtet.
-- Linear-elastisch, kleine Verformungen: Biegt sich das Teil um mehr als 3 % seiner Größe, erscheint
-  eine Warnung, weil die echten Werte dann abweichen können.
+- Knicken: ideal gerades Teil (Verzweigungslast); Vorverformungen senken die reale Knicklast, deshalb die
+  Abminderung. Die nichtlineare Rechnung mit großen Verformungen erfasst Stabilitätsversagen direkt (Kollaps).
+- Nichtlineare Rechnung dauert ein Vielfaches der linearen (je Lastschritt mehrere Newton-Iterationen).
 - Laufzeit (Desktop): Schnell ≈ 5 s, Genau ≈ 30–60 s.
 
 ## Noch nicht enthalten
-Anisotrope Steifigkeit, große Verformungen (geometrisch nichtlinear), Kontakt/Abheben, mitgerechnete Umgebungskörper, Knicken, Ermüdung,
-Plastizität, TPU, STEP-/Bericht-Export der Ergebnisse.
+Anisotrope Steifigkeit, Kontakt/Abheben, mitgerechnete Umgebungskörper, Ermüdung, TPU,
+STEP-/Bericht-Export der Ergebnisse.
 
 ## Lizenzen
 three.js (MIT), Preact (MIT), occt-import-js (LGPL-2.1, OpenCascade) – siehe `node_modules/*/LICENSE`.

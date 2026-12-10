@@ -490,6 +490,12 @@ function vcycle(levels: Level[], work: Work[], l: number, b: Float64Array, x: Fl
   chebyshev(L, W, b, x, CHEB_DEGREE, false);
 }
 
+/** One symmetric V-cycle z ≈ K⁻¹ r as a reusable preconditioner (non-linear analysis). */
+export function vcyclePreconditioner(levels: Level[]): (r: Float64Array, z: Float64Array) => void {
+  const work = makeWork(levels);
+  return (r, z) => vcycle(levels, work, 0, r, z);
+}
+
 export interface SolveResult {
   u: Float64Array;
   iterations: number;

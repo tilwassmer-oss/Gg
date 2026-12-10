@@ -32,10 +32,14 @@ export interface ViewState {
   /** manual colour range, null = automatic */
   scale: { min: number; max: number } | null;
   probeMode: boolean;
+  /** shown load step of the non-linear analysis (index into data.nonlinear.steps), null = linear result */
+  nlStep: number | null;
+  /** show the buckling mode of the displayed case instead of the result */
+  bkMode: boolean;
 }
 
 export const initialView = (): ViewState => ({
-  factor: 1, caseSel: 0, field: 'vm', deformed: true, trueScale: false, showBC: false, section: null, scale: null, probeMode: false,
+  factor: 1, caseSel: 0, field: 'vm', deformed: true, trueScale: false, showBC: false, section: null, scale: null, probeMode: false, nlStep: null, bkMode: false,
 });
 
 /** Automatic convergence band (review D2.3): the result and two extra voxel sizes, evaluated for the current scenario. */
@@ -298,6 +302,7 @@ export function ResultPanel(props: {
         {accuracy()}
         {sel === 'envelope' && <p class="muted">{t('cases.governing', { n: cases[ev.caseIndex].name })}</p>}
         {ev.governing === 'layer' && <p class="warn">{t('layer.governs')}</p>}
+        {ev.governing === 'buckling' && <p class="warn">{t('bk.governs')}</p>}
         {res.warnings.map((w) => w === 'unmapped' ? (
           <p class="warn">
             {t('warn.unmapped', { pct: fmt((res.unmapped?.share ?? 0) * 100, 1), h: fmt(res.voxelSize / 2, 2) })}{' '}
@@ -309,6 +314,10 @@ export function ResultPanel(props: {
         {bigDeform > BIG_DEFORM && <p class="warn">{t('result.bigDeform', { pct: fmt(bigDeform * 100, 0) })}</p>}
         <p class="hint"><span class="ring" /> {t('result.weak')}</p>
       </section>
+
+      {d.buckling && anyLoad && <BucklingSection d={d} ev={ev} view={view} onView={props.onView} unit={unit} material={props.material} advanced={advanced} />}
+
+      {d.nonlinear && <NonlinearSection d={d} view={view} onView={props.onView} unit={unit} material={props.material} advanced={advanced} />}
 
       {advanced && anyLoad && (
         <section class="whatif">
@@ -372,6 +381,11 @@ export function ResultPanel(props: {
               <tr><td>{t('details.iterations')}</td><td>{res.iterations}</td></tr>
               <tr><td>{t('details.time')}</td><td>{fmt(res.seconds, 1)} s</td></tr>
               <tr><td>{t('details.threads')} <Info text={t('details.threadsHelp')} /></td><td>{res.threads ?? 1}</td></tr>
+              {d.nonlinear && (
+                <tr><td>{t('details.nl')}</td><td>{t('nl.stats', {
+                  steps: d.nonlinear.curve.length - 1, iter: d.nonlinear.iterations, time: fmt(d.nonlinear.seconds, 1),
+                })}</td></tr>
+              )}
               {res.data.base.refine && (
                 <tr>
                   <td>{t('details.refine')} <Info text={t('details.refineHelp')} /></td>
@@ -435,6 +449,99 @@ export function ResultPanel(props: {
         </small>
       </section>
     </div>
+  );
+}
+
+/** Non-linear analysis: failure load, load–deflection curve and the load step shown in the 3D view. */
+function BucklingSection(props: {
+  d: PublicResult['data']; ev: Evaluation; view: ViewState; onView: (v: ViewState) => void; unit: ForceUnit; material: Material; advanced: boolean;
+}) {
+  const { d, ev, view } = props;
+  const info = d.base.cases[ev.caseIndex];
+  if (!info?.hasLoad || ev.bucklingFactor === undefined) return null;
+  const inForce = info.totalKg > 0 && info.torqueNmm === 0;
+  const amount = (f: number) => (inForce ? fmtForce(f * info.totalKg, props.unit) : `${fmt(f * 100, 0)} %`);
+  const f = ev.bucklingFactor;
+  return (
+    <section class="bk">
+      <h3>{t('bk.title')} <Info text={help('bk.help', !props.advanced)} /></h3>
+      {f === null ? <p class="muted">{t('bk.none')}</p> : (
+        <>
+          <p>{t('bk.critical', { v: amount(f) })}</p>
+          <p class="muted small">{t('bk.allowed', { r: fmt(props.material.reduction, 2), v: amount(f * props.material.reduction) })}</p>
+          {Number.isFinite(ev.factor) && ev.factor > 0 && <p class="muted small">{t('bk.ratio', { v: fmt(f / ev.factor, f / ev.factor < 10 ? 1 : 0) })}</p>}
+          <label class="check"><input type="checkbox" checked={view.bkMode}
+            onChange={(e) => props.onView({ ...view, bkMode: (e.target as HTMLInputElement).checked, nlStep: null })} /> {t('bk.showMode')}</label>
+          {view.bkMode && <p class="muted small">{t('bk.modeNote')}</p>}
+        </>
+      )}
+    </section>
+  );
+}
+
+function NonlinearSection(props: {
+  d: PublicResult['data']; view: ViewState; onView: (v: ViewState) => void; unit: ForceUnit; material: Material; advanced: boolean;
+}) {
+  const { d, view } = props;
+  const nl = d.nonlinear!;
+  const info = d.base.cases[nl.caseIndex];
+  const inForce = info.totalKg > 0 && info.torqueNmm === 0;
+  const amount = (f: number) => (inForce ? fmtForce(f * info.totalKg, props.unit) : `${fmt(f * 100, 0)} %`);
+  const same = props.material.id === nl.material.id && props.material.strength === nl.material.strength && props.material.E === nl.material.E;
+  const last = nl.curve[nl.curve.length - 1];
+  const failText = nl.failure === 'ownWeight' ? t('nl.own')
+    : nl.failFactor === null || nl.failure === 'none' ? t('nl.none', { v: amount(last?.factor ?? 0) })
+    : t(`nl.failAt.${nl.failure}` as Key, { v: amount(nl.failFactor) });
+  // curve: displacement (x) over load (y), with the linear line through the first step
+  const W = 280, H = 150, P = 30;
+  const pts = nl.curve;
+  const xMax = Math.max(1e-9, ...pts.map((c) => c.disp));
+  const yTop = Math.max(1e-9, nl.failFactor ?? 0, ...pts.map((c) => c.factor));
+  const X = (v: number) => P + ((W - P - 8) * v) / xMax, Y = (f: number) => H - P + 6 - ((H - P - 4) * f) / yTop;
+  const first = pts.find((c) => c.factor > 0 && c.disp > 0);
+  const k = first ? first.disp / first.factor : 0;
+  const d0 = pts[0]?.disp ?? 0;
+  const linEnd = k > 0 ? Math.min(yTop, (xMax - d0) / k) : 0;
+  const sel = view.nlStep;
+  const step = sel !== null ? nl.steps[sel] : null;
+  const stepPt = step ? pts.reduce((b, c) => (Math.abs(c.factor - step.factor) < Math.abs(b.factor - step.factor) ? c : b), pts[0]) : null;
+  return (
+    <section class="nl">
+      <h3>{t('nl.title')} <Info text={help('nl.help', !props.advanced)} /></h3>
+      <p class={`nl-fail ${nl.failure}`}><Icon name={nl.failure === 'none' ? 'check' : 'warn'} size={14} />{failText}
+        {nl.failure === 'collapse' && <Info text={t('nl.collapseHelp')} />}</p>
+      {nl.failFactor !== null && nl.failure !== 'ownWeight' && same && (
+        <p class="muted small">{t('nl.allowed', { r: fmt(props.material.reduction, 2), v: amount(nl.failFactor * props.material.reduction) })}</p>
+      )}
+      {Number.isFinite(nl.linearFactor) && <p class="muted small">{t('nl.linear', { v: amount(nl.linearFactor) })}</p>}
+      {nl.plastic && last && <p class="muted small">{t('nl.maxPeeq', { v: fmt(last.maxPeeq * 100, 2) })}</p>}
+      {pts.length > 1 && (
+        <svg class="nl-curve" viewBox={`0 0 ${W} ${H}`} role="img" aria-label={t('nl.curve')}>
+          <line x1={P} y1={H - P + 6} x2={W - 4} y2={H - P + 6} class="axis" />
+          <line x1={P} y1={H - P + 6} x2={P} y2={4} class="axis" />
+          {k > 0 && <line x1={X(d0)} y1={Y(0)} x2={X(d0 + k * linEnd)} y2={Y(linEnd)} class="lin" />}
+          <polyline points={pts.map((c) => `${X(c.disp).toFixed(1)},${Y(c.factor).toFixed(1)}`).join(' ')} class="nlc" />
+          {nl.failFactor !== null && nl.failure !== 'none' && (
+            <line x1={P} y1={Y(nl.failFactor)} x2={W - 4} y2={Y(nl.failFactor)} class="fail" />
+          )}
+          {stepPt && <circle cx={X(stepPt.disp)} cy={Y(stepPt.factor)} r={4} class="sel" />}
+          <text x={P - 4} y={10} text-anchor="end">{inForce ? (props.unit === 'N' ? 'N' : 'kg') : '%'}</text>
+          <text x={P - 4} y={Y(yTop) + 12} text-anchor="end">{inForce ? fmt(yTop * info.totalKg * (props.unit === 'N' ? G_N_PER_KG : 1), 0) : fmt(yTop * 100, 0)}</text>
+          <text x={W - 4} y={H - 4} text-anchor="end">{fmt(xMax, xMax < 1 ? 2 : 1)} mm</text>
+          {k > 0 && <text x={X(d0 + k * linEnd) - 4} y={Math.max(12, Y(linEnd) + 12)} text-anchor="end" class="lin-label">{t('nl.curveLinear')}</text>}
+        </svg>
+      )}
+      {nl.steps.length > 0 && (
+        <label class="row nl-view">{t('nl.view')}
+          <select value={sel === null ? '' : String(sel)}
+            onChange={(e) => { const v = (e.target as HTMLSelectElement).value; props.onView({ ...view, nlStep: v === '' ? null : +v, bkMode: false }); }}>
+            <option value="">{t('nl.viewLinear')}</option>
+            {nl.steps.map((st, i) => <option value={String(i)}>{t('nl.viewStep', { i: i + 1, v: amount(st.factor) })}</option>)}
+          </select>
+        </label>
+      )}
+      {sel !== null && <p class="muted small">{t('nl.stepNote')}</p>}
+    </section>
   );
 }
 
@@ -563,13 +670,15 @@ export function ViewBar(props: {
   maxDisp: number;
   /** some surface regions are not evaluated (drawn grey) */
   hasExcluded: boolean;
+  /** a plastic load step is shown: the plastic strain can be selected */
+  peeqActive?: boolean;
 }) {
   const { view, advanced } = props;
   const set = (p: Partial<ViewState>) => props.onView({ ...view, ...p });
   const axes: Axis[] = [0, 1, 2];
   const sec = view.section;
   const [lo, hi] = sec ? props.axisRange(sec.axis) : [0, 1];
-  const fields = (advanced ? ADVANCED_FIELDS : BASIC_FIELDS).filter((f) => f !== 'layer' || props.layerActive);
+  const fields = (advanced ? ADVANCED_FIELDS : BASIC_FIELDS).filter((f) => (f !== 'layer' || props.layerActive) && (f !== 'peeq' || props.peeqActive));
   const [min, max] = view.scale ? [view.scale.min, view.scale.max] : props.range;
   const unit = UNIT[view.field];
   const dec = (v: number) => (view.field === 'util' || Math.abs(v) >= 100 ? 0 : Math.abs(v) >= 1 ? 1 : v === 0 ? 0 : 3);

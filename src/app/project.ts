@@ -46,6 +46,10 @@ export interface ProjectData {
     printed?: boolean; printVec?: Vec3; fill?: { wall: number; infill: number }; caseNames?: string[];
     /** walls & infill (experimental) switched on; absent in older files, see legacyFillEnabled */
     fillEnabled?: boolean;
+    /** non-linear analysis options (absent in older files: off) */
+    nl?: { plastic: boolean; geometric: boolean; caseIndex: number };
+    /** linear buckling analysis (absent in older files: on) */
+    buckling?: boolean;
   };
   result: PublicResult | null;
 }

@@ -11,7 +11,7 @@ import {
   subMesh, triangleAdjacency, triangleComponents, triangleNormal, type TriMesh, type Vec3,
 } from '../core/mesh';
 import type { SupportType } from '../core/supports';
-import { evaluateScenario, factors, loadScaling, READABLE_RESULT_VERSIONS, scaleResult, type ScalableLoad } from '../core/whatif';
+import { bucklingModeData, evaluateScenario, factors, loadScaling, nonlinearStepData, READABLE_RESULT_VERSIONS, scaleResult, withNonlinear, type ScalableLoad } from '../core/whatif';
 import { fmt, getLang, onLangChange, setLang, t, help, type Key } from '../i18n';
 import { Viewer, type ArrowSpec, type Marking } from '../viewer/viewer';
 import type { PublicResult, WorkerIn, WorkerOut } from '../worker/analysis.worker';
@@ -313,6 +313,9 @@ export function App() {
   const [selfWeight, setSelfWeight] = useState(true);
   // review D2.1: solve the region around the weak point again with a finer grid
   const [refine, setRefine] = useState(true);
+  // non-linear analysis up to failure: plasticity / large deformations and the load case that is increased
+  const [buckling, setBuckling] = useState(true);
+  const [nl, setNl] = useState<{ plastic: boolean; geometric: boolean; caseIndex: number }>({ plastic: false, geometric: false, caseIndex: 0 });
   const [mode, setMode] = useState<Mode>('fast');
   const [voxelTarget, setVoxelTarget] = useState(VOXEL_DEFAULT);
   const [printed, setPrinted] = useState(false);
@@ -397,11 +400,32 @@ export function App() {
   }, [advanced]);
 
   const scenario = { material, limits, caseIndex: view.caseSel, factor: advanced ? view.factor : 1, printDir: layerVec };
-  const ev = useMemo(
+  // with a non-linear analysis the rating uses its failure load (withNonlinear); the linear values stay for comparison
+  const evLin = useMemo(
     () => (result ? evaluateScenario(result.data, scenario) : null),
     [result, view.factor, view.caseSel, material, limits, printed, printVec, advanced],
   );
-  const displayCase = ev ? (view.caseSel === 'envelope' ? ev.caseIndex : view.caseSel) : 0;
+  const ev = useMemo(() => (result && evLin ? withNonlinear(result.data, evLin, scenario) : null), [evLin]);
+  // a load step of the non-linear analysis is shown: the views use its fields (factor 1, its case)
+  const nlRes = result?.data.nonlinear;
+  const stepShown = !!nlRes && view.nlStep !== null && nlRes.steps.length > 0;
+  const linCase = ev ? (view.caseSel === 'envelope' ? ev.caseIndex : view.caseSel) : 0;
+  // or the buckling mode of the displayed case (displacement only)
+  const modeData = useMemo(
+    () => (result && view.bkMode && !stepShown ? bucklingModeData(result.data, linCase) : null),
+    [result, view.bkMode, stepShown, linCase],
+  );
+  const special = stepShown || !!modeData;
+  const viewData = useMemo(
+    () => (result ? (stepShown ? nonlinearStepData(result.data, view.nlStep!) : modeData ?? result.data) : null),
+    [result, stepShown, view.nlStep, modeData],
+  );
+  const viewScenario = stepShown ? { ...scenario, caseIndex: nlRes!.caseIndex, factor: 1 } : modeData ? { ...scenario, caseIndex: linCase, factor: 1 } : scenario;
+  const evView = useMemo(
+    () => (viewData && ev ? (special ? evaluateScenario(viewData, viewScenario) : ev) : null),
+    [viewData, ev, special, material, limits, printed, printVec],
+  );
+  const displayCase = stepShown ? nlRes!.caseIndex : linCase;
   // convergence band: the extra levels evaluated for the same scenario (and the same load scaling) as the result
   const bandView = useMemo((): BandView | null => {
     if (!band || band.key !== storedRes || !result || !ev) return null;
@@ -438,7 +462,7 @@ export function App() {
     const next = (i: number) => {
       if (i >= hs.length) { setBand({ key, status: 'done', levels: [...levels] }); setBandFraction(1); bandWorker.current = null; return; }
       bandWorker.current = startWorker(
-        { ...input, voxelSize: hs[i] },
+        { ...input, voxelSize: hs[i], nonlinear: null, buckling: false },
         (stage, f) => setBandFraction((i + (stage === 'post' ? 1 : stage.startsWith('solve') ? 0.2 + 0.7 * f : 0.1)) / hs.length),
         (res) => { levels.push(res); setBand({ key, status: 'running', levels: [...levels] }); next(i + 1); },
         () => { bandWorker.current = null; setBand({ key, status: 'error', levels: [...levels] }); },
@@ -451,8 +475,8 @@ export function App() {
   // exaggeration from the displacement at load factor 1: fixed while the what-if slider moves (otherwise the rounded
   // factor jumps and the shape wobbles); the shown deformation then grows linearly with the load
   const refDisp = useMemo(
-    () => (result ? evaluateScenario(result.data, { ...scenario, factor: 1 }).maxDisplacement : 0),
-    [result, view.caseSel, material, limits, printed, printVec],
+    () => (viewData ? evaluateScenario(viewData, { ...viewScenario, factor: 1 }).maxDisplacement : 0),
+    [viewData, view.caseSel, material, limits, printed, printVec],
   );
   const fieldContext: FieldContext | null = ev
     ? {
@@ -466,13 +490,16 @@ export function App() {
   const lookup = useMemo(() => (result ? nodeLookup(result.data) : null), [result]);
   const size = useMemo(() => (model ? modelSize(model.mesh) : 1), [model]);
   const excluded = useMemo(() => (result && lookup ? displayExcluded(result.data, lookup) : null), [result, lookup]);
-  const field = view.field === 'layer' && !layerVec ? 'vm' : !(advanced ? ADVANCED_FIELDS : BASIC_FIELDS).includes(view.field) ? 'util' : view.field;
+  const peeqActive = stepShown && !!nlRes?.plastic;
+  const field = modeData ? 'disp' : (view.field === 'layer' && !layerVec) || (view.field === 'peeq' && !peeqActive) ? 'vm'
+    : !(advanced ? ADVANCED_FIELDS : BASIC_FIELDS).includes(view.field) ? 'util' : view.field;
   const range = useMemo<[number, number]>(() => {
-    if (!result || !fieldContext || !ev) return [0, 1];
-    if (field === 'vm') return [0, ev.maxStress || 1];
-    if (field === 'disp') return [0, ev.maxDisplacement || 1];
-    return autoRange(result.data, displayCase, field, factors(result.data, { ...scenario, caseIndex: displayCase }), fieldContext);
-  }, [result, ev, field, displayCase, material]);
+    if (!viewData || !fieldContext || !evView) return [0, 1];
+    if (field === 'vm') return [0, evView.maxStress || 1];
+    if (field === 'disp') return [0, evView.maxDisplacement || 1];
+    if (field === 'peeq') return [0, Math.max(1e-3, autoRange(viewData, displayCase, field, factors(viewData, { ...viewScenario, caseIndex: displayCase }), fieldContext)[1])];
+    return autoRange(viewData, displayCase, field, factors(viewData, { ...viewScenario, caseIndex: displayCase }), fieldContext);
+  }, [viewData, evView, field, displayCase, material]);
 
   // contact with surrounding bodies: suggestions for supports and loads
   const contacts = useMemo(() => {
@@ -555,28 +582,28 @@ export function App() {
   // separately (moving the section slider does not recolour the whole surface)
   const [scaleMin, scaleMax] = view.scale ? [view.scale.min, view.scale.max] : range;
   const surface = useMemo(() => {
-    if (!showResult || !result || !ev || !fieldContext) return null;
-    const f = factors(result.data, { ...scenario, caseIndex: displayCase });
+    if (!showResult || !viewData || !evView || !fieldContext) return null;
+    const f = factors(viewData, { ...viewScenario, caseIndex: displayCase });
     const scale = { field, min: scaleMin, max: scaleMax, limits };
-    return { f, scale, fc: fieldContext, ...surfaceView(result.data, displayCase, f, fieldContext, scale, excluded ?? undefined) };
-  }, [showResult, result, ev, displayCase, field, scaleMin, scaleMax, limits, excluded]);
+    return { f, scale, fc: fieldContext, ...surfaceView(viewData, displayCase, f, fieldContext, scale, excluded ?? undefined) };
+  }, [showResult, viewData, evView, displayCase, field, scaleMin, scaleMax, limits, excluded]);
   useEffect(() => {
     const v = viewer.current;
     if (!v || !model || assigning) return;
-    if (!surface || !result || !ev) {
+    if (!surface || !viewData || !evView) {
       v.setResult(null);
       return;
     }
-    const d = result.data;
+    const d = viewData;
     // with a section the shape is shown undeformed: the cut face belongs to the undeformed part
-    const dispScale = deformScale(size, refDisp, view.deformed && !view.section, advanced && view.trueScale);
-    v.setResult({ positions: d.display.positions, indices: d.display.indices, colors: surface.colors, disp: surface.disp, dispScale, weakPoint: ev.weakPoint });
+    const dispScale = deformScale(size, refDisp, (view.deformed || !!modeData) && !view.section, advanced && view.trueScale && !modeData);
+    v.setResult({ positions: d.display.positions, indices: d.display.indices, colors: surface.colors, disp: surface.disp, dispScale, weakPoint: stepShown ? nlRes!.failPoint ?? evView.weakPoint : modeData ? result!.data.buckling?.cases[linCase]?.point ?? null : ev!.weakPoint });
   }, [surface, view.deformed, view.trueScale, advanced, !!view.section, size, model, assigning, refDisp]);
   useEffect(() => {
     const v = viewer.current;
-    if (!v || !model || assigning || !surface || !result) return;
+    if (!v || !model || assigning || !surface || !viewData) return;
     if (view.section && lookup) {
-      const sec = sectionView(result.data, lookup, view.section.axis, view.section.at, displayCase, surface.f, surface.fc, surface.scale);
+      const sec = sectionView(viewData, lookup, view.section.axis, view.section.at, displayCase, surface.f, surface.fc, surface.scale);
       v.setSection({ ...view.section, ...sec });
     } else v.setSection(null);
   }, [surface, view.section, lookup, model, assigning]);
@@ -835,6 +862,8 @@ export function App() {
     setFill(st.fill ?? DEFAULT_FILL);
     const fe = st.fillEnabled ?? legacyFillEnabled(st);
     setFillEnabled(fe);
+    setBuckling(st.buckling ?? true);
+    setNl({ plastic: !!st.nl?.plastic, geometric: !!st.nl?.geometric, caseIndex: Math.max(0, Math.floor(st.nl?.caseIndex ?? 0)) });
     setRunError(null);
     const res = p.result && READABLE_RESULT_VERSIONS.includes(p.result.data?.version) ? p.result : null;
     if (p.result && !res) setImportError(t('project.oldResult'));
@@ -892,7 +921,7 @@ export function App() {
         triangles: l.triangles, kg: l.kg, dir: l.dir, kind: l.kind, vec: l.vec, point: l.point ?? undefined, torqueNm: l.torqueNm,
         case: l.case, seed: l.seed, shape: l.shape, center: l.center, radius: l.radius,
       })),
-      settings: { advanced, voxelTarget, printed, printVec, fill, fillEnabled, caseNames },
+      settings: { advanced, voxelTarget, printed, printVec, fill, fillEnabled, caseNames, nl, buckling },
       result: withResult ? result : null,
     };
     download(await encodeProject(p), baseName(model.name) + PROJECT_EXT);
@@ -947,11 +976,11 @@ export function App() {
   }
 
   function saveCsv() {
-    if (!result || !fieldContext || !model) return;
-    const f = factors(result.data, { ...scenario, caseIndex: displayCase });
+    if (!viewData || !fieldContext || !model) return;
+    const f = factors(viewData, { ...viewScenario, caseIndex: displayCase });
     const lines = ['nr;x_mm;y_mm;z_mm;von_mises_MPa;s1_MPa;s3_MPa;displacement_mm;layer_MPa;safety_factor'];
     probes.forEach((p, i) => {
-      const v = probeValues(result.data, displayCase, p, f, fieldContext);
+      const v = probeValues(viewData, displayCase, p, f, fieldContext);
       lines.push([i + 1, ...p.pos.map((x) => x.toFixed(3)), v.vm.toFixed(4), v.s1.toFixed(4), v.s3.toFixed(4), v.disp.toFixed(5),
         v.layer === null ? '' : v.layer.toFixed(4), Number.isFinite(v.sf) ? v.sf.toFixed(3) : 'inf'].join(';'));
     });
@@ -983,6 +1012,8 @@ export function App() {
       ...(parts.length ? { parts } : {}),
       refine,
       printDir: layerVec,
+      buckling,
+      nonlinear: nl.plastic || nl.geometric ? { plastic: nl.plastic, geometric: nl.geometric, caseIndex: Math.min(nl.caseIndex, Math.max(used, 1) - 1) } : null,
     };
   }
 
@@ -1524,6 +1555,41 @@ export function App() {
             ))}
           </div>
         )}
+        <div class="nl-opts">
+          {advanced && (
+            <label class="check">
+              <input type="checkbox" checked={buckling} onChange={(e) => setBuckling((e.target as HTMLInputElement).checked)} />
+              {t('run.buckling')} <Info text={t('run.bucklingHelp')} />
+            </label>
+          )}
+          {advanced ? (
+            <>
+              <div class="nl-head">{t('run.nl')} <Info text={help('run.nlHelp', false)} /></div>
+              <label class="check">
+                <input type="checkbox" checked={nl.plastic} onChange={(e) => setNl({ ...nl, plastic: (e.target as HTMLInputElement).checked })} />
+                {t('run.nlPlastic')}
+              </label>
+              <label class="check">
+                <input type="checkbox" checked={nl.geometric} onChange={(e) => setNl({ ...nl, geometric: (e.target as HTMLInputElement).checked })} />
+                {t('run.nlGeometric')}
+              </label>
+              {(nl.plastic || nl.geometric) && caseNames.length > 1 && (
+                <label class="row small">{t('run.nlCase')}
+                  <select value={Math.min(nl.caseIndex, caseNames.length - 1)} onChange={(e) => setNl({ ...nl, caseIndex: +(e.target as HTMLSelectElement).value })}>
+                    {caseNames.map((n, i) => <option value={i}>{t('cases.short', { n })}</option>)}
+                  </select>
+                </label>
+              )}
+            </>
+          ) : (
+            <label class="check">
+              <input type="checkbox" checked={nl.plastic || nl.geometric}
+                onChange={(e) => { const on = (e.target as HTMLInputElement).checked; setNl({ ...nl, plastic: on, geometric: on }); }} />
+              {t('run.nlSimple')} <Info text={help('run.nlHelp', true)} />
+            </label>
+          )}
+          {(nl.plastic || nl.geometric) && <small class="muted">{t('run.nlSlow')}</small>}
+        </div>
         {running ? (
           <div class="progress">
             <div>{t(`stage.${running.stage}` as Key)}</div>
@@ -1608,10 +1674,10 @@ export function App() {
             <div class="probe-hint">{areaSelect ? t(selMode === 'brush' ? 'sel.tipBrush' : 'sel.tipLasso') : t(`hint.${tool}` as Key)}</div>
           )}
           {showResult && result && ev && (
-            <ViewBar view={{ ...view, field }} onView={setView} ev={ev} limits={limits} advanced={advanced}
-              multiMaterial={!!result.data.base.parts?.length}
+            <ViewBar view={{ ...view, field }} onView={setView} ev={evView ?? ev} limits={limits} advanced={advanced}
+              multiMaterial={!!result.data.base.parts?.length} peeqActive={peeqActive}
               layerActive={!!layerVec} range={range} axisRange={(a) => axisRange(result.data, a)} allowable={ev.allowable} hasExcluded={!!excluded?.some((x) => x === 1)}
-              deformFactor={deformScale(size, refDisp, view.deformed && !view.section, advanced && view.trueScale)} maxDisp={ev.maxDisplacement} />
+              deformFactor={deformScale(size, refDisp, view.deformed && !view.section, advanced && view.trueScale)} maxDisp={(evView ?? ev).maxDisplacement} />
           )}
           {showResult && advanced && view.probeMode && <div class="probe-hint">{t('probe.hint')}</div>}
         </div>

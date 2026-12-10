@@ -20,6 +20,10 @@ export interface Hex8 {
   /** Stress at the element centre, 6x24 */
   Scenter: Float64Array;
   nu: number;
+  /** incompatible modes from the nodal displacements, α = R·u_e (9x24, dimensionless) */
+  R: Float64Array;
+  /** inverse of the incompatible-mode stiffness Kαα for h = 1, E = 1 (9x9) */
+  KaaInv: Float64Array;
 }
 
 export function elasticityD(E: number, nu: number): Float64Array {
@@ -163,7 +167,9 @@ export function buildHex8(nu: number): Hex8 {
   }
   const Scenter = new Float64Array(144);
   for (let gi = 0; gi < 8; gi++) for (let i = 0; i < 144; i++) Scenter[i] += Sg[gi][i] / 8;
-  return { K, Snode, Scenter, nu };
+  const I9 = new Float64Array(81);
+  for (let i = 0; i < 9; i++) I9[i * 9 + i] = 1;
+  return { K, Snode, Scenter, nu, R, KaaInv: solveDense(Kaa, I9, 9, 9) };
 }
 
 /** von Mises equivalent stress from [xx,yy,zz,xy,yz,zx] at offset o. */

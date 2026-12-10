@@ -18,10 +18,10 @@ import { LAYER_SHEAR_WEIGHT, layerEq, layerStress, vonMises6 } from './tensor';
 
 /**
  * 4: optional materials per body (`base.parts`, `nodes.part`, `display.part`); 5: optional local refinement
- * (`refine`, `base.refine`). Older results stay readable.
+ * (`refine`, `base.refine`); 6: optional non-linear analysis (`nonlinear`). Older results stay readable.
  */
-export const RESULT_VERSION = 5;
-export const READABLE_RESULT_VERSIONS = [3, 4, 5];
+export const RESULT_VERSION = 6;
+export const READABLE_RESULT_VERSIONS = [3, 4, 5, 6];
 
 export interface CaseInfo {
   name: string;
@@ -46,7 +46,7 @@ export interface CaseFields {
 }
 
 export interface ResultData {
-  version: 3 | 4 | 5;
+  version: 3 | 4 | 5 | 6;
   base: {
     /** material the analysis was run with */
     E: number;
@@ -80,6 +80,8 @@ export interface ResultData {
     cases: CaseFields[];
     /** material per node: 0 = main material, i + 1 = base.parts[i] (absent = all main material) */
     part?: Uint8Array;
+    /** equivalent plastic strain (only in the view of a non-linear load step) */
+    peeq?: Float32Array;
   };
   display: {
     positions: Float32Array;
@@ -88,6 +90,7 @@ export interface ResultData {
     uG: Float32Array;
     cases: CaseFields[];
     part?: Uint8Array;
+    peeq?: Float32Array;
   };
   /** force exerted by the part on each support (N), for self weight and per load case */
   reactions: { G: Vec3; L: Vec3[] }[];
@@ -96,6 +99,48 @@ export interface ResultData {
    * evaluation (the display points there already carry its values).
    */
   refine?: RefineData;
+  /** linear buckling factors and modes per case (optional) */
+  buckling?: BucklingData;
+  /** non-linear analysis of one load case up to failure (see nonlinear.ts) */
+  nonlinear?: NonlinearData;
+}
+
+export interface NonlinearStep {
+  /** load factor of the case (self weight always fully on) */
+  factor: number;
+  /** Cauchy stress (6), displacement (3), equivalent plastic strain (1) per FE node / display point */
+  nodes: { s: Float32Array; u: Float32Array; peeq: Float32Array };
+  display: { s: Float32Array; u: Float32Array; peeq: Float32Array };
+}
+
+export interface NonlinearData {
+  caseIndex: number;
+  plastic: boolean;
+  geometric: boolean;
+  /** load factor at failure, null if none was found up to the limit of the load stepping */
+  failFactor: number | null;
+  failure: 'fracture' | 'strength' | 'layer' | 'collapse' | 'none' | 'ownWeight';
+  failPoint: Vec3 | null;
+  /** linear load factor at which the characteristic strength is reached (for comparison) */
+  linearFactor: number;
+  curve: { factor: number; disp: number; maxStress: number; maxPeeq: number; util: number; iterations: number }[];
+  /** a few load steps with their fields, ascending (the last one is the last equilibrium before failure) */
+  steps: NonlinearStep[];
+  /** Newton iterations and tangent products */
+  iterations: number;
+  cgIterations: number;
+  seconds: number;
+  /** main material of the analysis (the failure load holds for it only) */
+  material: { id: string; E: number; strength: number };
+  /** flow curve per material (main material first) */
+  flow: { yield: number; ultimate: number; epsU: number; epsF: number }[];
+}
+
+/** linear buckling analysis per load case (see buckling.ts) */
+export interface BucklingData {
+  /** per case: critical load factor at the computed E (null = no buckling, e.g. tension), mode (max |φ| = 1) */
+  cases: ({ factor: number | null; point: Vec3 | null; nodes: Float32Array; display: Float32Array } | null)[];
+  seconds: number;
 }
 
 export interface RefineData {
@@ -123,6 +168,7 @@ export interface NodeSet {
   sL: Float32Array;
   uL: Float32Array;
   part?: Uint8Array;
+  peeq?: Float32Array;
   pos: (n: number) => Vec3;
 }
 
@@ -149,7 +195,7 @@ export function evaluationNodes(d: ResultData, ci: number): NodeSet[] {
   }
   const sets: NodeSet[] = [{
     use, sG: d.nodes.sG, uG: d.nodes.uG, sL: d.nodes.cases[ci].sL, uL: d.nodes.cases[ci].uL, part: d.nodes.part,
-    pos: (n) => nodePosition(d, n),
+    peeq: d.nodes.peeq, pos: (n) => nodePosition(d, n),
   }];
   if (r) {
     const P = r.nodes.pos;
@@ -200,7 +246,7 @@ export interface Evaluation {
   maxLayerStress: number | null;
   safetyFactor: number;
   /** criterion that limits the safety factor */
-  governing: 'vm' | 'layer';
+  governing: 'vm' | 'layer' | 'buckling';
   rating: Rating;
   /** total force load at failure (SF = 1), kg; null if the case has no force load */
   holdsKg: number | null;
@@ -214,6 +260,8 @@ export interface Evaluation {
   maxDisplacement: number;
   massG: number;
   stiffness: Stiffness;
+  /** critical buckling load factor of the case for this material (without reduction), if computed */
+  bucklingFactor?: number | null;
 }
 
 export interface Factors {
@@ -321,7 +369,7 @@ function evaluateCase(d: ResultData, sc: Scenario, ci: number): Evaluation {
   const layerOf = mats.map((m, i) => (b && (i === 0 || printable(m)) ? layerAllowable(m) : null));
   const sets = evaluationNodes(d, ci);
   const s = new Float64Array(6), s0 = new Float64Array(6), s1 = new Float64Array(6), u = new Float64Array(3);
-  let maxStress = 0, maxLayer = 0, maxUtil = 0, weak: Vec3 | null = null, governing: 'vm' | 'layer' = 'vm';
+  let maxStress = 0, maxLayer = 0, maxUtil = 0, weak: Vec3 | null = null, governing: 'vm' | 'layer' | 'buckling' = 'vm';
   let maxDisplacement = 0;
   for (const { use, sG, uG, uL, sL, part, pos } of sets) {
     for (let n = 0; n < use.length; n++) {
@@ -376,7 +424,21 @@ function evaluateCase(d: ResultData, sc: Scenario, ci: number): Evaluation {
   } else if (maxUtil >= 1 && f.rhoScale > 0) {
     failsUnderOwnWeight = true;
   }
-  const safetyFactor = maxUtil > 0 ? 1 / maxUtil : Infinity;
+  let safetyFactor = maxUtil > 0 ? 1 / maxUtil : Infinity;
+  // buckling: λ_cr scales with E (stresses of the linear solution do not depend on it); allowed = λ_cr × reduction
+  const bk = d.buckling?.cases[ci];
+  let bucklingFactor: number | null | undefined;
+  if (bk) {
+    bucklingFactor = bk.factor === null ? null : bk.factor / f.eScale;
+    if (bucklingFactor !== null && info.hasLoad) {
+      const allowB = bucklingFactor * sc.material.reduction;
+      if (holdsFactor === null || allowB < holdsFactor) holdsFactor = allowB;
+      const recB = sc.limits.green > 0 ? allowB / sc.limits.green : allowB;
+      if (recommendedFactor === null || recB < recommendedFactor) recommendedFactor = recB;
+      const sfB = f.lambda > 0 ? allowB / f.lambda : Infinity;
+      if (sfB < safetyFactor) { safetyFactor = sfB; governing = 'buckling'; weak = bk.point ?? weak; }
+    }
+  }
 
   let stiffness: Stiffness = null;
   if (info.hasLoad && info.compliance > 0 && info.parallel !== false && !info.pointLoad) {
@@ -404,6 +466,7 @@ function evaluateCase(d: ResultData, sc: Scenario, ci: number): Evaluation {
     maxDisplacement,
     massG: massOf(d, sc.material),
     stiffness,
+    ...(bk ? { bucklingFactor } : {}),
   };
 }
 
@@ -502,5 +565,112 @@ export function scaleResult(d: ResultData, lambda: number[]): ResultData {
     display: { ...d.display, cases: d.display.cases.map((f, i) => sc(f, lambda[i] ?? 1)) },
     ...(d.refine ? { refine: { ...d.refine, nodes: { ...d.refine.nodes, cases: d.refine.nodes.cases.map((f, i) => sc(f, lambda[i] ?? 1)) } } } : {}),
     reactions: d.reactions.map((r) => ({ G: r.G, L: r.L.map((v, i) => v.map((x) => x * (lambda[i] ?? 1)) as Vec3) })),
+    ...(d.nonlinear ? { nonlinear: scaleNonlinear(d.nonlinear, lambda[d.nonlinear.caseIndex] ?? 1) } : {}),
+    ...(d.buckling ? {
+      buckling: { ...d.buckling, cases: d.buckling.cases.map((c, i) => (c && c.factor !== null ? { ...c, factor: c.factor / (lambda[i] ?? 1) } : c)) },
+    } : {}),
+  };
+}
+
+/** The non-linear result for a case whose load was scaled by l: the same physical states at factors divided by l. */
+function scaleNonlinear(nl: NonlinearData, l: number): NonlinearData {
+  if (l === 1 || !(l > 0)) return nl;
+  return {
+    ...nl,
+    failFactor: nl.failFactor === null ? null : nl.failFactor / l,
+    linearFactor: nl.linearFactor / l,
+    curve: nl.curve.map((p) => ({ ...p, factor: p.factor / l })),
+    steps: nl.steps.map((s) => ({ ...s, factor: s.factor / l })),
+  };
+}
+
+const zeroCache = new WeakMap<object, { n: Float32Array; d: Float32Array; nu: Float32Array; du: Float32Array }>();
+
+/** zero stress / displacement fields of the size of d (cached per node set) */
+function zeros(d: ResultData) {
+  let z = zeroCache.get(d.nodes.grid);
+  if (!z) {
+    const nn = d.nodes.grid.length, nd = d.display.positions.length / 3;
+    z = { n: new Float32Array(nn * 6), d: new Float32Array(nd * 6), nu: new Float32Array(nn * 3), du: new Float32Array(nd * 3) };
+    zeroCache.set(d.nodes.grid, z);
+  }
+  return z;
+}
+
+/**
+ * The result as it looks at a load step of the non-linear analysis: every case shows the step's fields (stress incl.
+ * self weight, displacement, plastic strain) at factor 1, without self weight on top. All views and evaluations of the
+ * linear result work on it; the refinement box is left out (it belongs to the linear solution).
+ */
+export function nonlinearStepData(d: ResultData, k: number): ResultData {
+  const nl = d.nonlinear!;
+  const st = nl.steps[Math.min(Math.max(0, k), nl.steps.length - 1)];
+  const z = zeros(d);
+  const c0 = d.base.cases[nl.caseIndex];
+  const info: CaseInfo = { ...c0, totalKg: c0.totalKg * st.factor, forceN: c0.forceN * st.factor, torqueNmm: c0.torqueNmm * st.factor, hasLoad: true, compliance: 0 };
+  const { refine: _r, buckling: _b, ...rest } = d;
+  return {
+    ...rest,
+    base: { ...d.base, selfWeight: false, cases: d.base.cases.map(() => info) },
+    nodes: { ...d.nodes, sG: z.n, uG: z.nu, cases: d.base.cases.map(() => ({ sL: st.nodes.s, uL: st.nodes.u })), peeq: st.nodes.peeq },
+    display: { ...d.display, sG: z.d, uG: z.du, cases: d.base.cases.map(() => ({ sL: st.display.s, uL: st.display.u })), peeq: st.display.peeq },
+    reactions: d.reactions.map((r) => ({ G: [0, 0, 0] as Vec3, L: r.L.map(() => [0, 0, 0] as Vec3) })),
+  };
+}
+
+/**
+ * The buckling mode of case ci as a result to display: displacement = mode (max 1, arbitrary amplitude), no stress.
+ * Null without a mode for that case.
+ */
+export function bucklingModeData(d: ResultData, ci: number): ResultData | null {
+  const bk = d.buckling?.cases[ci];
+  if (!bk || bk.factor === null || !bk.nodes.length) return null;
+  const z = zeros(d);
+  const { refine: _r, buckling: _b, nonlinear: _n, ...rest } = d;
+  const info: CaseInfo = { ...d.base.cases[ci], hasLoad: true, compliance: 0 };
+  return {
+    ...rest,
+    base: { ...d.base, selfWeight: false, cases: d.base.cases.map(() => info) },
+    nodes: { ...d.nodes, sG: z.n, uG: z.nu, cases: d.base.cases.map(() => ({ sL: z.n, uL: bk.nodes })) },
+    display: { ...d.display, sG: z.d, uG: z.du, cases: d.base.cases.map(() => ({ sL: z.d, uL: bk.display })) },
+    reactions: d.reactions.map((r) => ({ G: [0, 0, 0] as Vec3, L: r.L.map(() => [0, 0, 0] as Vec3) })),
+  };
+}
+
+/**
+ * The evaluation of a case with the failure load of the non-linear analysis: the load factor at failure times the
+ * reduction of the material gives the "holds" values (like the linear evaluation, which applies the reduction to the
+ * strength); the safety factor follows from the load. Stresses and displacements stay those of the linear result.
+ */
+export function withNonlinear(d: ResultData, ev: Evaluation, sc: Scenario): Evaluation {
+  const nl = d.nonlinear;
+  if (!nl || ev.caseIndex !== nl.caseIndex || sc.caseIndex === 'envelope') return ev;
+  const m = sc.material;
+  if (m.id !== nl.material.id || m.E !== nl.material.E || m.strength !== nl.material.strength) return ev;
+  const info = d.base.cases[nl.caseIndex];
+  if (nl.failure === 'ownWeight') {
+    return { ...ev, safetyFactor: 0, rating: 'red', holdsFactor: 0, holdsKg: info.totalKg > 0 ? 0 : null, recommendedFactor: 0, recommendedKg: info.totalKg > 0 ? 0 : null, failsUnderOwnWeight: true };
+  }
+  if (nl.failFactor === null) return ev;
+  let holds = nl.failFactor * sc.material.reduction;
+  // without large deformations the non-linear run cannot buckle: the linear buckling load still limits it
+  let buckles = false;
+  if (!nl.geometric && ev.bucklingFactor) {
+    const b = ev.bucklingFactor * sc.material.reduction;
+    if (b < holds) { holds = b; buckles = true; }
+  }
+  const lam = ev.factor;
+  const safetyFactor = lam > 0 ? holds / lam : Infinity;
+  const rec = sc.limits.green > 0 ? holds / sc.limits.green : holds;
+  return {
+    ...ev,
+    safetyFactor,
+    rating: rate(safetyFactor, sc.limits),
+    holdsFactor: holds,
+    holdsKg: info.totalKg > 0 ? holds * info.totalKg : null,
+    recommendedFactor: rec,
+    recommendedKg: info.totalKg > 0 ? rec * info.totalKg : null,
+    weakPoint: buckles ? ev.weakPoint : nl.failPoint ?? ev.weakPoint,
+    governing: buckles ? 'buckling' : ev.governing === 'buckling' ? 'vm' : ev.governing,
   };
 }

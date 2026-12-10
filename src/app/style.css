@@ -511,3 +511,20 @@ table.mat tr.sel td { background: var(--accent-soft, rgba(13, 148, 136, 0.08)); 
 .objects .body-mat { flex-basis: 100%; display: flex; align-items: center; gap: 6px; margin: 0; }
 .objects .body-mat select { flex: 1; min-width: 0; }
 table.compare.parts td:last-child { text-align: right; font-weight: 600; }
+
+/* non-linear analysis */
+.nl-opts { margin: 8px 0; display: flex; flex-direction: column; gap: 2px; }
+.nl-head { font-size: 0.85rem; font-weight: 600; margin-top: 4px; }
+.nl-opts select { margin-left: 8px; }
+.nl .nl-fail { font-weight: 600; margin: 4px 0; }
+.nl .nl-fail > svg { display: inline-block; vertical-align: -2px; margin-right: 6px; color: #dc2626; }
+.nl .nl-fail.none > svg { color: #16a34a; }
+.nl .small { font-size: 0.82rem; margin: 2px 0; }
+.nl-curve { width: 100%; max-width: 320px; height: auto; display: block; margin: 6px 0; }
+.nl-curve .axis { stroke: var(--muted); stroke-width: 1; }
+.nl-curve .lin { stroke: var(--muted); stroke-width: 1; stroke-dasharray: 4 3; }
+.nl-curve .nlc { fill: none; stroke: #2563eb; stroke-width: 2; }
+.nl-curve .fail { stroke: #dc2626; stroke-width: 1; stroke-dasharray: 2 3; }
+.nl-curve .sel { fill: #f59e0b; }
+.nl-curve text { font-size: 10px; fill: var(--muted); }
+.nl-view select { margin-left: 8px; max-width: 100%; }

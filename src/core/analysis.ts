@@ -11,7 +11,9 @@ import { distributeLoad, loadIsActive, loadMagnitude, type LoadInput } from './l
 import { mapSupport, PENALTY_ALPHA, rigidRank, type SupportInput } from './supports';
 import { buildHex8, type Hex8 } from './hex8';
 import { vonMises6 } from './tensor';
-import { densityToTonPerMm3, G_MM_S2, type Material } from './materials';
+import { DEFAULT_LAYER_FACTOR, densityToTonPerMm3, flowCurve, G_MM_S2, printable, type Material } from './materials';
+import { runBuckling } from './buckling';
+import { runNonlinear, type NLMaterial } from './nonlinear';
 import { cylinderFit, meshBBox, meshVolume, subdivideForDisplay, type TriMesh, type Vec3 } from './mesh';
 import { runSubmodel, sampleSubmodel } from './submodel';
 import { cellFractions, countSolid, voxelize, voxelSizeForTarget, type VoxelGrid } from './voxelize';
@@ -61,6 +63,22 @@ export interface AnalysisInput {
   refine?: boolean;
   /** layer direction of a printed part: the refinement then follows the weak point including layer adhesion */
   printDir?: Vec3 | null;
+  /**
+   * Non-linear analysis of one load case up to failure (load stepping, self weight constant): plasticity
+   * (von Mises, hardening up to Rm, fracture at the elongation at break) and/or large deformations.
+   */
+  nonlinear?: NonlinearOptions | null;
+  /** linear buckling analysis of every loaded case (critical load factor and mode) */
+  buckling?: boolean;
+}
+
+export interface NonlinearOptions {
+  plastic: boolean;
+  geometric: boolean;
+  /** load case that is increased (default 0) */
+  caseIndex?: number;
+  /** stop at this load factor of the case instead of searching the failure load */
+  upTo?: number;
 }
 
 export interface AnalysisPart {
@@ -73,7 +91,7 @@ export const SMOOTH_PASSES = 1;
 /** Radius of the zone around clamps and load patches excluded from the evaluation, in fast-mode voxels. */
 export const EXCLUDE_FAST_VOXELS = 2;
 
-export type Stage = 'voxelize' | 'setup' | 'solveLoad' | 'solveWeight' | 'post';
+export type Stage = 'voxelize' | 'setup' | 'solveLoad' | 'solveWeight' | 'post' | 'buckling' | 'nonlinear';
 export type ProgressFn = (stage: Stage, fraction: number) => void;
 
 export type WarningCode = 'floatingRemoved' | 'thinWalls' | 'notConverged' | 'loadOnRemoved' | 'unmapped' | 'nuMixed';
@@ -636,7 +654,6 @@ export function runAnalysis(inp: AnalysisInput, progress: ProgressFn = () => {},
     return u;
   });
   const uG = fG ? sol[next] : null;
-  opts.pool?.release();
 
   // Force of the part on each support: fixed DOFs f − K_el u − S u, penalty supports S_s u
   const reactionOf = (f: Float64Array, uu: Float64Array): Vec3[] => {
@@ -742,11 +759,12 @@ export function runAnalysis(inp: AnalysisInput, progress: ProgressFn = () => {},
   const nodeCases: CaseFields[] = uCases.map((uc, c) => ({ sL: f32(sCases[c], L0.nNodes * 6), uL: f32(uc, nDof) }));
   const dispSpacing = Math.max(1.5 * h, 1e-9);
   const disp = subdivideForDisplay(mesh, dispSpacing);
+  const dispNormals = vertexNormals(disp.positions, disp.indices);
   const sampled = sampleAtPoints(disp.positions, grid, L0, [
     { data: nodeSG, comps: 6 },
     { data: nodeUG, comps: 3 },
     ...nodeCases.flatMap((c) => [{ data: c.sL, comps: 6 }, { data: c.uL, comps: 3 }]),
-  ], { occ, normals: vertexNormals(disp.positions, disp.indices) });
+  ], { occ, normals: dispNormals });
   const dispCases: CaseFields[] = nodeCases.map((_, c) => ({ sL: sampled[2 + 2 * c], uL: sampled[3 + 2 * c] }));
   // Thin-wall heuristic: share of voxels with fewer than 2 solid voxels in some axis direction
   let thin = 0;
@@ -801,9 +819,84 @@ export function runAnalysis(inp: AnalysisInput, progress: ProgressFn = () => {},
     },
     reactions,
   };
+  if (inp.buckling) bucklingAnalysis();
+  if (inp.nonlinear && (inp.nonlinear.plastic || inp.nonlinear.geometric)) nonlinearAnalysis(inp.nonlinear);
+  opts.pool?.release();
   if (inp.refine) refineWeakPoint();
   const ev = evaluateScenario(data, { material, limits, caseIndex: 0, factor: 1 });
   progress('post', 1);
+
+  /** critical load factor and mode of every loaded case (see buckling.ts); self weight is not part of K_σ */
+  function bucklingAnalysis() {
+    const t1 = performance.now();
+    const loadedCases = uCases.filter(Boolean).length;
+    let done = 0;
+    const cases = uCases.map((uc) => {
+      if (!uc) return null;
+      progress('buckling', done++ / loadedCases);
+      const r = runBuckling({ levels, hex, E, elE: matInfo?.elE ?? null, elGeom, u: uc });
+      if (!r.mode || !Number.isFinite(r.factor)) return { factor: null, point: null, nodes: new Float32Array(0), display: new Float32Array(0) };
+      const nodes = Float32Array.from(r.mode);
+      let best = -1, bm = 0;
+      for (let n = 0; n < L0.nNodes; n++) {
+        const a = Math.hypot(nodes[n * 3], nodes[n * 3 + 1], nodes[n * 3 + 2]);
+        if (a > bm) { bm = a; best = n; }
+      }
+      const display = sampleAtPoints(disp.positions, grid, L0, [{ data: nodes, comps: 3 }], { occ, normals: dispNormals })[0];
+      const point: Vec3 | null = best >= 0 ? [coords[best * 3], coords[best * 3 + 1], coords[best * 3 + 2]] : null;
+      return { factor: r.factor, point, nodes, display };
+    });
+    data.buckling = { cases, seconds: (performance.now() - t1) / 1000 };
+    data.base.seconds = (performance.now() - t0) / 1000;
+  }
+
+  /** load stepping of one case up to failure (see nonlinear.ts) */
+  function nonlinearAnalysis(nl: NonlinearOptions) {
+    const ci = Math.min(Math.max(0, nl.caseIndex ?? 0), nCases - 1);
+    if (!loaded[ci]) return;
+    const t1 = performance.now();
+    const b = inp.printDir ?? null;
+    const nlMats: NLMaterial[] = mats.map((m, i) => ({
+      E: m.E, curve: flowCurve(m), strength: m.strength,
+      layer: b && (i === 0 || printable(m)) ? m.strength * (m.layer ?? DEFAULT_LAYER_FACTOR) : null,
+    }));
+    // linear load factors at first yield and at failure (characteristic strength, no reduction): step size and limit
+    const charMat = (k: 'yield' | 'strength'): Material => ({
+      ...material, reduction: 1, strength: k === 'yield' ? flowCurve(material).yield : material.strength,
+    });
+    const lin = (k: 'yield' | 'strength') =>
+      evaluateScenario(data, { material: charMat(k), limits, caseIndex: ci, factor: 1, printDir: b }).holdsFactor ?? Infinity;
+    const lamY = lin('yield'), lamS = lin('strength');
+    if (!(lamS > 0) || !Number.isFinite(lamS)) return;
+    const first = nl.plastic ? 0.7 * (Number.isFinite(lamY) && lamY > 0 ? lamY : lamS) : 0.5 * lamS;
+    const post = (sIn: Float64Array) => {
+      const sn = smoothNodal(L0, grid, occ, sIn, passes, matInfo?.nodeMat);
+      extrapolateToSurface(L0, grid, occ, sn);
+      return sn;
+    };
+    const r = runNonlinear({
+      levels, hex, nu: material.nu, mats: nlMats, elMat: matInfo?.elMat ?? null, elE: matInfo?.elE ?? null, elGeom,
+      nodeMat: matInfo?.nodeMat, E, fG, fL: fCases[ci], plastic: nl.plastic, geometric: nl.geometric, candidate,
+      printDir: b, firstFactor: Math.min(first, nl.upTo ?? Infinity), maxFactor: nl.upTo ?? (nl.plastic ? 25 : 10) * lamS, postNodal: post, tol: 5e-4,
+      progress: (f) => progress('nonlinear', Math.min(0.99, f / Math.max(lamS * (nl.plastic ? 3 : 1.5), 1e-12))),
+    });
+    const steps = r.steps.map((st) => {
+      const out = sampleAtPoints(disp.positions, grid, L0, [
+        { data: st.s, comps: 6 }, { data: st.u, comps: 3 }, { data: st.peeq, comps: 1 },
+      ], { occ, normals: dispNormals });
+      return { factor: st.factor, nodes: { s: st.s, u: st.u, peeq: st.peeq }, display: { s: out[0], u: out[1], peeq: out[2] } };
+    });
+    const fn = r.failNode;
+    data.nonlinear = {
+      caseIndex: ci, plastic: nl.plastic, geometric: nl.geometric,
+      failFactor: r.failFactor, failure: r.failure,
+      failPoint: fn >= 0 ? [coords[fn * 3], coords[fn * 3 + 1], coords[fn * 3 + 2]] : null,
+      linearFactor: lamS,
+      curve: r.curve, steps, iterations: r.iterations, cgIterations: r.cgIterations, seconds: (performance.now() - t1) / 1000,
+      flow: nlMats.map((m) => m.curve), material: { id: material.id, E: material.E, strength: material.strength },
+    };
+    data.base.seconds = (performance.now() - t0) / 1000;
+  }
 
   /** review D2.1: submodel around the weak point of the envelope; its inner box replaces the coarse nodes there */
   function refineWeakPoint() {
