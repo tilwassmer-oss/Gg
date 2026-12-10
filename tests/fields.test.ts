@@ -49,3 +49,25 @@ describe('deformation exaggeration (D3.3)', () => {
     expect(deformScale(100, 0.04, false, false)).toBe(0);
   });
 });
+
+describe('auto colour range (review D3.4)', () => {
+  it('ends at the reported maxima: excluded spots (point-load indentation) set neither stress nor displacement range', async () => {
+    const { runAnalysis } = await import('../src/core/analysis');
+    const { DEFAULT_MATERIALS } = await import('../src/core/materials');
+    const { boxMesh } = await import('../src/core/mesh');
+    const { evaluateScenario, factors } = await import('../src/core/whatif');
+    const { autoRange } = await import('../src/app/resultView');
+    const { facesWithNormal } = await import('./helpers');
+    const mat = DEFAULT_MATERIALS[0];
+    const b = boxMesh([0, 0, 0], [20, 20, 10]);
+    const d = runAnalysis({
+      mesh: b, material: mat, mode: 'fast', selfWeight: false, fixed: facesWithNormal(b, 2, -1),
+      loads: [{ triangles: facesWithNormal(b, 2, 1), kg: 1, dir: [0, 0, -1], center: [10, 10, 10], radius: 0 }],
+    }).data;
+    const ev = evaluateScenario(d, { material: mat, limits: DEFAULT_LIMITS });
+    const f = factors(d, { material: mat, caseIndex: 0 });
+    // same nodes, same arithmetic → equal up to rounding
+    expect(autoRange(d, 0, 'disp', f, ctx)[1]).toBeCloseTo(ev.maxDisplacement, 9);
+    expect(autoRange(d, 0, 'vm', f, ctx)[1]).toBeCloseTo(ev.maxStress, 9);
+  });
+});

@@ -163,18 +163,20 @@ export function displaySource(d: ResultData, ci: number): FieldSource {
   return { sG: d.display.sG, uG: d.display.uG, sL: d.display.cases[ci].sL, uL: d.display.cases[ci].uL };
 }
 
-/** Automatic colour range (min … max): over evaluated nodes for stresses, over all nodes for displacements. */
+/**
+ * Automatic colour range (min … max) over the evaluated nodes, so that it ends at the reported maxima (weak point,
+ * max displacement); excluded spots (clamp rims, point-load indentation) are shown grey or clipped.
+ */
 export function autoRange(d: ResultData, ci: number, field: Field, f: Factors, c: FieldContext): [number, number] {
   if (field === 'safety') return [0, 1];
   const fixed = FIXED_RANGE[field];
   if (fixed) return fixed;
   const src = nodeSource(d, ci);
-  const isDisp = field === 'disp' || field === 'ux' || field === 'uy' || field === 'uz';
   const s = new Float64Array(6), u = new Float64Array(3);
   let lo = Infinity, hi = -Infinity;
   const n = d.nodes.candidate.length;
   for (let i = 0; i < n; i++) {
-    if (!isDisp && !d.nodes.candidate[i]) continue;
+    if (!d.nodes.candidate[i]) continue;
     stressAt(src.sG, src.sL, i, f, s);
     dispAt(src.uG, src.uL, i, f, u);
     const v = fieldValue(field, s, u, c);

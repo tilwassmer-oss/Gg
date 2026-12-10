@@ -77,7 +77,7 @@ export interface AnalysisResult {
   massG: number;
   /** allowable stress = strength × reduction, MPa */
   allowable: number;
-  /** robust max von Mises under the applied loads (+ self weight), MPa */
+  /** max von Mises over the evaluated nodes (singular clamp rims / point-load spots excluded), applied loads (+ self weight), MPa */
   maxStress: number;
   safetyFactor: number;
   rating: Rating;
