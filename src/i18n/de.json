@@ -527,6 +527,6 @@
   "load.via.alu": "über Aluteil",
   "load.via.wood": "über Holzteil",
   "load.via.plastic": "über Kunststoffteil",
-  "load.viaHelp": "Wie die Kraft in die Fläche gelangt. „direkt“: gleichmäßig verteilter Druck (z. B. Flüssigkeit, weiches Polster). „über …teil“: Die Kraft wirkt über ein Gegenstück aus diesem Material, das nur drücken kann und über ein Gelenk belastet wird. Wo das Bauteil steif ist, nimmt es mehr Last auf; Stellen, die sich wegbiegen, heben ab. Das ist realistischer für Gewichte, Haken, Schrauben oder Deckel, kostet aber einige Sekunden mehr. Punktlasten werden immer über eine kleine Kontaktfläche (Hertz) verteilt, nie auf einen einzelnen Knoten.",
+  "load.viaHelp": "Wie die Kraft in die Fläche gelangt. „direkt“: gleichmäßig verteilter Druck (z. B. Flüssigkeit, weiches Polster). „über …teil“: Die Kraft wirkt über ein Gegenstück aus diesem Material, das nur drücken kann und über ein Gelenk belastet wird. Wo das Bauteil steif ist, nimmt es mehr Last auf; Stellen, die sich wegbiegen, heben ab. Das ist realistischer für Gewichte, Haken, Schrauben oder Deckel, braucht aber zusätzliche Rechenzeit (bei großen Flächen bis etwa eine Minute). Punktlasten werden immer über eine kleine Kontaktfläche (Hertz) verteilt, nie auf einen einzelnen Knoten.",
   "load.viaHelp.simple": "Drückt ein festes Teil (z. B. ein Gewicht oder Deckel) auf die Fläche, wähle dessen Material: Die Last verteilt sich dann realistisch statt gleichmäßig."
 }

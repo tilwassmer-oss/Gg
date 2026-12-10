@@ -633,7 +633,7 @@ export function runAnalysis(inp: AnalysisInput, progress: ProgressFn = () => {},
     ]);
     const ref: Vec3 = [0, 0, 0];
     gns.forEach((_, i) => { for (let d = 0; d < 3; d++) ref[d] += (area[i] * x[i][d]) / A; });
-    const out = stampForces(L0, hex.K, E, { nodes: gns.map((gn) => L0.gridToNode[gn]), area, x, k: gns.map(() => c), n: gns.map((gn) => normalize(normals.get(gn) ?? [0, 0, 1])), F, ref }, tol);
+    const out = stampForces(L0, hex.K, E, { nodes: gns.map((gn) => L0.gridToNode[gn]), area, x, k: gns.map(() => c), n: gns.map((gn) => normalize(normals.get(gn) ?? [0, 0, 1])), F, ref }, Math.max(tol, 1e-6));
     if (!out) return null;
     return new Map(gns.map((gn, i) => [gn, out[i]]));
   }

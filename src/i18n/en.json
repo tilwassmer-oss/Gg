@@ -527,6 +527,6 @@
   "load.via.alu": "through an aluminium part",
   "load.via.wood": "through a wooden part",
   "load.via.plastic": "through a plastic part",
-  "load.viaHelp": "How the force gets into the face. “directly”: uniformly distributed pressure (e.g. fluid, soft pad). “through … part”: the force acts through a counterpart of this material that can only push and is loaded through a joint. Where the part is stiff it takes more load; spots that bend away lift off. More realistic for weights, hooks, screws or lids, but takes a few seconds longer. Point loads are always spread over a small contact patch (Hertz), never on a single node.",
+  "load.viaHelp": "How the force gets into the face. “directly”: uniformly distributed pressure (e.g. fluid, soft pad). “through … part”: the force acts through a counterpart of this material that can only push and is loaded through a joint. Where the part is stiff it takes more load; spots that bend away lift off. More realistic for weights, hooks, screws or lids, but takes extra computing time (up to about a minute for large faces). Point loads are always spread over a small contact patch (Hertz), never on a single node.",
   "load.viaHelp.simple": "If a solid part (e.g. a weight or lid) presses on the face, choose its material: the load then spreads realistically instead of uniformly."
 }
