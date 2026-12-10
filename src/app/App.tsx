@@ -831,7 +831,7 @@ export function App() {
     const html = reportHtml({
       name: model.name, dims: info?.dims ?? [], material: matName(material), print: printText, load: desc.load,
       rating: ev.rating, title: desc.title, text: desc.text, breakAt: desc.breakAt, rec: desc.rec,
-      accuracy: accuracyNote(bandShown, ev, desc.times, advanced)?.text ?? null,
+      accuracy: ((n) => (n && n.kind !== 'running' ? n.text : null))(accuracyNote(bandShown, ev, desc.times, advanced)),
       warnings: result.warnings.filter((w) => w !== 'unmapped').map((w) => t(`warn.${w}` as Key)),
       values: resultValues(),
       mesh: t('result.details', { voxels: result.voxels.toLocaleString(), h: fmt(result.voxelSize, 2), time: fmt(result.seconds, 1) }),
