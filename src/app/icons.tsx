@@ -39,6 +39,7 @@ const P = {
   moon: 'M20 14.5A8 8 0 0 1 9.5 4a8 8 0 1 0 10.5 10.5Z',
   layers: 'M12 4 20 8l-8 4-8-4 8-4ZM4 12l8 4 8-4',
   chevron: 'M9 6l6 6-6 6',
+  range: 'M4 12h16M7 8v8M17 8v8',
 } as const;
 
 export type IconName = keyof typeof P;

@@ -24,7 +24,8 @@ import { Info } from './Info';
 import { regionCentroidNormal, SUPPORT_COLORS, supportGlyph } from './glyphs';
 import { Icon, StepIcon, type IconName } from './icons';
 import { decodeProject, download, encodeProject, isProjectFile, PROJECT_EXT, ProjectError, type ProjectData } from './project';
-import { initialView, ResultPanel, ViewBar, type Convergence, type ForceUnit, type ViewState } from './ResultScreen';
+import { initialView, ResultPanel, ViewBar, type BandView, type ForceUnit, type ViewState } from './ResultScreen';
+import { bandLevels, convergenceBand } from '../core/convergence';
 import {
   ADVANCED_FIELDS, autoRange, axisRange, BASIC_FIELDS, deformScale, displayExcluded, nodeLookup, probeValues, sectionView, surfaceView, type FieldContext, type Probe,
 } from './resultView';
@@ -116,6 +117,15 @@ interface StoredResult {
   target: number;
   /** print structure the result was computed with (null = solid) */
   print: PrintStructure | null;
+  /** input of the run, for the extra levels of the convergence band (absent after reopening a project) */
+  input?: AnalysisInput;
+}
+
+/** Extra levels of the automatic convergence band, computed in the background for one stored result. */
+interface BandRun {
+  key: StoredResult;
+  status: 'running' | 'done' | 'error';
+  levels: PublicResult[];
 }
 
 let nextId = 1;
@@ -271,7 +281,7 @@ export function App() {
   const viewerHost = useRef<HTMLDivElement>(null);
   const viewer = useRef<Viewer | null>(null);
   const worker = useRef<Worker | null>(null);
-  const convWorker = useRef<Worker | null>(null);
+  const bandWorker = useRef<Worker | null>(null);
   const fileInput = useRef<HTMLInputElement>(null);
 
   const [advanced, setAdvanced] = useState<boolean>(() => stored('printcheck.advanced', false));
@@ -313,7 +323,9 @@ export function App() {
   const [screen, setScreen] = useState<'edit' | 'result'>('edit');
   const [view, setView] = useState<ViewState>(() => initialView(stored('printcheck.advanced', false)));
   const [probes, setProbes] = useState<Probe[]>([]);
-  const [conv, setConv] = useState<Convergence | null>(null);
+  const [band, setBand] = useState<BandRun | null>(null);
+  // progress separately: re-evaluating the levels on every progress tick would block the page
+  const [bandFraction, setBandFraction] = useState(0);
   const [runError, setRunError] = useState<string | null>(null);
   /** rejected click (e.g. a pin on a face that is no hole), shown under the tools */
   const [showUnmapped, setShowUnmapped] = useState(false);
@@ -325,7 +337,8 @@ export function App() {
   const material = materials.find((m) => m.id === matId) ?? materials[0];
   // 3D printing only for plastics; walls & infill only for FDM plastics. The settings stay when switching material.
   const printAvailable = printable(material);
-  const layerVec = layerDirection(material, printed, printVec);
+  // memoised: a new array on every render would recompute the material comparison (and the band) each time
+  const layerVec = useMemo(() => layerDirection(material, printed, printVec), [material.category, printed, printVec]);
   const print = analysisPrint({ material, printed, fillEnabled, fill });
   const unitK = advanced ? unit : 'kg';
   const nAdvanced = advancedCount({ loads, supports });
@@ -339,11 +352,11 @@ export function App() {
   // Only load magnitudes changed (same ratio within each case): the result is rescaled instead of recomputed.
   const s = storedRes;
   const sameSetup = !!s && s.model === model && s.supports === supports && s.selfWeight === selfWeight && samePrint(s.print, print);
-  const scaled = useMemo(() => {
-    if (!s || !sameSetup || s.loads === loads) return null;
-    const lambda = loadScaling(scalableLoads(s.loads), scalableLoads(loads), s.res.data.base.cases.length);
-    return lambda ? { ...s.res, data: scaleResult(s.res.data, lambda) } : null;
-  }, [s, sameSetup, loads]);
+  const lambda = useMemo(
+    () => (!s || !sameSetup || s.loads === loads ? null : loadScaling(scalableLoads(s.loads), scalableLoads(loads), s.res.data.base.cases.length)),
+    [s, sameSetup, loads],
+  );
+  const scaled = useMemo(() => (s && lambda ? { ...s.res, data: scaleResult(s.res.data, lambda) } : null), [s, lambda]);
   const result = sameSetup ? (s!.loads === loads ? s!.res : scaled) : null;
   const showResult = screen === 'result' && !!result;
 
@@ -364,7 +377,6 @@ export function App() {
   useEffect(() => {
     if (!result && screen === 'result') setScreen('edit');
   }, [result, screen]);
-  useEffect(() => setConv(null), [result]);
   useEffect(() => {
     if (!advanced && (tool === 'circle')) setTool('face');
   }, [advanced]);
@@ -375,6 +387,50 @@ export function App() {
     [result, view.factor, view.caseSel, material, limits, printed, printVec, advanced],
   );
   const displayCase = ev ? (view.caseSel === 'envelope' ? ev.caseIndex : view.caseSel) : 0;
+  // convergence band: the extra levels evaluated for the same scenario (and the same load scaling) as the result
+  const bandView = useMemo((): BandView | null => {
+    if (!band || band.key !== storedRes || !result || !ev) return null;
+    const evs = band.levels.map((r) => evaluateScenario(lambda ? scaleResult(r.data, lambda) : r.data, scenario));
+    const levels = [
+      { voxels: result.voxels, h: result.voxelSize, ev, main: true },
+      ...band.levels.map((r, i) => ({ voxels: r.voxels, h: r.voxelSize, ev: evs[i], main: false })),
+    ].sort((a, b) => b.h - a.h);
+    const main = levels.findIndex((l) => l.main);
+    const done = band.status === 'done' && levels.length >= 3;
+    return {
+      status: band.status, fraction: 0, levels,
+      // utilisation 1/SF: proportional to the stress, also with the layer criterion
+      util: done ? convergenceBand(levels.map((l) => ({ h: l.h, value: 1 / l.ev.safetyFactor })), main) : null,
+      disp: done ? convergenceBand(levels.map((l) => ({ h: l.h, value: l.ev.maxDisplacement })), main) : null,
+    };
+  }, [band, storedRes, result, ev, lambda, material, limits, printed, printVec]);
+  const bandShown = useMemo(() => (bandView ? { ...bandView, fraction: bandFraction } : null), [bandView, bandFraction]);
+
+  // after every result: compute the extra levels in the background, one after the other
+  useEffect(() => {
+    bandWorker.current?.terminate();
+    bandWorker.current = null;
+    if (!storedRes) { setBand(null); return; }
+    const input = storedRes.input ?? buildInput();
+    if (!input) return;
+    const hs = bandLevels(storedRes.res.voxelSize, storedRes.res.voxels);
+    const levels: PublicResult[] = [];
+    const key = storedRes;
+    setBand({ key, status: 'running', levels: [] });
+    setBandFraction(0);
+    const next = (i: number) => {
+      if (i >= hs.length) { setBand({ key, status: 'done', levels: [...levels] }); setBandFraction(1); bandWorker.current = null; return; }
+      bandWorker.current = startWorker(
+        { ...input, voxelSize: hs[i] },
+        (stage, f) => setBandFraction((i + (stage === 'post' ? 1 : stage.startsWith('solve') ? 0.2 + 0.7 * f : 0.1)) / hs.length),
+        (res) => { levels.push(res); setBand({ key, status: 'running', levels: [...levels] }); next(i + 1); },
+        () => { bandWorker.current = null; setBand({ key, status: 'error', levels: [...levels] }); },
+      );
+    };
+    next(0);
+    return () => { bandWorker.current?.terminate(); bandWorker.current = null; };
+  }, [storedRes]);
+
   const fieldContext: FieldContext | null = ev
     ? { E: material.E, nu: material.nu, allowable: ev.allowable, layerAllowable: ev.layerAllowable, printDir: layerVec }
     : null;
@@ -819,7 +875,11 @@ export function App() {
       return;
     }
     setRunError(null);
-    const snapshot = { model, supports, loads, selfWeight, target, print: input.print ?? null };
+    const snapshot = { model, supports, loads, selfWeight, target, print: input.print ?? null, input };
+    // the background levels of the previous result would only slow the new run down
+    bandWorker.current?.terminate();
+    bandWorker.current = null;
+    setBand(null);
     setRunning({ stage: 'voxelize', fraction: 0 });
     worker.current = startWorker(
       input,
@@ -836,22 +896,6 @@ export function App() {
         setRunning(null);
         setRunError(msg);
       },
-    );
-  }
-
-  function runConvergence() {
-    if (!result) return;
-    const v = result.voxels;
-    const tgt = v < 250_000 ? Math.min(VOXEL_MAX, v * 2.5) : v * 0.4;
-    const input = buildInput(tgt);
-    if (!input) return;
-    convWorker.current?.terminate();
-    setConv({ status: 'running', fraction: 0 });
-    convWorker.current = startWorker(
-      input,
-      (stage, fraction) => setConv({ status: 'running', fraction: stage === 'post' ? 1 : stage.startsWith('solve') ? 0.2 + 0.7 * fraction : 0.1 }),
-      (res) => setConv({ status: 'done', fraction: 1, voxels: res.voxels, ev: evaluateScenario(res.data, scenario) }),
-      (message) => setConv({ status: 'error', fraction: 0, message }),
     );
   }
 
@@ -1323,8 +1367,7 @@ export function App() {
               onProbes={setProbes}
               fieldContext={fieldContext}
               displayCase={displayCase}
-              conv={conv}
-              onConvergence={runConvergence}
+              band={bandShown}
               onMaterial={setMatId}
               onBack={() => { setView({ ...view, probeMode: false }); setScreen('edit'); }}
               onSave={saveProject}

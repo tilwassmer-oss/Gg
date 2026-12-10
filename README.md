@@ -35,6 +35,13 @@ nicht verdeckt. Weiter:
   in Advanced). Halterungen und Lastpfeile sind auch im Ergebnis sichtbar (ein gemeinsamer Schalter).
   Nicht bewertete Stellen (Ränder fester Einspannungen, Punktlasten) sind **grau**.
 - **Schnittebene** X/Y/Z – solange ein Schnitt aktiv ist, wird das Teil unverformt gezeigt
+- **Genauigkeit (automatisches Konvergenzband)**: Nach jeder Rechnung werden im Hintergrund zwei weitere
+  Würfelgrößen gerechnet (Faktor √2; bis 50k Würfel eine gröbere und eine feinere, darüber zwei gröbere,
+  zusammen etwa die halbe Rechenzeit). Aus den drei Auslastungen folgen die beobachtete Konvergenzordnung p und
+  eine Richardson-Extrapolation. Angezeigt wird „Rechnung stabil“ (Netze innerhalb 5 % – darunter liegt die
+  Streuung durch das Würfelraster), ein Band (Essential nur der vorsichtige Wert: „eher das x-Fache“) oder
+  bei weiter wachsender Spitze (p ≤ 0,3) der Hinweis auf eine scharfe Innenecke. Die Bewertung selbst
+  bleibt die der Hauptrechnung. Code: `src/core/convergence.ts`.
 - Die Ampel und die Material-Chips tragen zusätzlich ein Symbol (✓ / ! / ✕).
 - Ändert man nach dem Rechnen nur Lastbeträge, wird das Ergebnis linear umgerechnet statt neu gerechnet.
 - **Messwerte** (max. Spannung, zulässige Spannung, …) erst auf Klick
@@ -103,13 +110,13 @@ aktiv“ zeigt sie an (*anzeigen* / *zurücksetzen*). Daneben: Lasteinheit **kg 
   Materialtabelle änderbar). Ändern ohne Neurechnung.
 
 **Auswertung (Advanced)**
-- Ansichten σ₁, σ₃, σx/σy/σz, Dehnung, ux/uy/uz, Schichtbeanspruchung; manuelle Farbskala und
-  „nur SF unter x“
+- Ansichten σ₁, σ₃, σx/σy/σz, Dehnung, ux/uy/uz, Schichtbeanspruchung; manuelle Farbskala
 - **Prüfpunkte**: Klick aufs Modell → von Mises, σ₁/σ₃, |u|, lokaler SF; CSV-Export
 - **Lagerkräfte** je Lagerung (Fx, Fy, Fz, Summe = Last + Eigengewicht)
 - **Steifigkeit** (N/mm bzw. N·m/°) aus der Nachgiebigkeit f·u
-- **Details**: Würfelzahl, -größe, Freiheitsgrade, Iterationen, Rechenzeit und **Konvergenz prüfen**
-  (Rechnung mit ≈ 2,5× Würfeln, Tabelle mit Abweichungen und Bewertung)
+- **Details**: Würfelzahl, -größe, Freiheitsgrade, Iterationen, Rechenzeit und die **Netzkonvergenz**
+  (Tabelle der drei Netze, beobachtete Ordnung p, extrapolierter SF, Bewertung); der SF in den Messwerten
+  trägt das Band, z. B. „1,72 (1,55–1,72)“
 
 > ⚠️ Abschätzung: Das Teil wird als massiv gerechnet – Wände & Infill nur mit der experimentellen
 > Option; dazu kommt der konservative Abminderungsfaktor in der Materialtabelle. Ohne Druckrichtung
@@ -221,7 +228,7 @@ Projektdatei-Round-Trip und Vollständigkeit der Übersetzungen (DE/EN).
   „Genau“ wächst die Spitze dort weiter (0,5 mm: 1,22×, 0,4 mm: 1,79× der analytischen Lösung).
 - Kerbspannungen an kleinen Bohrungen brauchen genug Würfel über den Radius: im Modus „Schnell“
   (Bohrung Ø10 ≈ 10 Würfel) liegt die Spitze bis 15 % zu niedrig, „Genau“ ≈ 6 %, feinste Stufe < 1 %. Im Zweifel
-  *Konvergenz prüfen*.
+  auf das Konvergenzband achten.
 - *Gleitend* ist beidseitig (kein Abheben) und reibungsfrei. Eine breite Auflagefläche verhindert
   dadurch auch das Kippen und wirkt teilweise wie eine Einspannung – für eine echte „gelenkige“
   Lagerung den Bolzen verwenden.

@@ -79,9 +79,12 @@ await page.screenshot({ path: `${out}/adv-layer.png` });
 
 // convergence
 await page.getByRole('tab', { name: 'Details' }).click();
-await page.getByRole('button', { name: 'Konvergenz prüfen' }).click();
-await page.locator('table.conv').waitFor({ timeout: 180000 });
-const conv = await page.locator('table.conv').innerText();
+// computed automatically in the background: three meshes, then a verdict below the table
+await page.locator('table.conv + p').waitFor({ timeout: 180000 });
+const convRows = await page.locator('table.conv tbody tr').count();
+const conv = (await page.locator('table.conv').innerText()) + ' ' + (await page.locator('table.conv + p').innerText());
+const accuracy = await page.locator('.verdict .accuracy').innerText();
+console.log('accuracy:', accuracy);
 console.log('convergence:', conv.replace(/\s+/g, ' '));
 await page.screenshot({ path: `${out}/adv-conv.png` });
 
@@ -128,7 +131,7 @@ const checks = {
   envelope: /Maßgebend: Lastfall/.test(verdict),
   supportSum: Math.abs(-fz - (50 + weightN)) < 0.5,
   probes: probeRows === 2,
-  convergence: /%/.test(conv),
+  convergence: convRows === 3 && /Netz|konverg|streuen/i.test(conv) && accuracy.length > 0,
   essential: tabsGone && /erweiterte Einstellung/.test(chip),
   slider: /100/.test(sliderLabel),
   circle: circle > 0,

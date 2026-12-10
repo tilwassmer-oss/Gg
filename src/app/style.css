@@ -458,3 +458,16 @@ button.secondary.top { display: flex; align-items: center; justify-content: cent
 .mat-radio { display: flex; align-items: center; gap: 6px; cursor: pointer; white-space: nowrap; }
 table.mat tr.sel td { background: var(--accent-soft, rgba(13, 148, 136, 0.08)); }
 .load-used { display: flex; align-items: center; gap: 6px; margin: 0 0 8px; font-weight: 600; color: var(--muted); font-size: 0.9rem; }
+
+/* ---- convergence band (D2.3) ---- */
+.accuracy { font-size: 0.85rem; margin: 6px 0; }
+.accuracy > svg, .accuracy > .spinner { display: inline-block; vertical-align: -2px; margin-right: 6px; }
+.accuracy.ok { color: var(--muted); }
+.accuracy.ok svg { color: #16a34a; }
+.accuracy .info-wrap { margin-left: 4px; }
+.spinner {
+  width: 12px; height: 12px; border-radius: 50%; border: 2px solid var(--line); border-top-color: var(--accent);
+  animation: spin 0.9s linear infinite; flex: none;
+}
+@keyframes spin { to { transform: rotate(360deg); } }
+@media (prefers-reduced-motion: reduce) { .spinner { animation: none; } }

@@ -6,6 +6,7 @@ import { G_N_PER_KG, printable } from '../core/materials';
 import type { Vec3 } from '../core/mesh';
 import { compareMaterials, factors, reactionsFor, type CaseSel, type Evaluation, type Stiffness } from '../core/whatif';
 import { fmt, help, t, type Key } from '../i18n';
+import type { Band } from '../core/convergence';
 import type { PublicResult } from '../worker/analysis.worker';
 import { Info } from './Info';
 import { matName } from './materialText';
@@ -37,13 +38,19 @@ export const initialView = (advanced = false): ViewState => ({
   factor: 1, caseSel: 0, field: advanced ? 'vm' : 'util', deformed: true, trueScale: false, showBC: true, section: null, scale: null, probeMode: false,
 });
 
-export interface Convergence {
+/** Automatic convergence band (review D2.3): the result and two extra voxel sizes, evaluated for the current scenario. */
+export interface BandView {
   status: 'running' | 'done' | 'error';
   fraction: number;
-  voxels?: number;
-  ev?: Evaluation;
-  message?: string;
+  /** coarse → fine, `main` is the shown result */
+  levels: { voxels: number; h: number; ev: Evaluation; main: boolean }[];
+  /** band of the utilisation 1/SF and of the max displacement, once all levels are done */
+  util: Band | null;
+  disp: Band | null;
 }
+
+/** The lower edge of the band must be this much below the result before it is shown (grid scatter). */
+const BAND_SHOW = 0.05;
 
 const fmtSf = (sf: number) => (Number.isFinite(sf) ? fmt(sf, 2) : '∞');
 /** Materials in the comparison: by default only the category of the current one (PLA vs. steel helps nobody). */
@@ -66,7 +73,6 @@ function fmtStiffness(k: Stiffness): string {
   if (k.kind === 'force') return `${fmt(k.NPerMm, k.NPerMm < 10 ? 2 : 0)} N/mm`;
   return `${fmt(k.NmPerDeg, k.NmPerDeg < 1 ? 3 : 2)} N·m/°`;
 }
-const pct = (a: number, b: number) => (b !== 0 && Number.isFinite(a) && Number.isFinite(b) ? `${a >= b ? '+' : ''}${fmt(((a - b) / b) * 100, 1)} %` : '–');
 
 /** relative deflection (max displacement / part diagonal) above which linear small-strain theory gets unreliable */
 const BIG_DEFORM = 0.03;
@@ -89,8 +95,7 @@ export function ResultPanel(props: {
   onProbes: (p: Probe[]) => void;
   fieldContext: FieldContext;
   displayCase: number;
-  conv: Convergence | null;
-  onConvergence: () => void;
+  band: BandView | null;
   onMaterial: (id: string) => void;
   onBack: () => void;
   /** highlight the surface the voxels do not represent */
@@ -140,6 +145,29 @@ export function ResultPanel(props: {
     const v = parts.join(' + ');
     return Math.abs(lam - 1) > 1e-9 && now ? t('result.loadScaled', { v, c: amount(1) }) : t('result.loadUsed', { v });
   };
+  // convergence band, in terms of the safety factor (SF = 1 / utilisation)
+  const ub = props.band?.util ?? null;
+  const u0 = 1 / ev.safetyFactor;
+  const sfLo = ub ? (ub.hi === Infinity ? 0 : 1 / ub.hi) : null;
+  const sfHi = ub ? (ub.lo > 0 ? 1 / ub.lo : Infinity) : null;
+  const bandWorse = !!ub && ub.kind !== 'diverging' && u0 > 0 && ub.hi > u0 * (1 + BAND_SHOW);
+  const timesLo = bandWorse ? (times * u0) / ub!.hi : null;
+  const accuracy = () => {
+    const b = props.band;
+    if (!b || b.status === 'error' || ev.failsUnderOwnWeight || !Number.isFinite(ev.safetyFactor)) return null;
+    if (b.status === 'running') return <p class="accuracy muted"><span class="spinner" />{t('band.running')}</p>;
+    if (!ub) return null;
+    const info = <Info text={help('band.help', !advanced)} />;
+    if (ub.kind === 'diverging') return <p class="accuracy warn"><Icon name="warn" size={14} />{help('band.singular', !advanced)}{info}</p>;
+    if (bandWorse) {
+      return (
+        <p class="accuracy"><Icon name="range" size={14} />
+          {advanced ? t('band.range', { lo: fmtSf(sfLo!), hi: fmtSf(sfHi!) }) : t('band.lower', { f: fmt(timesLo!, timesLo! < 10 ? 1 : 0) })}{info}
+        </p>
+      );
+    }
+    return <p class="accuracy ok"><Icon name="check" size={14} />{t('band.stable')}{info}</p>;
+  };
   const vkey = ev.failsUnderOwnWeight ? 'own' : ev.rating === 'red' ? (times < 1 ? 'breaks' : 'red') : ev.rating;
   const half = Math.abs(props.limits.green - 2) < 1e-9;
   const breakText = () => {
@@ -163,7 +191,9 @@ export function ResultPanel(props: {
             <tr><td>{t('layer.stress')}</td><td>{fmt(ev.maxLayerStress, 2)} / {fmt(ev.layerAllowable!, 1)} MPa</td></tr>
           )}
           <tr><td>{t('result.disp')}</td><td>{fmt(ev.maxDisplacement, 3)} mm</td></tr>
-          {advanced && <tr><td>{t('result.sf')} <Info text={help('result.sfHelp', !advanced, { green: fmt(props.limits.green, 1), yellow: fmt(props.limits.yellow, 1) })} /></td><td>{fmtSf(ev.safetyFactor)}</td></tr>}
+          {advanced && <tr><td>{t('result.sf')} <Info text={help('result.sfHelp', !advanced, { green: fmt(props.limits.green, 1), yellow: fmt(props.limits.yellow, 1) })} /></td><td>{fmtSf(ev.safetyFactor)}{ub && (
+            <span class="muted small"> {ub.kind === 'diverging' ? t('band.singularShort') : `(${fmtSf(sfLo!)}–${fmtSf(sfHi!)})`}</span>
+          )}</td></tr>}
           {advanced && <tr><td>{t('result.stiffness')} <Info text={t('result.stiffnessHelp')} /></td><td>{fmtStiffness(ev.stiffness)}</td></tr>}
           <tr><td>{t('result.mass')}</td><td>{fmt(ev.massG, 1)} g</td></tr>
         </tbody>
@@ -211,6 +241,7 @@ export function ResultPanel(props: {
             )}
           </div>
         )}
+        {accuracy()}
         {sel === 'envelope' && <p class="muted">{t('cases.governing', { n: cases[ev.caseIndex].name })}</p>}
         {ev.governing === 'layer' && <p class="warn">{t('layer.governs')}</p>}
         {res.warnings.map((w) => w === 'unmapped' ? (
@@ -289,15 +320,7 @@ export function ResultPanel(props: {
             </tbody>
           </table>
           <h3>{t('conv.title')} <Info text={t('conv.help')} /></h3>
-          {props.conv?.status === 'running' ? (
-            <div class="progress"><div class="bar"><div style={{ width: `${Math.round(props.conv.fraction * 100)}%` }} /></div></div>
-          ) : (
-            <button onClick={props.onConvergence}>{t('conv.run')}</button>
-          )}
-          {props.conv?.status === 'error' && <p class="error">{props.conv.message}</p>}
-          {props.conv?.status === 'done' && props.conv.ev && (
-            <ConvTable a={ev} b={props.conv.ev} va={res.voxels} vb={props.conv.voxels!} unit={unit} />
-          )}
+          {props.band && <ConvTable band={props.band} />}
         </section>
       )}
 
@@ -339,20 +362,35 @@ export function ResultPanel(props: {
   );
 }
 
-function ConvTable(p: { a: Evaluation; b: Evaluation; va: number; vb: number; unit: ForceUnit }) {
-  const ds = Math.abs((p.b.maxStress - p.a.maxStress) / (p.a.maxStress || 1));
-  const verdict = ds < 0.05 ? 'good' : ds < 0.15 ? 'ok' : 'bad';
+function ConvTable({ band }: { band: BandView }) {
+  const u = band.util;
+  const pct = (b: Band) => fmt(b.spread * 100, 0);
   return (
     <>
+      {band.status === 'running' && (
+        <div class="progress"><div class="bar"><div style={{ width: `${Math.round(band.fraction * 100)}%` }} /></div></div>
+      )}
+      {band.status === 'error' && <p class="muted">{t('conv.error')}</p>}
       <table class="compare conv">
-        <thead><tr><th /><th>{fmt(p.va / 1000, 0)}k</th><th>{fmt(p.vb / 1000, 0)}k</th><th>Δ</th></tr></thead>
+        <thead><tr><th>{t('conv.mesh')}</th><th>h</th><th>{t('result.maxStress')}</th><th>{t('result.sf')}</th><th>{t('result.disp')}</th></tr></thead>
         <tbody>
-          <tr><td>{t('result.maxStress')}</td><td>{fmt(p.a.maxStress, 2)}</td><td>{fmt(p.b.maxStress, 2)}</td><td>{pct(p.b.maxStress, p.a.maxStress)}</td></tr>
-          <tr><td>{t('result.disp')}</td><td>{fmt(p.a.maxDisplacement, 3)}</td><td>{fmt(p.b.maxDisplacement, 3)}</td><td>{pct(p.b.maxDisplacement, p.a.maxDisplacement)}</td></tr>
-          <tr><td>{t('result.sf')}</td><td>{fmtSf(p.a.safetyFactor)}</td><td>{fmtSf(p.b.safetyFactor)}</td><td>{pct(p.b.safetyFactor, p.a.safetyFactor)}</td></tr>
+          {band.levels.map((l) => (
+            <tr class={l.main ? 'current' : ''}>
+              <td>{fmt(l.voxels / 1000, l.voxels < 10_000 ? 1 : 0)}k</td><td>{fmt(l.h, 2)}</td>
+              <td>{fmt(l.ev.maxStress, 2)}</td><td>{fmtSf(l.ev.safetyFactor)}</td><td>{fmt(l.ev.maxDisplacement, 3)}</td>
+            </tr>
+          ))}
         </tbody>
       </table>
-      <p class={verdict === 'bad' ? 'warn' : 'muted'}>{t(`conv.${verdict}` as Key)}</p>
+      {u && (
+        <p class={u.kind === 'diverging' ? 'warn' : 'muted'}>
+          {u.kind === 'converged' && t('conv.converged', { pct: pct(u) })}
+          {u.kind === 'oscillating' && t('conv.oscillating', { pct: pct(u) })}
+          {u.kind === 'converging' && t('conv.converging', { p: fmt(u.order!, 1), sf: fmtSf(1 / u.extrapolated!) })}
+          {u.kind === 'diverging' && t('conv.diverging', { p: fmt(u.order!, 1) })}
+          {band.disp && band.disp.kind !== 'converged' && ` ${t('conv.disp', { pct: pct(band.disp) })}`}
+        </p>
+      )}
     </>
   );
 }
