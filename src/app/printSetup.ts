@@ -3,6 +3,8 @@
  * layer check, which is evaluated afterwards; walls & infill change the stiffness and need a new calculation.
  */
 import type { PrintStructure } from '../core/fill';
+import { isFdm, printable, type Material } from '../core/materials';
+import type { Vec3 } from '../core/mesh';
 
 export type PrintPreset = 'solid' | 'light' | 'standard' | 'strong';
 /** typical slicer settings: wall = perimeters × 0.4 mm line width */
@@ -23,15 +25,26 @@ export function presetOf(f: PrintStructure): PrintPreset | 'custom' {
 }
 
 export interface PrintState {
+  material: Pick<Material, 'category' | 'process'>;
   printed: boolean;
   /** "walls & infill" (experimental) switched on */
   fillEnabled: boolean;
   fill: PrintStructure;
 }
 
-/** The print structure handed to the analysis: only if walls & infill are switched on deliberately. */
+/**
+ * The print structure handed to the analysis: only for FDM plastics with walls & infill switched on deliberately.
+ * For other materials the settings are kept but not applied (switching back restores them).
+ */
 export function analysisPrint(s: PrintState): PrintStructure | null {
-  return s.printed && s.fillEnabled && s.fill.infill < 1 ? s.fill : null;
+  return printable(s.material) && s.printed && s.fillEnabled && isFdm(s.material) && s.fill.infill < 1 ? s.fill : null;
+}
+
+/** Print direction for the layer check (unit vector), null if not printed or not a plastic. */
+export function layerDirection(material: Pick<Material, 'category'>, printed: boolean, printVec: Vec3): Vec3 | null {
+  if (!printable(material) || !printed) return null;
+  const l = Math.hypot(printVec[0], printVec[1], printVec[2]) || 1;
+  return [printVec[0] / l, printVec[1] / l, printVec[2] / l];
 }
 
 /** Same print structure (null = solid): a stored result computed with `a` is valid for `b`. */

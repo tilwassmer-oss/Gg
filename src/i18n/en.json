@@ -1,7 +1,7 @@
 {
   "app.title": "BreakPoint",
   "lang.switch": "Deutsch",
-  "disclaimer": "Estimate only: the part is assumed solid, infill and walls are not considered. Without a print direction (set it in Advanced mode) it is treated as uniformly strong (isotropic), so layer adhesion is ignored. No substitute for a real test.",
+  "disclaimer": "An estimate only: the part is computed as solid – walls & infill only when the experimental option is switched on. Without a print direction (for plastics via “This model is 3D printed”) the material counts as equally strong in all directions (isotropic) and layer adhesion is not checked. Material values are typical values, no guarantee. No substitute for a real test.",
   "step.import": "Model",
   "step.material": "Material",
   "step.bc": "3. Supports & load",
@@ -27,8 +27,8 @@
   "material.nu": "Poisson's ratio ν",
   "material.density": "Density [g/cm³]",
   "material.strength": "Strength [MPa]",
-  "material.reduction": "Printed-part factor",
-  "material.reductionHelp": "Printed parts are weaker than bulk material. The strength is multiplied by this factor.",
+  "material.reduction": "Reduction",
+  "material.reductionHelp": "The strength is multiplied by this factor. Plastics: allowance for print quality and scatter (typically 0.5). Metals: 1, because the minimum yield strength Rp0.2 already is a safe characteristic value.",
   "limits.title": "Traffic-light limits (safety factor)",
   "limits.green": "Green from",
   "limits.yellow": "Yellow from",
@@ -326,5 +326,11 @@
   "print.fillEnable": "Include walls & infill",
   "print.experimental": "Experimental",
   "print.fillExperimental": "Experimental: infill is computed as a uniform substitute material. With little infill (below about 40 %) the strength can be overestimated considerably – above all under compression, because buckling of the infill struts is not modelled (test on PLA cubes: up to about 3×). Walls are represented more reliably than the infill. Use the results as a rough guide only. Without this option the part is computed as solid.",
-  "result.infillNote": "Computed with the experimental infill model – rough guide only."
+  "result.infillNote": "Computed with the experimental infill model – rough guide only.",
+  "material.group.fdm": "Plastics – FDM",
+  "material.group.resin": "Plastics – resin",
+  "material.group.metal": "Metals",
+  "material.category": "Category",
+  "material.strengthHelp": "Plastics: tensile strength of the bulk material. Metals: yield strength Rp0.2 (minimum value of the standard). All values are typical values from data sheets or standards, no guarantee.",
+  "compare.allCategories": "Show all categories"
 }

@@ -11,9 +11,12 @@ und wo es zuerst versagt. Läuft komplett im Browser – keine Installation, kei
    mitgerechnet, und ihre Berührflächen werden als Halterung bzw. Last vorgeschlagen. Danach ersetzt
    eine Objektliste (mit ✕) die Ablagefläche. Bei OBJ-Dateien gibt es das Häkchen *Oben ist Y*: viele
    Programme speichern OBJ mit Y nach oben, BreakPoint nimmt Z als oben („nach unten“ = −Z).
-2. **Material** wählen; optional „Dieses Modell wird 3D-gedruckt“ → Lage auf dem Druckbett
-   (wie in der Datei / auf der Seite X / Y / Fläche anklicken). Das Druckbett wird im 3D-Fenster
-   gezeigt, die Schichthaftung wird dann mitgeprüft.
+2. **Material** wählen (gruppiert: Kunststoffe – FDM, Kunststoffe – Resin, Metalle). Bei Kunststoffen
+   optional „Dieses Modell wird 3D-gedruckt“ → Lage auf dem Druckbett (wie in der Datei / auf der Seite
+   X / Y / Fläche anklicken). Das Druckbett wird im 3D-Fenster gezeigt, die Schichthaftung wird dann
+   mitgeprüft. Das Teil bleibt dabei massiv; Wände & Infill sind eine eigene, experimentelle Option
+   (nur FDM). Bei Metallen gibt es keinen 3D-Druck-Bereich; die Einstellungen bleiben für den Wechsel
+   zurück auf einen Kunststoff erhalten.
 3. **Halterung**: 📌 *Fest*, ↔ *Gleitend* oder ⚙ *Bolzen* in einer Bohrung (auch mit Fase/Senkung;
    ein Bolzen auf einer ebenen Fläche wird abgelehnt). Im 3D-Fenster zeigen Symbole die Art: schraffiertes
    Quadrat = fest, Platte mit Rollen = gleitend, gestrichelte Achse = Bolzen.
@@ -33,7 +36,8 @@ nicht verdeckt. Weiter:
 - Die Ampel und die Material-Chips tragen zusätzlich ein Symbol (✓ / ! / ✕).
 - Ändert man nach dem Rechnen nur Lastbeträge, wird das Ergebnis linear umgerechnet statt neu gerechnet.
 - **Messwerte** (max. Spannung, zulässige Spannung, …) erst auf Klick
-- **Materialvergleich**: zuerst nur das gewählte Material, weitere aufklappbar (Klick übernimmt)
+- **Materialvergleich**: zuerst nur das gewählte Material, weitere derselben Kategorie aufklappbar
+  (Klick übernimmt), auf Wunsch alle Kategorien
 - **Projekt speichern** als `.breakpoint` (ältere `.printcheck`-Dateien lassen sich weiter öffnen);
   außerdem „Bild speichern"
 
@@ -45,11 +49,34 @@ Systemeinstellung), einheitliche Strich-Piktogramme statt Emojis. Die Auslastung
 (0–100 %); die übrigen Skalen laufen von **dunkelblau** (am wenigsten belastet) bis **rot** (Maximum
 der bewerteten Stellen = Schwachstelle bzw. gemeldete max. Verformung).
 
-**3D-Druck-Füllung:** Bei „Dieses Modell wird 3D-gedruckt“ wählt man die Füllung – Essential als
-Voreinstellung (*Massiv*, *Leicht* 2 Wände/10 %, *Standard* 3 Wände/20 %, *Stabil* 4 Wände/40 %),
-Advanced mit Wanddicke in mm und Infill in %. Die Zellen innerhalb der Wanddicke (exakte
+**Wände & Infill (experimentell, nur FDM-Kunststoffe):** Standardmäßig wird jedes Teil massiv gerechnet.
+Erst das Häkchen „Wände & Infill berücksichtigen“ (Badge *Experimentell*) bezieht die Füllung ein –
+Essential als Voreinstellung (*Massiv*, *Leicht* 2 Wände/10 %, *Standard* 3 Wände/20 %, *Stabil* 4
+Wände/40 %), Advanced mit Wanddicke in mm und Infill in %. Die Zellen innerhalb der Wanddicke (exakte
 Abstandstransformation zur Oberfläche) zählen voll, das Infill mit Dichte ρ zählt mit 0,5·ρ Steifigkeit und
-ρ Masse. Masse und Eigengewicht berücksichtigen die Füllung.
+ρ Masse. Masse und Eigengewicht berücksichtigen die Füllung. **Achtung:** Ein Druckversuch an
+30-mm-PLA-Würfeln zeigt, dass das Modell die Festigkeit bei 10–30 % Infill bis etwa 3-fach überschätzt
+(das Knicken der Infill-Stege fehlt). Bis zur Kalibrierung nur als grobe Orientierung verwenden; ein so
+gerechnetes Ergebnis trägt den Hinweis „Mit experimentellem Infill-Modell gerechnet“. Eine Änderung der
+Füllung macht das Ergebnis ungültig (Neu berechnen), die Druckrichtung dagegen nicht.
+
+### Materialien
+
+Typische Werte aus Datenblatt bzw. Norm, keine Garantie; alle in der Materialtabelle änderbar
+(gruppiert, Kategorie fest). `strength` bedeutet bei **Kunststoffen** die Zugfestigkeit des
+Vollmaterials, bei **Metallen** die Streckgrenze Rp0,2 (Mindestwert). Zulässig ist
+Festigkeit × Abminderung: Kunststoffe 0,5 (Druckqualität, Streuung), Metalle 1 (die Mindest-Streckgrenze
+ist schon ein sicherer Kennwert). Den Schichtfaktor gibt es nur bei Kunststoffen.
+
+| Kategorie | Materialien |
+|---|---|
+| Kunststoffe – FDM | PLA, PETG, ABS, ASA, PC, PA12 (Nylon), PA-CF, PLA-CF, PP |
+| Kunststoffe – Resin | Standard-Resin (SLA/DLP), Tough-Resin (Druckrichtung ja, kein Infill) |
+| Metalle | Baustahl S235/S355, Edelstahl 1.4301, Aluminium EN AW-6061-T6/6082-T6, Messing CuZn39Pb3, Titan Ti-6Al-4V (kein 3D-Druck) |
+
+Bewusst nicht enthalten: TPU (stark nichtlinear) und Holz (stark anisotrop) – eine linear-isotrope
+Rechnung wäre irreführend. Gespeicherte Materiallisten älterer Versionen werden beim Laden ergänzt
+(eigene Werte bleiben, neue Materialien werden angehängt).
 
 ### Essential / Advanced
 
@@ -81,9 +108,9 @@ aktiv“ zeigt sie an (*anzeigen* / *zurücksetzen*). Daneben: Lasteinheit **kg 
 - **Details**: Würfelzahl, -größe, Freiheitsgrade, Iterationen, Rechenzeit und **Konvergenz prüfen**
   (Rechnung mit ≈ 2,5× Würfeln, Tabelle mit Abweichungen und Bewertung)
 
-> ⚠️ Abschätzung: Das Teil wird als massiv angenommen; Infill und Wände werden nicht berücksichtigt –
-> dafür gibt es den konservativen Abminderungsfaktor in der Materialtabelle. Ohne Druckrichtung
-> (Essential) wird isotrop gerechnet.
+> ⚠️ Abschätzung: Das Teil wird als massiv gerechnet – Wände & Infill nur mit der experimentellen
+> Option; dazu kommt der konservative Abminderungsfaktor in der Materialtabelle. Ohne Druckrichtung
+> wird isotrop gerechnet. Materialwerte sind typische Anhaltswerte.
 
 ## Entwicklung
 
@@ -197,8 +224,11 @@ Projektdatei-Round-Trip und Vollständigkeit der Übersetzungen (DE/EN).
   Lagerung den Bolzen verwenden.
 - Materialvergleich und Was-wäre-wenn vernachlässigen Unterschiede in der Querkontraktionszahl ν.
 - Schichthaftung: einfaches Festigkeitskriterium mit Pauschalfaktor; die Steifigkeit bleibt isotrop.
-- Infill ist „verschmiert“ (homogenes Ersatzmaterial, Faktor 0,5·ρ für typische Gitter/Gyroid-Muster);
-  Spannungen einzelner Infill-Stege werden nicht aufgelöst, Deckschichten oben/unten zählen wie Wände.
+- Infill (experimentell) ist „verschmiert“ (homogenes Ersatzmaterial, Faktor 0,5·ρ für typische
+  Gitter/Gyroid-Muster); Spannungen und Knicken einzelner Infill-Stege werden nicht aufgelöst – bei wenig
+  Infill wird die Festigkeit deutlich überschätzt. Deckschichten oben/unten zählen wie Wände.
+- Metalle: linear-elastisch bis zur Streckgrenze; Plastizität, Kerbwirkung bei Dauerlast und Schweißnähte
+  werden nicht betrachtet.
 - Linear-elastisch, kleine Verformungen: Biegt sich das Teil um mehr als 3 % seiner Größe, erscheint
   eine Warnung, weil die echten Werte dann abweichen können.
 - Laufzeit (Desktop): Schnell ≈ 5 s, Genau ≈ 30–60 s.

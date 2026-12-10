@@ -2,7 +2,7 @@
 import { useMemo, useState } from 'preact/hooks';
 import type { Limits } from '../core/evaluate';
 import type { Material } from '../core/materials';
-import { G_N_PER_KG } from '../core/materials';
+import { G_N_PER_KG, printable } from '../core/materials';
 import type { Vec3 } from '../core/mesh';
 import { compareMaterials, factors, reactionsFor, type CaseSel, type Evaluation, type Stiffness } from '../core/whatif';
 import { fmt, t, type Key } from '../i18n';
@@ -44,6 +44,11 @@ export interface Convergence {
 }
 
 const fmtSf = (sf: number) => (Number.isFinite(sf) ? fmt(sf, 2) : '∞');
+/** Materials in the comparison: by default only the category of the current one (PLA vs. steel helps nobody). */
+export function comparedMaterials(list: Material[], current: Material, all: boolean): Material[] {
+  return all ? list : list.filter((m) => m.category === current.category);
+}
+
 /** Symbol per traffic-light colour, so the rating does not rely on colour alone (review D5.3). */
 export const RATING_ICON = { green: 'check', yellow: 'warn', red: 'close' } as const;
 
@@ -105,8 +110,12 @@ export function ResultPanel(props: {
   const [tab, setTab] = useState<'values' | 'probes' | 'reactions' | 'details' | null>(null);
   const [showValues, setShowValues] = useState(false);
   const [showAllMat, setShowAllMat] = useState(false);
+  const [allCategories, setAllCategories] = useState(false);
   const scen = { limits: props.limits, caseIndex: sel, factor: view.factor, printDir: props.printVec };
-  const rows = useMemo(() => compareMaterials(d, props.materials, scen), [res, props.materials, view.factor, sel, props.limits, props.printVec]);
+  const shown = comparedMaterials(props.materials, props.material, allCategories);
+  // the print direction (layer check) only applies to plastics
+  const rows = useMemo(() => shown.map((m) => compareMaterials(d, [m], { ...scen, printDir: printable(m) ? props.printVec : null })[0]),
+    [res, shown.map((m) => m.id).join(), props.materials, view.factor, sel, props.limits, props.printVec]);
   const hf = ev.holdsFactor;
   const maxF = Math.max(2, hf !== null && Number.isFinite(hf) ? 2 * hf : 0);
   const setFactor = (f: number) => props.onView({ ...view, factor: Math.max(0, f) });
@@ -295,6 +304,10 @@ export function ResultPanel(props: {
         <button class={`disclose ${showAllMat ? 'open' : ''}`} aria-expanded={showAllMat} onClick={() => setShowAllMat(!showAllMat)}>
           {showAllMat ? t('compare.less') : t('compare.more', { n: rows.length - 1 })}
         </button>
+        {showAllMat && props.materials.some((m) => m.category !== props.material.category) && (
+          <label class="check small"><input type="checkbox" checked={allCategories}
+            onChange={(e) => setAllCategories((e.target as HTMLInputElement).checked)} />{t('compare.allCategories')}</label>
+        )}
       </section>
 
       <section class="actions">

@@ -7,17 +7,18 @@ import { DEFAULT_MATERIALS } from '../src/core/materials';
 import { boxMesh } from '../src/core/mesh';
 
 const std = PRINT_PRESETS.standard;
+const pla = DEFAULT_MATERIALS[0];
 
 describe('analysis input', () => {
   it('3D print alone keeps the part solid', () => {
-    expect(analysisPrint({ printed: true, fillEnabled: false, fill: std })).toBeNull();
+    expect(analysisPrint({ material: pla, printed: true, fillEnabled: false, fill: std })).toBeNull();
   });
   it('walls & infill switched on: the fill is passed', () => {
-    expect(analysisPrint({ printed: true, fillEnabled: true, fill: std })).toEqual(std);
+    expect(analysisPrint({ material: pla, printed: true, fillEnabled: true, fill: std })).toEqual(std);
   });
   it('solid preset or no 3D print: nothing passed', () => {
-    expect(analysisPrint({ printed: true, fillEnabled: true, fill: PRINT_PRESETS.solid })).toBeNull();
-    expect(analysisPrint({ printed: false, fillEnabled: true, fill: std })).toBeNull();
+    expect(analysisPrint({ material: pla, printed: true, fillEnabled: true, fill: PRINT_PRESETS.solid })).toBeNull();
+    expect(analysisPrint({ material: pla, printed: false, fillEnabled: true, fill: std })).toBeNull();
   });
   it('default fill is the standard preset (start value = fallback when loading)', () => {
     expect(DEFAULT_FILL).toEqual(std);
@@ -25,17 +26,17 @@ describe('analysis input', () => {
 });
 
 describe('result validity', () => {
-  const stored = analysisPrint({ printed: true, fillEnabled: true, fill: std });
+  const stored = analysisPrint({ material: pla, printed: true, fillEnabled: true, fill: std });
   it('changing the fill while the option is on invalidates the result', () => {
-    expect(samePrint(stored, analysisPrint({ printed: true, fillEnabled: true, fill: { wall: 1.2, infill: 0.3 } }))).toBe(false);
-    expect(samePrint(stored, analysisPrint({ printed: true, fillEnabled: false, fill: std }))).toBe(false);
+    expect(samePrint(stored, analysisPrint({ material: pla, printed: true, fillEnabled: true, fill: { wall: 1.2, infill: 0.3 } }))).toBe(false);
+    expect(samePrint(stored, analysisPrint({ material: pla, printed: true, fillEnabled: false, fill: std }))).toBe(false);
   });
   it('the print direction does not (it only enters the evaluation), nor does the fill while the option is off', () => {
     // printVec is not part of the analysis input at all
-    expect(samePrint(stored, analysisPrint({ printed: true, fillEnabled: true, fill: { ...std } }))).toBe(true);
-    const solid = analysisPrint({ printed: true, fillEnabled: false, fill: std });
-    expect(samePrint(solid, analysisPrint({ printed: true, fillEnabled: false, fill: PRINT_PRESETS.light }))).toBe(true);
-    expect(samePrint(solid, analysisPrint({ printed: false, fillEnabled: false, fill: std }))).toBe(true);
+    expect(samePrint(stored, analysisPrint({ material: pla, printed: true, fillEnabled: true, fill: { ...std } }))).toBe(true);
+    const solid = analysisPrint({ material: pla, printed: true, fillEnabled: false, fill: std });
+    expect(samePrint(solid, analysisPrint({ material: pla, printed: true, fillEnabled: false, fill: PRINT_PRESETS.light }))).toBe(true);
+    expect(samePrint(solid, analysisPrint({ material: pla, printed: false, fillEnabled: false, fill: std }))).toBe(true);
   });
 });
 

@@ -431,3 +431,4 @@ button.secondary.top { display: flex; align-items: center; justify-content: cent
   background: var(--badge-bg); border: 1px solid var(--badge-line); color: var(--badge-text); font-weight: 600; }
 .exp-note .exp-badge { margin-left: 0; background: transparent; }
 .fill-toggle { margin-top: 8px; }
+.mat tr.mat-group th { text-align: left; padding-top: 10px; font-size: 12px; text-transform: uppercase; letter-spacing: 0.04em; color: var(--muted, #6b7280); }

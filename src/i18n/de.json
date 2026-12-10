@@ -1,7 +1,7 @@
 {
   "app.title": "BreakPoint",
   "lang.switch": "English",
-  "disclaimer": "Nur eine Abschätzung: Das Teil wird als massiv angenommen, Infill und Wände werden nicht berücksichtigt. Ohne Druckrichtung (einstellbar im Advanced-Modus) wird es als gleichmäßig fest (isotrop) gerechnet – die Schichthaftung bleibt dann unberücksichtigt. Kein Ersatz für einen echten Test.",
+  "disclaimer": "Nur eine Abschätzung: Das Teil wird als massiv gerechnet – Wände & Infill nur, wenn die experimentelle Option eingeschaltet ist. Ohne Druckrichtung (bei Kunststoffen über „Dieses Modell wird 3D-gedruckt“) gilt das Material als gleichmäßig fest (isotrop), die Schichthaftung bleibt dann unberücksichtigt. Materialwerte sind typische Anhaltswerte, keine Garantie. Kein Ersatz für einen echten Test.",
   "step.import": "Modell",
   "step.material": "Material",
   "step.bc": "3. Lagerung & Last",
@@ -27,8 +27,8 @@
   "material.nu": "Querkontraktion ν",
   "material.density": "Dichte [g/cm³]",
   "material.strength": "Festigkeit [MPa]",
-  "material.reduction": "Abminderung Druckteil",
-  "material.reductionHelp": "Druckteile sind schwächer als das Vollmaterial. Die Festigkeit wird mit diesem Faktor multipliziert.",
+  "material.reduction": "Abminderung",
+  "material.reductionHelp": "Die Festigkeit wird mit diesem Faktor multipliziert. Kunststoffe: Ausgleich für Druckqualität und Streuung (typisch 0,5). Metalle: 1, weil die Mindest-Streckgrenze Rp0,2 schon ein sicherer Kennwert ist.",
   "limits.title": "Ampel-Grenzen (Sicherheitsfaktor)",
   "limits.green": "Grün ab",
   "limits.yellow": "Gelb ab",
@@ -326,5 +326,11 @@
   "print.fillEnable": "Wände & Infill berücksichtigen",
   "print.experimental": "Experimentell",
   "print.fillExperimental": "Experimentell: Infill wird als gleichmäßiges Ersatzmaterial gerechnet. Bei wenig Infill (unter ca. 40 %) kann die Festigkeit deutlich überschätzt werden – vor allem unter Druck, weil das Knicken der Infill-Stege fehlt (Versuch an PLA-Würfeln: bis etwa 3-fach). Wände werden zuverlässiger abgebildet als das Infill. Ergebnisse nur als grobe Orientierung verwenden. Ohne diese Option wird das Teil als massiv gerechnet.",
-  "result.infillNote": "Mit experimentellem Infill-Modell gerechnet – nur grobe Orientierung."
+  "result.infillNote": "Mit experimentellem Infill-Modell gerechnet – nur grobe Orientierung.",
+  "material.group.fdm": "Kunststoffe – FDM",
+  "material.group.resin": "Kunststoffe – Resin",
+  "material.group.metal": "Metalle",
+  "material.category": "Kategorie",
+  "material.strengthHelp": "Kunststoffe: Zugfestigkeit des Vollmaterials. Metalle: Streckgrenze Rp0,2 (Mindestwert der Norm). Alle Werte sind typische Anhaltswerte aus Datenblatt bzw. Norm, keine Garantie.",
+  "compare.allCategories": "Alle Kategorien zeigen"
 }

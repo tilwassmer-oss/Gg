@@ -119,6 +119,14 @@ const expBadge = await page.locator('.print-box .exp-badge', { hasText: 'Experim
 await page.getByLabel(/Wände & Infill/).check();
 const fillShown = (await page.locator('.fill-row').count()) === 1;
 await page.getByLabel(/Wände & Infill/).uncheck();
+// metals: no 3D printing – the print area disappears and comes back with a plastic
+const matSelect = page.locator('section select').first();
+await matSelect.selectOption({ label: 'Baustahl S235' });
+await page.waitForTimeout(200);
+const steelNoPrint = (await page.locator('.print-toggle').count()) === 0 && (await page.locator('.print-box').count()) === 0;
+await matSelect.selectOption({ label: 'PLA' });
+await page.waitForTimeout(200);
+const plaPrintBack = (await page.locator('.print-box').count()) === 1;
 await page.screenshot({ path: `${out}/point-print.png` });
 await page.getByRole('button', { name: 'Berechnen' }).click();
 await page.locator('.result-panel').waitFor({ timeout: 120000 });
@@ -154,7 +162,7 @@ const checks = {
   absSelected: /ABS/.test(current),
   reopened: noResultBefore && /Hält|Reserve|Bricht/.test(reopened),
   english: en === 'Edit',
-  fillHidden, expBadge, fillShown, solidResult,
+  fillHidden, expBadge, fillShown, solidResult, steelNoPrint, plaPrintBack,
 };
 console.log(checks);
 if (Object.values(checks).some((v) => !v)) process.exit(1);

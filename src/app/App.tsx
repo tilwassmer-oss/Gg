@@ -6,7 +6,7 @@ import { contactTriangles } from '../core/contact';
 import type { Limits } from '../core/evaluate';
 import type { PrintStructure } from '../core/fill';
 import { torqueAxis, type LoadInput, type LoadKind } from '../core/loads';
-import { DEFAULT_LAYER_FACTOR, DEFAULT_MATERIALS, G_N_PER_KG, type Material } from '../core/materials';
+import { DEFAULT_LAYER_FACTOR, DEFAULT_MATERIALS, G_N_PER_KG, isFdm, printable, withCategory, type Material } from '../core/materials';
 import {
   checkMesh, floodSelect, floodSelectHole, fromSoup, meshBBox, meshVolume, mergeMeshes, refineMesh, scaleHint, scaleMesh,
   subMesh, triangleAdjacency, triangleComponents, triangleNormal, type TriMesh, type Vec3,
@@ -18,7 +18,7 @@ import { Viewer, type ArrowSpec, type Marking } from '../viewer/viewer';
 import type { PublicResult, WorkerOut } from '../worker/analysis.worker';
 import { exampleBracket } from './examples';
 import { importFile } from './importers';
-import { analysisPrint, DEFAULT_FILL, legacyFillEnabled, presetOf, PRINT_PRESETS, samePrint, type PrintPreset } from './printSetup';
+import { analysisPrint, DEFAULT_FILL, layerDirection, legacyFillEnabled, presetOf, PRINT_PRESETS, samePrint, type PrintPreset } from './printSetup';
 import { Info } from './Info';
 import { regionCentroidNormal, SUPPORT_COLORS, supportGlyph } from './glyphs';
 import { Icon, StepIcon, type IconName } from './icons';
@@ -96,6 +96,16 @@ interface Model {
 }
 
 /** A result together with the inputs it was computed for (identity-compared to detect edits). */
+/** Material list grouped for the selection: FDM plastics, resin plastics, metals (empty groups left out). */
+function materialGroups(list: Material[]): { label: Key; items: Material[] }[] {
+  const groups: { label: Key; items: Material[] }[] = [
+    { label: 'material.group.fdm', items: list.filter((m) => isFdm(m)) },
+    { label: 'material.group.resin', items: list.filter((m) => m.category === 'plastic' && !isFdm(m)) },
+    { label: 'material.group.metal', items: list.filter((m) => m.category === 'metal') },
+  ];
+  return groups.filter((g) => g.items.length > 0);
+}
+
 interface StoredResult {
   res: PublicResult;
   model: Model;
@@ -312,8 +322,10 @@ export function App() {
   const [grid, setGrid] = useState(0);
 
   const material = materials.find((m) => m.id === matId) ?? materials[0];
-  const layerVec = printed ? norm(printVec) : null;
-  const print = analysisPrint({ printed, fillEnabled, fill });
+  // 3D printing only for plastics; walls & infill only for FDM plastics. The settings stay when switching material.
+  const printAvailable = printable(material);
+  const layerVec = layerDirection(material, printed, printVec);
+  const print = analysisPrint({ material, printed, fillEnabled, fill });
   const unitK = advanced ? unit : 'kg';
   const nAdvanced = advancedCount({ loads, supports });
   const target = advanced ? voxelTarget : MODE_TARGET[mode];
@@ -418,9 +430,10 @@ export function App() {
   useEffect(() => {
     const v = viewer.current;
     if (!v || assigning) return;
-    v.setPrintBed(printed && model && !showResult ? norm(printVec) : null, accent);
-    if (!(printed && model && !showResult)) v.showFloor(true);
-  }, [printed, printVec, model, showResult, assigning, accent]);
+    const bed = printed && printAvailable && model && !showResult;
+    v.setPrintBed(bed ? norm(printVec) : null, accent);
+    if (!bed) v.showFloor(true);
+  }, [printed, printAvailable, printVec, model, showResult, assigning, accent]);
 
   // push markings to the viewer
   useEffect(() => {
@@ -635,7 +648,8 @@ export function App() {
       vec: l.vec ?? [0, 0, -1], point: l.point ?? null, torqueNm: l.torqueNm ?? 1, case: l.case ?? 0,
       seed: typeof l.seed === 'number' && l.seed >= 0 && l.seed < nTri ? l.seed : undefined,
     }));
-    if (p.material && !materials.some((x) => x.id === p.material.id) && validMaterial(p.material)) setMaterials([...materials, p.material]);
+    const pm = p.material && validMaterial(p.material) ? withCategory(p.material) : null;
+    if (pm && !materials.some((x) => x.id === pm.id)) setMaterials([...materials, pm]);
     if (p.material) setMatId(p.material.id);
     const st = p.settings ?? {};
     const envList: Body[] = (p.env ?? []).map((e) => ({ id: nextId++, name: e.name, mesh: e.mesh, role: 'env' }));
@@ -663,7 +677,8 @@ export function App() {
     if (res) {
       const tgt = st.mode === 'custom' || st.advanced ? (st.voxelTarget ?? VOXEL_DEFAULT) : MODE_TARGET[p.mode];
       if (st.advanced !== undefined) setAdvanced(st.advanced);
-      const savedPrint = analysisPrint({ printed: !!pv && st.printed !== false, fillEnabled: fe, fill: st.fill ?? DEFAULT_FILL });
+      const savedMat = pm ?? materials.find((x) => x.id === p.material?.id) ?? material;
+      const savedPrint = analysisPrint({ material: savedMat, printed: !!pv && st.printed !== false, fillEnabled: fe, fill: st.fill ?? DEFAULT_FILL });
       setStored({ res, model: m, supports: sups, loads: lds, selfWeight: p.selfWeight, target: tgt, print: savedPrint });
       resetResultView(res);
       setScreen('result');
@@ -1071,14 +1086,16 @@ export function App() {
         <h2><StepIcon name="material" n={2} />{t('step.material')}</h2>
         <div class="row">
           <select value={matId} onChange={(e) => setMatId((e.target as HTMLSelectElement).value)}>
-            {materials.map((m) => <option value={m.id}>{m.name}</option>)}
+            {materialGroups(materials).map((g) => (
+              <optgroup label={t(g.label)}>{g.items.map((m) => <option value={m.id}>{m.name}</option>)}</optgroup>
+            ))}
           </select>
           <button class="small" onClick={() => setShowTable(true)}>{t('material.edit')}</button>
         </div>
-        <button class={`print-toggle ${printed ? 'on' : ''}`} aria-pressed={printed} onClick={() => setPrinted(!printed)}>
+        {printAvailable && <button class={`print-toggle ${printed ? 'on' : ''}`} aria-pressed={printed} onClick={() => setPrinted(!printed)}>
           <span class="box">{printed && <Icon name="check" size={13} />}</span><Icon name="printer" size={18} />{t('print.toggle')}
-        </button>
-        {printed && (
+        </button>}
+        {printAvailable && printed && (
           <div class="print-box">
             <p class="muted">{t('print.how')}</p>
             <div class="orient">
@@ -1095,7 +1112,7 @@ export function App() {
               </button>
             </div>
             <p class="muted small">{tool === 'bed' ? t('print.pickHint') : t('print.bedHint')}</p>
-            <label class="check fill-toggle">
+            {isFdm(material) && <label class="check fill-toggle">
               <input type="checkbox" checked={fillEnabled} onChange={(e) => {
                 const on = (e.target as HTMLInputElement).checked;
                 if (on && presetOf(fill) === 'solid') setFill(PRINT_PRESETS.standard);
@@ -1104,8 +1121,8 @@ export function App() {
               {t('print.fillEnable')}
               <span class="exp-badge">{t('print.experimental')}</span>
               <Info text={t('print.fillExperimental')} align="right" />
-            </label>
-            {fillEnabled && <div class="row fill-row">
+            </label>}
+            {isFdm(material) && fillEnabled && <div class="row fill-row">
               <label>{t('print.fill')}</label>
               {advanced ? (
                 <>
@@ -1397,21 +1414,26 @@ function MaterialTable(props: {
           <thead>
             <tr><th>{t('material.name')}</th>{fields.map((f) => <th>{t(f.label)}</th>)}</tr>
           </thead>
-          <tbody>
-            {props.materials.map((m) => (
-              <tr>
-                <td>{m.name}</td>
-                {fields.map((f) => (
-                  <td>
-                    <input type="number" step={f.step} value={(m[f.key] as number | undefined) ?? DEFAULT_LAYER_FACTOR}
-                      onChange={(e) => update(m.id, f.key, +(e.target as HTMLInputElement).value)} />
-                  </td>
-                ))}
-              </tr>
-            ))}
-          </tbody>
+          {materialGroups(props.materials).map((g) => (
+            <tbody>
+              <tr class="mat-group"><th colSpan={fields.length + 1}>{t(g.label)}</th></tr>
+              {g.items.map((m) => (
+                <tr>
+                  <td>{m.name}</td>
+                  {fields.map((f) => (
+                    <td>
+                      {f.key === 'layer' && m.category !== 'plastic' ? <span class="muted">–</span> : (
+                        <input type="number" step={f.step} value={(m[f.key] as number | undefined) ?? DEFAULT_LAYER_FACTOR}
+                          onChange={(e) => update(m.id, f.key, +(e.target as HTMLInputElement).value)} />
+                      )}
+                    </td>
+                  ))}
+                </tr>
+              ))}
+            </tbody>
+          ))}
         </table>
-        <p class="help">{t('material.reduction')} <Info text={t('material.reductionHelp')} /></p>
+        <p class="help">{t('material.strength')} <Info text={t('material.strengthHelp')} /> · {t('material.reduction')} <Info text={t('material.reductionHelp')} /></p>
         {props.advanced && (
           <>
             <h3>{t('limits.title')} <Info text={t('limits.help')} /></h3>
