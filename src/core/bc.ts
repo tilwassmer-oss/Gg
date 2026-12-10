@@ -120,6 +120,9 @@ export function surfaceNodeData(g: VoxelGrid, m: TriMesh, tris: Iterable<number>
     const i = cell % nx, j = ((cell - i) / nx) % ny, k = Math.floor(cell / (nx * ny));
     const axis = f >> 1;
     const side = f & 1;
+    // partly filled boundary cells carry less: their faces get a share by stiffness weight, so that a traction
+    // on a surface strains the voxel body evenly
+    const cw = g.weight ? Math.min(1, g.weight[cell]) : 1;
     const base = [i, j, k];
     base[axis] += side;
     const u = (axis + 1) % 3, v = (axis + 2) % 3;
@@ -129,10 +132,10 @@ export function surfaceNodeData(g: VoxelGrid, m: TriMesh, tris: Iterable<number>
         nn[u] += du;
         nn[v] += dv;
         const gi = gridNodeIndex(g, nn[0], nn[1], nn[2]);
-        weights.set(gi, (weights.get(gi) ?? 0) + q);
+        weights.set(gi, (weights.get(gi) ?? 0) + q * cw);
         let nn3 = normals.get(gi);
         if (!nn3) normals.set(gi, (nn3 = [0, 0, 0]));
-        nn3[0] += q * fn[0]; nn3[1] += q * fn[1]; nn3[2] += q * fn[2];
+        nn3[0] += q * cw * fn[0]; nn3[1] += q * cw * fn[1]; nn3[2] += q * cw * fn[2];
       }
   }
   return { weights, normals };

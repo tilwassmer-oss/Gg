@@ -4,6 +4,7 @@ import { MODE_TARGET } from '../core/analysis';
 import { pointTriangleDist2 } from '../core/bc';
 import { contactTriangles } from '../core/contact';
 import type { Limits } from '../core/evaluate';
+import type { PrintStructure } from '../core/fill';
 import { torqueAxis, type LoadInput, type LoadKind } from '../core/loads';
 import { DEFAULT_LAYER_FACTOR, DEFAULT_MATERIALS, G_N_PER_KG, type Material } from '../core/materials';
 import {
@@ -18,6 +19,7 @@ import type { PublicResult, WorkerOut } from '../worker/analysis.worker';
 import { exampleBracket } from './examples';
 import { importFile } from './importers';
 import { Info } from './Info';
+import { Icon, StepIcon, type IconName } from './icons';
 import { decodeProject, download, encodeProject, isProjectFile, PROJECT_EXT, ProjectError, type ProjectData } from './project';
 import { initialView, ResultPanel, ViewBar, type Convergence, type ForceUnit, type ViewState } from './ResultScreen';
 import {
@@ -35,13 +37,13 @@ const DIR_VEC: Record<Exclude<DirKey, 'normal' | 'custom'>, Vec3> = {
 const LOAD_KINDS: LoadKind[] = ['force', 'remote', 'bearing', 'torque'];
 const LOAD_COLORS = ['#ea7317', '#d9480f', '#f59f00', '#c2255c'];
 export const SUPPORT_COLORS: Record<SupportType, string> = { fixed: '#2f6fdb', slide: '#0ca678', pin: '#7950f2' };
-const SUPPORT_ICON: Record<SupportType, string> = { fixed: '📌', slide: '↔', pin: '⚙' };
+const SUPPORT_ICON: Record<SupportType, IconName> = { fixed: 'fixed', slide: 'slide', pin: 'pin' };
 const SUPPORT_TYPES: SupportType[] = ['fixed', 'slide', 'pin'];
-const SHAPE_ICON: Record<LoadShape, string> = { face: '▭', point: '•', circle: '◯' };
+const SHAPE_ICON: Record<LoadShape, IconName> = { face: 'face', point: 'point', circle: 'circle' };
 /** neighbour-to-neighbour angle for selecting the wall of a hole */
 const PIN_MIN_TOLERANCE = 25;
 const ALL_AXES: [boolean, boolean, boolean] = [true, true, true];
-const ACCENT = { essential: '#0d9488', advanced: '#ea580c' };
+const ACCENT = { essential: '#0d9488', advanced: '#7c3aed' };
 
 type Role = 'test' | 'env' | 'remove';
 interface Body {
@@ -102,6 +104,21 @@ interface StoredResult {
 }
 
 let nextId = 1;
+
+type PrintPreset = 'solid' | 'light' | 'standard' | 'strong';
+/** typical slicer settings: wall = perimeters × 0.4 mm line width */
+const PRINT_PRESETS: Record<PrintPreset, PrintStructure> = {
+  solid: { wall: 1, infill: 1 },
+  light: { wall: 0.8, infill: 0.1 },
+  standard: { wall: 1.2, infill: 0.2 },
+  strong: { wall: 1.6, infill: 0.4 },
+};
+function presetOf(f: PrintStructure): PrintPreset | 'custom' {
+  if (f.infill >= 1) return 'solid';
+  for (const k of Object.keys(PRINT_PRESETS) as PrintPreset[])
+    if (Math.abs(PRINT_PRESETS[k].wall - f.wall) < 1e-6 && Math.abs(PRINT_PRESETS[k].infill - f.infill) < 1e-6) return k;
+  return 'custom';
+}
 
 function regionCentroidNormal(m: TriMesh, tris: number[]): { c: Vec3; n: Vec3; flatness: number } {
   const c: Vec3 = [0, 0, 0], n: Vec3 = [0, 0, 0], tn: Vec3 = [0, 0, 0];
@@ -251,6 +268,13 @@ export function App() {
   const fileInput = useRef<HTMLInputElement>(null);
 
   const [advanced, setAdvanced] = useState<boolean>(() => stored('printcheck.advanced', false));
+  const [dark, setDark] = useState<boolean>(() =>
+    stored<boolean | null>('printcheck.dark', null) ?? (typeof matchMedia === 'function' && matchMedia('(prefers-color-scheme: dark)').matches));
+  useEffect(() => {
+    persist('printcheck.dark', dark);
+    document.documentElement.classList.toggle('dark', dark);
+    viewer.current?.setTheme(dark);
+  }, [dark]);
   const [unit, setUnit] = useState<ForceUnit>(() => stored('printcheck.unit', 'kg'));
   const [fileName, setFileName] = useState('');
   const [bodies, setBodies] = useState<Body[]>([]);
@@ -273,6 +297,7 @@ export function App() {
   const [voxelTarget, setVoxelTarget] = useState(VOXEL_DEFAULT);
   const [printed, setPrinted] = useState(false);
   const [printVec, setPrintVec] = useState<Vec3>([0, 0, 1]);
+  const [fill, setFill] = useState<PrintStructure>(PRINT_PRESETS.standard);
   const [running, setRunning] = useState<{ stage: string; fraction: number } | null>(null);
   const [storedRes, setStored] = useState<StoredResult | null>(null);
   const [screen, setScreen] = useState<'edit' | 'result'>('edit');
@@ -305,6 +330,7 @@ export function App() {
   useEffect(() => {
     const v = new Viewer(viewerHost.current!);
     viewer.current = v;
+    v.setTheme(dark);
     v.onGrid = setGrid;
     (window as unknown as { breakpointViewer: Viewer }).breakpointViewer = v;
     return () => v.dispose();
@@ -594,6 +620,7 @@ export function App() {
     const pv = st.printVec ?? (typeof st.printDir === 'number' ? ([[1, 0, 0], [0, 1, 0], [0, 0, 1]] as Vec3[])[st.printDir] : null);
     setPrinted(!!pv && st.printed !== false);
     if (pv) setPrintVec(pv);
+    setFill(st.fill ?? PRINT_PRESETS.solid);
     setRunError(null);
     const res = p.result && p.result.data?.version === RESULT_VERSION ? p.result : null;
     if (p.result && !res) setImportError(t('project.oldResult'));
@@ -643,7 +670,7 @@ export function App() {
         triangles: l.triangles, kg: l.kg, dir: l.dir, kind: l.kind, vec: l.vec, point: l.point ?? undefined, torqueNm: l.torqueNm,
         case: l.case, seed: l.seed, shape: l.shape, center: l.center, radius: l.radius,
       })),
-      settings: { advanced, voxelTarget, printed, printVec, caseNames },
+      settings: { advanced, voxelTarget, printed, printVec, fill, caseNames },
       result,
     };
     download(await encodeProject(p), baseName(model.name) + PROJECT_EXT);
@@ -691,6 +718,7 @@ export function App() {
       caseNames: caseNames.slice(0, Math.max(used, 1)),
       selfWeight,
       limits,
+      print: printed && fill.infill < 1 ? fill : null,
     };
   }
 
@@ -793,10 +821,12 @@ export function App() {
   const lang = getLang();
   const onDropFile = (e: DragEvent) => { e.preventDefault(); setDragOver(false); onFile(e.dataTransfer?.files[0]); };
   const updLoad = (id: number, p: Partial<LoadRegion>) => setLoads(loads.map((l) => (l.id === id ? { ...l, ...p } : l)));
-  const supportName = (x: Support, i: number) => `${SUPPORT_ICON[x.type]} ${t('support.n', { n: i + 1 })}`;
+  const supportName = (_x: Support, i: number) => t('support.n', { n: i + 1 });
   const forceFactor = unitK === 'N' ? G_N_PER_KG : 1;
-  const toolBtn = (tl: Tool, label: string, cls = '') => (
-    <button class={tool === tl ? `active ${cls}` : ''} aria-pressed={tool === tl} onClick={() => setTool(tool === tl ? 'none' : tl)}>{label}</button>
+  const toolBtn = (tl: Tool, label: string, cls = '', icon?: IconName) => (
+    <button class={`tool-btn ${tool === tl ? `active ${cls}` : ''}`} aria-pressed={tool === tl} onClick={() => setTool(tool === tl ? 'none' : tl)}>
+      {icon && <Icon name={icon} size={17} />}{label}
+    </button>
   );
   const usedTris = (tris: number[]) => {
     const k = tris.join(',');
@@ -811,7 +841,7 @@ export function App() {
       <div class={`load-card ${advanced ? 'adv' : ''}`} key={ld.id}>
         <div class="load">
           <span class="swatch" style={{ background: color }} />
-          <strong>{SHAPE_ICON[ld.shape]} {t('bc.loadN', { n: i + 1 })}</strong>
+          <strong class="with-ic"><Icon name={SHAPE_ICON[ld.shape]} size={16} />{t('bc.loadN', { n: i + 1 })}</strong>
           {ld.shape !== 'face' && (
             <span class="muted small">{ld.shape === 'point' ? t('load.shapePoint') : t('load.circleD', { d: fmt(ld.radius * 2, 1) })}</span>
           )}
@@ -838,7 +868,7 @@ export function App() {
               {LOAD_KINDS.map((k) => <option value={k}>{t(`load.${k}` as Key)}</option>)}
             </select>
           )}
-          <button class="icon" title={t('bc.remove')} onClick={() => setLoads(loads.filter((l) => l.id !== ld.id))}>✕</button>
+          <button class="icon" title={t('bc.remove')} onClick={() => setLoads(loads.filter((l) => l.id !== ld.id))}><Icon name="close" size={15} /></button>
         </div>
         <div class="load">
           {ld.kind === 'torque' && ld.shape === 'face' ? (
@@ -918,7 +948,7 @@ export function App() {
   const editPanel = (
     <>
       {result && !running && (
-        <button class="secondary top" onClick={() => setScreen('result')}>{t('result.open')} →</button>
+        <button class="secondary top" onClick={() => setScreen('result')}>{t('result.open')}<Icon name="forward" size={16} /></button>
       )}
       {!advanced && nAdvanced > 0 && (
         <div class="adv-chip">
@@ -928,7 +958,7 @@ export function App() {
         </div>
       )}
       <section>
-        <h2><span class="step">1</span>{t('step.import')}</h2>
+        <h2><StepIcon name="model" n={1} />{t('step.import')}</h2>
         {!model ? (
           <>
             <div
@@ -952,7 +982,7 @@ export function App() {
                 <li key={b.id}>
                   <span class={`role-tag ${b.role}`}>{t(`bodies.${b.role ?? 'test'}` as Key)}</span>
                   <span class="body-name" title={b.name}>{b.role === 'test' && bodies.filter((x) => x.role === 'test').length === 1 ? model.name : b.name}</span>
-                  <button class="icon" title={t('bodies.delete')} aria-label={t('bodies.delete')} onClick={() => removeBody(b.id)}>✕</button>
+                  <button class="icon" title={t('bodies.delete')} aria-label={t('bodies.delete')} onClick={() => removeBody(b.id)}><Icon name="close" size={15} /></button>
                 </li>
               ))}
             </ul>
@@ -963,7 +993,7 @@ export function App() {
             )}
             <div class="row between">
               {bodies.length > 1 && <button class="link" onClick={() => { setBodies(bodies); setAssigning(true); setModel(null); clearInputs(); }}>{t('bodies.reassign')}</button>}
-              <button class="link" onClick={saveProject}>💾 {t('project.save')}</button>
+              <button class="link with-ic" onClick={saveProject}><Icon name="save" size={16} />{t('project.save')}</button>
             </div>
             {model.boundaryEdges > 0 && <p class="warn">{t('warn.open', { n: model.boundaryEdges })}</p>}
             {info?.hint && (
@@ -986,7 +1016,7 @@ export function App() {
       </section>
 
       <section class={model ? '' : 'disabled'}>
-        <h2><span class="step">2</span>{t('step.material')}</h2>
+        <h2><StepIcon name="material" n={2} />{t('step.material')}</h2>
         <div class="row">
           <select value={matId} onChange={(e) => setMatId((e.target as HTMLSelectElement).value)}>
             {materials.map((m) => <option value={m.id}>{m.name}</option>)}
@@ -994,42 +1024,63 @@ export function App() {
           <button class="small" onClick={() => setShowTable(true)}>{t('material.edit')}</button>
         </div>
         <button class={`print-toggle ${printed ? 'on' : ''}`} aria-pressed={printed} onClick={() => setPrinted(!printed)}>
-          <span class="box">{printed ? '✓' : ''}</span> 🖨️ {t('print.toggle')}
+          <span class="box">{printed && <Icon name="check" size={13} />}</span><Icon name="printer" size={18} />{t('print.toggle')}
         </button>
         {printed && (
           <div class="print-box">
             <p class="muted">{t('print.how')}</p>
             <div class="orient">
-              {([[[0, 0, 1], 'print.asFile', '⬆'], [[1, 0, 0], 'print.sideX', '➡'], [[0, 1, 0], 'print.sideY', '↗']] as [Vec3, Key, string][]).map(([v, k, ic]) => {
+              {([[[0, 0, 1], 'print.asFile', 'bedUp'], [[1, 0, 0], 'print.sideX', 'bedSideX'], [[0, 1, 0], 'print.sideY', 'bedSideY']] as [Vec3, Key, IconName][]).map(([v, k, ic]) => {
                 const on = tool !== 'bed' && Math.abs(norm(printVec)[0] * v[0] + norm(printVec)[1] * v[1] + norm(printVec)[2] * v[2]) > 0.999;
                 return (
                   <button class={on ? 'on' : ''} aria-pressed={on} onClick={() => setPrintVec(v)}>
-                    <span class="ic">{ic}</span>{t(k)}
+                    <Icon name={ic} size={22} class="ic" />{t(k)}
                   </button>
                 );
               })}
               <button class={tool === 'bed' ? 'on' : ''} aria-pressed={tool === 'bed'} onClick={() => setTool(tool === 'bed' ? 'none' : 'bed')}>
-                <span class="ic">👆</span>{t('print.pickFace')}
+                <Icon name="pick" size={22} class="ic" />{t('print.pickFace')}
               </button>
             </div>
             <p class="muted small">{tool === 'bed' ? t('print.pickHint') : t('print.bedHint')}</p>
+            <div class="row fill-row">
+              <label>{t('print.fill')}</label>
+              {advanced ? (
+                <>
+                  <label class="num">{t('print.walls')}
+                    <input type="number" min={0.2} max={10} step={0.1} value={fill.wall}
+                      onChange={(e) => { const v = parseFloat((e.target as HTMLInputElement).value); if (v > 0) setFill({ ...fill, wall: v }); }} /> mm
+                  </label>
+                  <label class="num">{t('print.infill')}
+                    <input type="number" min={0} max={100} step={5} value={Math.round(fill.infill * 100)}
+                      onChange={(e) => { const v = parseFloat((e.target as HTMLInputElement).value); if (v >= 0 && v <= 100) setFill({ ...fill, infill: v / 100 }); }} /> %
+                  </label>
+                </>
+              ) : (
+                <select value={presetOf(fill)} onChange={(e) => setFill(PRINT_PRESETS[(e.target as HTMLSelectElement).value as PrintPreset])}>
+                  {(Object.keys(PRINT_PRESETS) as PrintPreset[]).map((k) => <option value={k}>{t(`print.preset.${k}` as Key)}</option>)}
+                  {presetOf(fill) === 'custom' && <option value="custom">{t('print.preset.custom', { wall: fill.wall, infill: Math.round(fill.infill * 100) })}</option>}
+                </select>
+              )}
+              <Info text={t('print.fillHelp')} align="right" />
+            </div>
           </div>
         )}
       </section>
 
       <section class={model ? '' : 'disabled'}>
-        <h2><span class="step">3</span>{t('step.supports')}</h2>
+        <h2><StepIcon name="supports" n={3} />{t('step.supports')}</h2>
         <p class="muted">{t('support.intro')}</p>
         <div class="tools">
-          {SUPPORT_TYPES.map((ty) => toolBtn(ty, `${SUPPORT_ICON[ty]} ${t(`support.${ty}` as Key)}`, `sup-${ty}`))}
+          {SUPPORT_TYPES.map((ty) => toolBtn(ty, t(`support.${ty}` as Key), `sup-${ty}`, SUPPORT_ICON[ty]))}
           <Info text={t('support.help')} align="right" />
         </div>
         {toleranceSlider}
         {contacts.filter((c) => !usedTris(c.tris)).map((c) => (
           <div class="suggest" key={c.body.id}>
-            <span>🔗 {t('contact.touches', { name: c.body.name })}</span>
+            <span class="with-ic"><Icon name="link" size={15} />{t('contact.touches', { name: c.body.name })}</span>
             <button class="small" onClick={() => setSupports([...supports, { id: nextId++, type: c.type, triangles: c.tris, axes: ALL_AXES }])}>
-              {SUPPORT_ICON[c.type]} {t('contact.asSupport')}
+              <Icon name={SUPPORT_ICON[c.type]} size={15} />{t('contact.asSupport')}
             </button>
           </div>
         ))}
@@ -1042,7 +1093,7 @@ export function App() {
                 const type = (e.target as HTMLSelectElement).value as SupportType;
                 setSupports(supports.map((y) => (y.id === x.id ? { ...y, type } : y)));
               }}>
-              {SUPPORT_TYPES.map((ty) => <option value={ty}>{SUPPORT_ICON[ty]} {t(`support.${ty}` as Key)}</option>)}
+              {SUPPORT_TYPES.map((ty) => <option value={ty}>{t(`support.${ty}` as Key)}</option>)}
             </select>
             {advanced && x.type === 'fixed' && (
               <span class="axes" title={t('support.axesHelp')}>
@@ -1058,19 +1109,19 @@ export function App() {
                 ))}
               </span>
             )}
-            <button class="icon" title={t('bc.remove')} onClick={() => setSupports(supports.filter((y) => y.id !== x.id))}>✕</button>
+            <button class="icon" title={t('bc.remove')} onClick={() => setSupports(supports.filter((y) => y.id !== x.id))}><Icon name="close" size={15} /></button>
           </div>
         ))}
         {advanced && supports.some((x) => x.type === 'fixed') && <p class="muted small">{t('support.axesHelp')}</p>}
       </section>
 
       <section class={model ? '' : 'disabled'}>
-        <h2><span class="step">4</span>{t('step.loads')}</h2>
+        <h2><StepIcon name="loads" n={4} />{t('step.loads')}</h2>
         <p class="muted">{t('load.intro')}</p>
         <div class="tools">
-          {toolBtn('face', `${SHAPE_ICON.face} ${t('load.toolFace')}`, 'load')}
-          {toolBtn('point', `${SHAPE_ICON.point} ${t('load.toolPoint')}`, 'load')}
-          {advanced && toolBtn('circle', `${SHAPE_ICON.circle} ${t('load.toolCircle')}`, 'load')}
+          {toolBtn('face', t('load.toolFace'), 'load', 'face')}
+          {toolBtn('point', t('load.toolPoint'), 'load', 'point')}
+          {advanced && toolBtn('circle', t('load.toolCircle'), 'load', 'circle')}
           <Info text={advanced ? t('load.toolHelpAdv') : t('load.toolHelp')} align="right" />
         </div>
         {advanced && tool === 'circle' && (
@@ -1083,11 +1134,11 @@ export function App() {
         {toleranceSlider}
         {contacts.filter((c) => !usedTris(c.tris)).map((c) => (
           <div class="suggest" key={c.body.id}>
-            <span>🔗 {t('contact.touches', { name: c.body.name })}</span>
+            <span class="with-ic"><Icon name="link" size={15} />{t('contact.touches', { name: c.body.name })}</span>
             <button class="small" onClick={() => setLoads([...loads, {
               id: nextId++, triangles: c.tris, seed: c.tris[0], shape: 'face', radius: 0, kind: 'force', kg: 1, dir: 'down',
               vec: [0, 0, -1], point: null, torqueNm: 1, case: 0,
-            }])}>⬇ {t('contact.asLoad')}</button>
+            }])}><Icon name="loads" size={15} />{t('contact.asLoad')}</button>
           </div>
         ))}
         {loads.map(loadRow)}
@@ -1108,7 +1159,7 @@ export function App() {
       </section>
 
       <section class={model ? '' : 'disabled'}>
-        <h2><span class="step">5</span>{t('step.run')}</h2>
+        <h2><StepIcon name="run" n={5} />{t('step.run')}</h2>
         {advanced ? (
           <div class="res-slider">
             <div class="res-value">{t('run.voxels', { n: (voxelTarget / 1000).toLocaleString(lang) + 'k' })}</div>
@@ -1142,16 +1193,13 @@ export function App() {
   );
 
   return (
-    <div class={`app ${advanced ? 'advanced' : 'essential'}`}>
+    <div class={`app ${advanced ? 'advanced' : 'essential'} ${dark ? 'dark' : ''}`}>
       <header>
         <div class="brand">
           <span class="logo" aria-hidden="true">
             <svg viewBox="0 0 32 32" width="30" height="30"><path d="M4 24 L13 15 L17 19 L28 8" fill="none" stroke="currentColor" stroke-width="3.2" stroke-linecap="round" stroke-linejoin="round" /><circle cx="17" cy="19" r="3.6" fill="#e11d48" /></svg>
           </span>
-          <div>
-            <h1>{t('app.title')}</h1>
-            <p>{t('app.subtitle')}</p>
-          </div>
+          <h1>{t('app.title')}</h1>
         </div>
         <div class="seg mode-switch" role="group" aria-label={t('adv.label')}>
           <button class={!advanced ? 'on' : ''} aria-pressed={!advanced} onClick={() => setAdvanced(false)}>Essential</button>
@@ -1166,6 +1214,9 @@ export function App() {
             </div>
           )}
           <Info label={t('disclaimer.badge')} text={t('disclaimer')} class="badge-warn" align="right" />
+          <button class="theme-btn" onClick={() => setDark(!dark)} title={dark ? t('theme.light') : t('theme.dark')} aria-label={dark ? t('theme.light') : t('theme.dark')}>
+            <Icon name={dark ? 'sun' : 'moon'} size={18} />
+          </button>
           <button class="lang" onClick={() => setLang(lang === 'de' ? 'en' : 'de')}>{t('lang.switch')}</button>
         </div>
       </header>

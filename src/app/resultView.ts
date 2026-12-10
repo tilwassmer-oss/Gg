@@ -69,17 +69,23 @@ export function localSafety(s: Float64Array, c: FieldContext): number {
 }
 
 type RGB = [number, number, number];
-const STOPS: [number, RGB][] = [
-  [0.0, [0.17, 0.35, 0.85]],
-  [0.25, [0.1, 0.7, 0.85]],
-  [0.5, [0.2, 0.75, 0.3]],
-  [0.75, [0.98, 0.8, 0.1]],
-  [1.0, [0.86, 0.15, 0.15]],
+/** Least loaded = dark blue … most loaded = red; the top 6 % of the range is fully red, so the weak point always is. */
+export const STOPS: [number, RGB][] = [
+  [0.0, [0.06, 0.13, 0.45]],
+  [0.18, [0.13, 0.36, 0.86]],
+  [0.38, [0.1, 0.7, 0.85]],
+  [0.55, [0.2, 0.75, 0.3]],
+  [0.72, [0.98, 0.8, 0.1]],
+  [0.84, [0.96, 0.5, 0.1]],
+  [0.94, [0.86, 0.13, 0.13]],
+  [1.0, [0.86, 0.13, 0.13]],
 ];
-const DIVERGING: [number, RGB][] = [
-  [0.0, [0.15, 0.3, 0.8]],
+export const DIVERGING: [number, RGB][] = [
+  [0.0, [0.06, 0.13, 0.45]],
+  [0.25, [0.2, 0.42, 0.88]],
   [0.5, [0.93, 0.93, 0.93]],
-  [1.0, [0.85, 0.15, 0.15]],
+  [0.75, [0.96, 0.45, 0.3]],
+  [1.0, [0.86, 0.13, 0.13]],
 ];
 export const SAFETY_RGB: Record<'green' | 'yellow' | 'red', RGB> = {
   green: [0.18, 0.62, 0.27],
@@ -133,13 +139,13 @@ export function displaySource(d: ResultData, ci: number): FieldSource {
   return { sG: d.display.sG, uG: d.display.uG, sL: d.display.cases[ci].sL, uL: d.display.cases[ci].uL };
 }
 
-/** Automatic colour range: over evaluated nodes for stresses (robust), over all nodes for displacements. */
+/** Automatic colour range (min … max): over evaluated nodes for stresses, over all nodes for displacements. */
 export function autoRange(d: ResultData, ci: number, field: Field, f: Factors, c: FieldContext): [number, number] {
   if (field === 'safety') return [0, 1];
   const src = nodeSource(d, ci);
   const isDisp = field === 'disp' || field === 'ux' || field === 'uy' || field === 'uz';
   const s = new Float64Array(6), u = new Float64Array(3);
-  let lo = 0, hi = 0;
+  let lo = Infinity, hi = -Infinity;
   const n = d.nodes.candidate.length;
   for (let i = 0; i < n; i++) {
     if (!isDisp && !d.nodes.candidate[i]) continue;
@@ -149,11 +155,13 @@ export function autoRange(d: ResultData, ci: number, field: Field, f: Factors, c
     if (v < lo) lo = v;
     if (v > hi) hi = v;
   }
+  if (!Number.isFinite(lo)) return [0, 1];
   if (SIGNED[field]) {
-    const m = Math.max(-lo, hi) || 1;
+    const m = Math.max(-lo, hi, 0) || 1;
     return [-m, m];
   }
-  return [0, hi || 1];
+  // from the least to the most loaded evaluated spot (the weak point), so both ends of the scale are used
+  return hi > lo ? [lo, hi] : [lo, lo + (Math.abs(lo) || 1)];
 }
 
 /** Vertex colours and displacement vectors of the display surface. */

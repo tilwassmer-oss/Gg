@@ -2,6 +2,7 @@
  * Full analysis pipeline: mesh + boundary conditions + material -> safety assessment.
  * Units: mm, N, MPa, t/mm³.
  */
+import { cellWeights, extrapolateToSurface, type PrintStructure } from './fill';
 import { gridNodeIndex } from './bc';
 import { DEFAULT_LIMITS, type Limits, type Rating } from './evaluate';
 import { evaluateScenario, RESULT_VERSION, type CaseFields, type CaseInfo, type ResultData } from './whatif';
@@ -42,6 +43,10 @@ export interface AnalysisInput {
   penaltyAlpha?: number;
   /** smoothing passes of the nodal stress for evaluation (default SMOOTH_PASSES) */
   smoothPasses?: number;
+  /** printed walls + sparse infill; null/absent = solid part */
+  print?: PrintStructure | null;
+  /** use the sub-voxel fill fractions (default true; false = plain voxel body, for comparisons) */
+  fractions?: boolean;
 }
 
 export const SMOOTH_PASSES = 1;
@@ -151,7 +156,7 @@ function filterComponents(g: VoxelGrid, fixedGridNodes: Iterable<number>): { occ
 }
 
 /** Averaged nodal stresses (6 per node) from nodal displacements. */
-export function nodalStress(L: Level, hex: Hex8, E: number, u: Float64Array): Float64Array {
+export function nodalStress(L: Level, hex: Hex8, E: number, u: Float64Array, weight?: Float64Array): Float64Array {
   const s = new Float64Array(L.nNodes * 6);
   const cnt = new Float64Array(L.nNodes);
   const ue = new Float64Array(24);
@@ -162,6 +167,8 @@ export function nodalStress(L: Level, hex: Hex8, E: number, u: Float64Array): Fl
       const n3 = L.elNodes[e * 8 + a] * 3;
       ue[a * 3] = u[n3]; ue[a * 3 + 1] = u[n3 + 1]; ue[a * 3 + 2] = u[n3 + 2];
     }
+    // elements are weighted with their fill fraction, so nearly empty boundary voxels count little
+    const wq = weight ? weight[e] : 1;
     for (let k = 0; k < 8; k++) {
       const n = L.elNodes[e * 8 + k];
       const base = k * 144;
@@ -169,9 +176,9 @@ export function nodalStress(L: Level, hex: Hex8, E: number, u: Float64Array): Fl
         let v = 0;
         const row = base + r * 24;
         for (let c = 0; c < 24; c++) v += S[row + c] * ue[c];
-        s[n * 6 + r] += f * v;
+        s[n * 6 + r] += wq * f * v;
       }
-      cnt[n]++;
+      cnt[n] += wq;
     }
   }
   for (let n = 0; n < L.nNodes; n++) for (let r = 0; r < 6; r++) s[n * 6 + r] /= cnt[n];
@@ -319,6 +326,8 @@ export function runAnalysis(inp: AnalysisInput, progress: ProgressFn = () => {})
   if (nSolid0 === 0) throw new AnalysisError('empty');
 
   progress('setup', 0);
+  if (inp.fractions === false) { delete grid.frac; delete grid.ends; }
+  grid.weight = cellWeights(grid, grid.occ, inp.print ?? null).stiff;
   const mapped = supports.map((sp) => mapSupport(grid, mesh, sp));
   const supportNodes = new Set<number>();
   for (const ms of mapped) for (const gn of ms.weights.keys()) supportNodes.add(gn);
@@ -327,7 +336,19 @@ export function runAnalysis(inp: AnalysisInput, progress: ProgressFn = () => {})
   if (removed > 0) warnings.push('floatingRemoved');
   const hex = hexFor(material.nu);
   const E = material.E;
-  const L0 = buildLevel(grid.nx, grid.ny, grid.nz, h, occ, hex.K, E, false);
+  const cw = cellWeights(grid, occ, inp.print ?? null);
+  const L0 = buildLevel(grid.nx, grid.ny, grid.nz, h, cw.stiff, hex.K, E, true);
+  const elGeom = new Float64Array(L0.nEl), elMass = new Float64Array(L0.nEl);
+  let geomSum = 0, massSum = 0;
+  for (let e = 0; e < L0.nEl; e++) {
+    elGeom[e] = cw.geom[L0.elCell[e]];
+    elMass[e] = cw.mass[L0.elCell[e]];
+  }
+  // over all cells: with zero infill the inner cells carry nothing and are no elements
+  let nKept = 0;
+  for (let c = 0; c < occ.length; c++) if (occ[c]) { geomSum += cw.geom[c]; massSum += cw.mass[c]; nKept++; }
+  // material volume: exact CAD volume, reduced by the infill share
+  const solidVolume = geomSum > 0 ? (volume * massSum) / geomSum : volume;
   if (L0.nEl === 0) throw new AnalysisError('fixedNotOnPart');
   const penalty = new Map<number, Float64Array>();
   const constraintDirs = new Map<number, Vec3[]>(); // node -> directions, for the rank check
@@ -431,15 +452,18 @@ export function runAnalysis(inp: AnalysisInput, progress: ProgressFn = () => {})
   if (inp.selfWeight) {
     fG = new Float64Array(nDof);
     const g = normalize(inp.gravity ?? [0, 0, -1]);
-    const massPerVoxel = (rho * volume) / nSolid0; // t
-    const fn = (massPerVoxel * G_MM_S2) / 8; // N per node
-    for (let e = 0; e < L0.nEl; e++)
+    // mass distributed with the element mass weights and normalised to the material volume
+    // (components that are not held are dropped, their share of the mass with them)
+    const massPerWeight = (rho * solidVolume) / (massSum * (nSolid0 / Math.max(1, nKept))); // t
+    for (let e = 0; e < L0.nEl; e++) {
+      const fn = (massPerWeight * elMass[e] * G_MM_S2) / 8; // N per node
       for (let a = 0; a < 8; a++) {
         const n3 = L0.elNodes[e * 8 + a] * 3;
         fG[n3] += fn * g[0];
         fG[n3 + 1] += fn * g[1];
         fG[n3 + 2] += fn * g[2];
       }
+    }
   }
   const levels = buildHierarchy(L0, hex.K, E);
 
@@ -496,7 +520,11 @@ export function runAnalysis(inp: AnalysisInput, progress: ProgressFn = () => {})
 
   progress('post', 0);
   const passes = inp.smoothPasses ?? SMOOTH_PASSES;
-  const stressOf = (uu: Float64Array) => smoothNodal(L0, grid, occ, nodalStress(L0, hex, E, uu), passes);
+  const stressOf = (uu: Float64Array) => {
+    const sn = smoothNodal(L0, grid, occ, nodalStress(L0, hex, E, uu, elGeom), passes);
+    extrapolateToSurface(L0, grid, occ, sn);
+    return sn;
+  };
   const sCases = uCases.map((u) => (u ? stressOf(u) : null));
   const sG = uG ? stressOf(uG) : null;
   // combined field of case 1 (+ self weight), used by the tests
@@ -567,7 +595,7 @@ export function runAnalysis(inp: AnalysisInput, progress: ProgressFn = () => {})
     version: RESULT_VERSION,
     base: {
       E, nu: material.nu, density: material.density, selfWeight: !!uG,
-      volume, voxelSize: h, voxels: L0.nEl, dofs: nDof, iterations,
+      volume, solidVolume, voxelSize: h, voxels: L0.nEl, dofs: nDof, iterations,
       seconds: (performance.now() - t0) / 1000, warnings: [...new Set(warnings)], cases: caseInfo,
     },
     grid: { nx: grid.nx, ny: grid.ny, nz: grid.nz, h, origin: grid.origin, occ },

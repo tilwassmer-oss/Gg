@@ -44,6 +44,8 @@ export interface ResultData {
     selfWeight: boolean;
     /** part volume, mm³ */
     volume: number;
+    /** material volume (less than `volume` with sparse infill), mm³; absent in older results */
+    solidVolume?: number;
     voxelSize: number;
     voxels: number;
     dofs: number;
@@ -291,7 +293,7 @@ function evaluateCase(d: ResultData, sc: Scenario, ci: number): Evaluation {
     failsUnderOwnWeight,
     weakPoint: weak >= 0 ? nodePosition(d, weak) : null,
     maxDisplacement,
-    massG: (sc.material.density * d.base.volume) / 1000,
+    massG: (sc.material.density * (d.base.solidVolume ?? d.base.volume)) / 1000,
     stiffness,
   };
 }

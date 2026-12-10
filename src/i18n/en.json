@@ -1,6 +1,5 @@
 {
   "app.title": "BreakPoint",
-  "app.subtitle": "Will my 3D print hold?",
   "lang.switch": "Deutsch",
   "disclaimer": "Estimate only: the part is assumed solid, infill and walls are not considered. Without a print direction (set it in Advanced mode) it is treated as uniformly strong (isotropic), so layer adhesion is ignored. No substitute for a real test.",
   "step.import": "Model",
@@ -94,7 +93,7 @@
   "support.fixedHelp": "Face is held completely (e.g. screwed or glued down).",
   "support.slideHelp": "Face rests on something but can slide sideways.",
   "support.pinHelp": "Hole sits on a pin or bolt and can rotate around it. Simplification: the pin holds the whole hole wall, including the back side and along the axis. If load is introduced through the hole, the result is therefore somewhat optimistic; better load the hole with a bearing load (Advanced) and support the part elsewhere.",
-  "support.help": "Support types:\n📌 Fixed – the face cannot move at all (screwed, glued, clamped).\n↔ Sliding – the face cannot move into or away from its support, but can slide sideways (frictionless). Note: a wide support face also prevents tilting and therefore acts partly like a clamp. Lifting off is not modelled.\n⚙ Pin – click the inner wall of a hole: the part can rotate around the pin but not move.\nOverall the part must be supported so that it can neither slide away nor rotate.",
+  "support.help": "Support types:\nFixed – the face cannot move at all (screwed, glued, clamped).\nSliding – the face cannot move into or away from its support, but can slide sideways (frictionless). Note: a wide support face also prevents tilting and therefore acts partly like a clamp. Lifting off is not modelled.\nPin – click the inner wall of a hole: the part can rotate around the pin but not move.\nOverall the part must be supported so that it can neither slide away nor rotate.",
   "support.none": "No support yet – click a face.",
   "support.n": "Support {n}",
   "support.type": "Support type",
@@ -301,5 +300,17 @@
   "legend.tension": "tension",
   "view.tc": "Tension/compr.",
   "field.tc": "Tension/compression",
-  "field.tcHelp": "Red = the material is pulled apart (tension), blue = squeezed (compression). Printed parts usually crack where tension is highest."
+  "field.tcHelp": "Red = the material is pulled apart (tension), blue = squeezed (compression). Printed parts usually crack where tension is highest.",
+  "theme.light": "Light theme",
+  "theme.dark": "Dark theme",
+  "print.fill": "Fill",
+  "print.walls": "Walls",
+  "print.infill": "Infill",
+  "print.preset.solid": "Solid (100 %)",
+  "print.preset.light": "Light (2 walls, 10 %)",
+  "print.preset.standard": "Standard (3 walls, 20 %)",
+  "print.preset.strong": "Strong (4 walls, 40 %)",
+  "print.preset.custom": "Custom ({wall} mm, {infill} %)",
+  "print.fillHelp": "Printed parts are usually not solid: closed walls outside, a sparse lattice (infill) inside. The walls carry most of the load; the lattice counts only about half its share. Pick what you set in your slicer. One wall is about 0.4 mm thick.",
+  "result.bigDeform": "Large deformation: the part bends by {pct} % of its size. The analysis assumes small deformations; real values may differ noticeably."
 }

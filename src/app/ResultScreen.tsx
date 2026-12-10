@@ -8,6 +8,7 @@ import { compareMaterials, factors, reactionsFor, type CaseSel, type Evaluation,
 import { fmt, t, type Key } from '../i18n';
 import type { PublicResult } from '../worker/analysis.worker';
 import { Info } from './Info';
+import { Icon } from './icons';
 import {
   ADVANCED_FIELDS, BASIC_FIELDS, SIGNED, UNIT, probeValues,
   type Axis, type Field, type FieldContext, type Probe,
@@ -55,6 +56,9 @@ function fmtStiffness(k: Stiffness): string {
 }
 const pct = (a: number, b: number) => (b !== 0 && Number.isFinite(a) && Number.isFinite(b) ? `${a >= b ? '+' : ''}${fmt(((a - b) / b) * 100, 1)} %` : '–');
 
+/** relative deflection (max displacement / part diagonal) above which linear small-strain theory gets unreliable */
+const BIG_DEFORM = 0.03;
+
 export function ResultPanel(props: {
   result: PublicResult;
   ev: Evaluation;
@@ -82,6 +86,7 @@ export function ResultPanel(props: {
   const { result: res, ev, view, advanced, unit } = props;
   const d = res.data;
   const cases = d.base.cases;
+  const bigDeform = ev.maxDisplacement / (d.grid.h * Math.hypot(d.grid.nx, d.grid.ny, d.grid.nz));
   const sel = view.caseSel;
   const caseInfo = cases[typeof sel === 'number' ? sel : ev.caseIndex];
   // the slider shows kg/N for pure force cases, otherwise a factor in %
@@ -133,7 +138,7 @@ export function ResultPanel(props: {
   return (
     <div class="result-panel">
       <div class="result-head">
-        <button class="back" onClick={props.onBack}>← {t('result.back')}</button>
+        <button class="back with-ic" onClick={props.onBack}><Icon name="back" size={16} />{t('result.back')}</button>
       </div>
 
       {cases.length > 1 && (
@@ -158,9 +163,9 @@ export function ResultPanel(props: {
         </p>
         {breakText() && (
           <div class="limits">
-            <div class="limit-row"><span class="limit-ic break">⚠</span><span>{breakText()}</span><Info text={t('result.breakHelp')} /></div>
+            <div class="limit-row"><span class="limit-ic break"><Icon name="warn" size={14} /></span><span>{breakText()}</span><Info text={t('result.breakHelp')} /></div>
             {recText() && (
-              <div class="limit-row"><span class="limit-ic ok">✓</span><span>{recText()}</span>
+              <div class="limit-row"><span class="limit-ic ok"><Icon name="check" size={14} /></span><span>{recText()}</span>
                 <Info text={half ? t('result.recHelpHalf') : t('result.recHelp', { g: fmt(props.limits.green, 1) })} /></div>
             )}
           </div>
@@ -168,6 +173,7 @@ export function ResultPanel(props: {
         {sel === 'envelope' && <p class="muted">{t('cases.governing', { n: cases[ev.caseIndex].name })}</p>}
         {ev.governing === 'layer' && <p class="warn">{t('layer.governs')}</p>}
         {res.warnings.map((w) => <p class="warn">{t(`warn.${w}` as Key)}</p>)}
+        {bigDeform > BIG_DEFORM && <p class="warn">{t('result.bigDeform', { pct: fmt(bigDeform * 100, 0) })}</p>}
         <p class="hint"><span class="ring" /> {t('result.weak')}</p>
       </section>
 
@@ -194,7 +200,7 @@ export function ResultPanel(props: {
               </>
             )}
             {Math.abs(view.factor - 1) > 1e-9 && (
-              <button class="small" onClick={() => setFactor(1)}>↺ {inForce ? fmtForce(total, unit) : '100 %'}</button>
+              <button class="small with-ic" onClick={() => setFactor(1)}><Icon name="reset" size={14} />{inForce ? fmtForce(total, unit) : '100 %'}</button>
             )}
           </div>
         </section>
@@ -271,8 +277,8 @@ export function ResultPanel(props: {
       </section>
 
       <section class="actions">
-        <button class="primary" onClick={props.onSave}>💾 {t('project.save')}</button>
-        <button onClick={props.onImage}>📷 {t('result.image')}</button>
+        <button class="primary with-ic" onClick={props.onSave}><Icon name="save" size={18} />{t('project.save')}</button>
+        <button class="with-ic" onClick={props.onImage}><Icon name="camera" size={18} />{t('result.image')}</button>
         <small class="details">
           {t('result.details', { voxels: res.voxels.toLocaleString(), h: fmt(res.voxelSize, 2), time: fmt(res.seconds, 1) })}
         </small>
@@ -308,8 +314,8 @@ function ProbeTab(props: {
   return (
     <section>
       <div class="row">
-        <button class={props.view.probeMode ? 'active-tool' : ''} onClick={() => props.onView({ ...props.view, probeMode: !props.view.probeMode })}>
-          ⌖ {props.view.probeMode ? t('probe.stop') : t('probe.add')}
+        <button class={`with-ic ${props.view.probeMode ? 'active-tool' : ''}`} onClick={() => props.onView({ ...props.view, probeMode: !props.view.probeMode })}>
+          <Icon name="probe" size={16} />{props.view.probeMode ? t('probe.stop') : t('probe.add')}
         </button>
         <Info text={t('probe.help')} />
       </div>
@@ -329,7 +335,7 @@ function ProbeTab(props: {
                     <td>{fmt(v.s1, 1)} / {fmt(v.s3, 1)}</td>
                     <td>{fmt(v.disp, 3)}</td>
                     <td>{fmtSf(v.sf)}</td>
-                    <td><button class="icon" title={t('bc.remove')} onClick={() => props.onProbes(props.probes.filter((q) => q !== p))}>✕</button></td>
+                    <td><button class="icon" title={t('bc.remove')} onClick={() => props.onProbes(props.probes.filter((q) => q !== p))}><Icon name="close" size={14} /></button></td>
                   </tr>
                 );
               })}
@@ -337,7 +343,7 @@ function ProbeTab(props: {
           </table>
           <small class="muted">{t('probe.units')}</small>
           <div class="row">
-            <button class="small" onClick={props.onCsv}>⬇ CSV</button>
+            <button class="small with-ic" onClick={props.onCsv}><Icon name="download" size={14} />CSV</button>
             <button class="small" onClick={() => props.onProbes([])}>{t('probe.clear')}</button>
           </div>
         </>
@@ -433,8 +439,8 @@ export function ViewBar(props: {
             onInput={(e) => set({ section: { ...sec, at: +(e.target as HTMLInputElement).value } })} />
         )}
         {advanced && (
-          <button class={`seg probe-btn ${view.probeMode ? 'on' : ''}`} onClick={() => set({ probeMode: !view.probeMode })}>
-            ⌖ {t('probe.tool')}
+          <button class={`seg probe-btn with-ic ${view.probeMode ? 'on' : ''}`} onClick={() => set({ probeMode: !view.probeMode })}>
+            <Icon name="probe" size={16} />{t('probe.tool')}
           </button>
         )}
       </div>

@@ -326,8 +326,20 @@ export class Viewer {
     this.repaint();
   }
 
+  private dark = false;
+  private floorMesh: TriMesh | null = null;
+
+  /** Light or dark background and floor grid. */
+  setTheme(dark: boolean): void {
+    this.dark = dark;
+    this.renderer.setClearColor(dark ? '#12161d' : '#f4f5f7');
+    if (this.floorMesh) this.buildFloor(this.floorMesh);
+    this.repaint();
+  }
+
   /** Floor grid in the XY plane at the lowest point of the model, plus a small XYZ axis cross. */
   private buildFloor(m: TriMesh) {
+    this.floorMesh = m;
     for (const c of [...this.floor.children]) {
       this.floor.remove(c);
       (c as THREE.Mesh).geometry?.dispose();
@@ -361,7 +373,7 @@ export class Viewer {
       g.setAttribute('position', new THREE.Float32BufferAttribute(arr, 3));
       return new THREE.LineSegments(g, new THREE.LineBasicMaterial({ color, transparent: true, opacity, depthWrite: false }));
     };
-    this.floor.add(lines(minor, '#9aa3b2', 0.35), lines(majorL, '#6b7486', 0.6));
+    this.floor.add(lines(minor, this.dark ? '#3a4352' : '#9aa3b2', 0.35), lines(majorL, this.dark ? '#566174' : '#6b7486', 0.6));
     // small axis cross next to the lower front corner of the model
     const L = step * 2;
     const o = new THREE.Vector3(min[0] - step * 3, min[1] - step * 3, z);

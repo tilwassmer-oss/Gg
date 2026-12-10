@@ -1,6 +1,5 @@
 {
   "app.title": "BreakPoint",
-  "app.subtitle": "Hält mein 3D-Druckteil?",
   "lang.switch": "English",
   "disclaimer": "Nur eine Abschätzung: Das Teil wird als massiv angenommen, Infill und Wände werden nicht berücksichtigt. Ohne Druckrichtung (einstellbar im Advanced-Modus) wird es als gleichmäßig fest (isotrop) gerechnet – die Schichthaftung bleibt dann unberücksichtigt. Kein Ersatz für einen echten Test.",
   "step.import": "Modell",
@@ -94,7 +93,7 @@
   "support.fixedHelp": "Fläche ist komplett festgehalten (z. B. angeschraubt oder verklebt).",
   "support.slideHelp": "Fläche liegt auf, kann aber seitlich gleiten.",
   "support.pinHelp": "Bohrung sitzt auf einem Bolzen oder einer Schraube und kann sich darum drehen. Vereinfachung: Der Bolzen hält die ganze Bohrungswand fest – auch auf der Rückseite und in Achsrichtung. Wird über die Bohrung eine Last eingeleitet, ist das Ergebnis dadurch eher zu günstig; dann besser die Bohrung mit einer Lagerlast (Advanced) belasten und das Teil an anderer Stelle lagern.",
-  "support.help": "Lagerungsarten:\n📌 Fest – die Fläche kann sich gar nicht bewegen (angeschraubt, verklebt, eingespannt).\n↔ Gleitend – die Fläche kann sich nicht in die Auflage hinein oder davon weg bewegen, aber seitlich gleiten (reibungsfrei). Hinweis: Eine breite Auflagefläche verhindert auch das Kippen und wirkt dadurch teilweise wie eine Einspannung. Ein Abheben wird nicht berücksichtigt.\n⚙ Bolzen – auf die Innenfläche einer Bohrung klicken: Das Teil kann sich um den Bolzen drehen, aber nicht verschieben.\nDas Teil muss insgesamt so gelagert sein, dass es weder wegrutschen noch sich drehen kann.",
+  "support.help": "Lagerungsarten:\nFest – die Fläche kann sich gar nicht bewegen (angeschraubt, verklebt, eingespannt).\nGleitend – die Fläche kann sich nicht in die Auflage hinein oder davon weg bewegen, aber seitlich gleiten (reibungsfrei). Hinweis: Eine breite Auflagefläche verhindert auch das Kippen und wirkt dadurch teilweise wie eine Einspannung. Ein Abheben wird nicht berücksichtigt.\nBolzen – auf die Innenfläche einer Bohrung klicken: Das Teil kann sich um den Bolzen drehen, aber nicht verschieben.\nDas Teil muss insgesamt so gelagert sein, dass es weder wegrutschen noch sich drehen kann.",
   "support.none": "Noch keine Lagerung – auf eine Fläche klicken.",
   "support.n": "Lager {n}",
   "support.type": "Lagerungsart",
@@ -301,5 +300,17 @@
   "legend.tension": "Zug",
   "view.tc": "Zug/Druck",
   "field.tc": "Zug/Druck",
-  "field.tcHelp": "Rot = das Material wird auseinandergezogen (Zug), blau = zusammengedrückt (Druck). Druckteile reißen meist dort, wo der Zug am größten ist."
+  "field.tcHelp": "Rot = das Material wird auseinandergezogen (Zug), blau = zusammengedrückt (Druck). Druckteile reißen meist dort, wo der Zug am größten ist.",
+  "theme.light": "Helles Design",
+  "theme.dark": "Dunkles Design",
+  "print.fill": "Füllung",
+  "print.walls": "Wand",
+  "print.infill": "Infill",
+  "print.preset.solid": "Massiv (100 %)",
+  "print.preset.light": "Leicht (2 Wände, 10 %)",
+  "print.preset.standard": "Standard (3 Wände, 20 %)",
+  "print.preset.strong": "Stabil (4 Wände, 40 %)",
+  "print.preset.custom": "Eigene ({wall} mm, {infill} %)",
+  "print.fillHelp": "Gedruckte Teile sind meist nicht massiv: außen geschlossene Wände, innen ein lockeres Gitter (Infill). Die Wände tragen den Großteil der Last, das Gitter zählt nur etwa halb so viel wie sein Anteil. Wähle, was du im Slicer einstellst. Eine Wand ist etwa 0,4 mm dick.",
+  "result.bigDeform": "Große Verformung: Das Teil biegt sich um {pct} % seiner Größe. Die Rechnung geht von kleinen Verformungen aus, die echten Werte können deutlich abweichen."
 }

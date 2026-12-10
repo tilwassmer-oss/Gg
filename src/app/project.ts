@@ -41,7 +41,7 @@ export interface ProjectData {
   /** further settings (absent in files of version 1.1; printDir / mode 'custom' from version 1.2) */
   settings?: {
     mode?: string; advanced?: boolean; voxelTarget?: number; printDir?: 0 | 1 | 2 | null;
-    printed?: boolean; printVec?: Vec3; caseNames?: string[];
+    printed?: boolean; printVec?: Vec3; fill?: { wall: number; infill: number }; caseNames?: string[];
   };
   result: PublicResult | null;
 }

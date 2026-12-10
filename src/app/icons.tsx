@@ -1,0 +1,75 @@
+/**
+ * Line pictograms in one consistent style: 24×24 grid, 1.75 stroke, round caps and joins, currentColor.
+ * Small filled accents only where a point or a fixed ground is meant.
+ */
+const P = {
+  // the five steps
+  model: 'M12 3 20 7.5v9L12 21l-8-4.5v-9L12 3Zm-8 4.5 8 4.5 8-4.5M12 12v9',
+  material: 'M12 4 20 8l-8 4-8-4 8-4ZM4 12l8 4 8-4M4 16l8 4 8-4',
+  supports: 'M5 3v18M5 6 2.5 8.5M5 11 2.5 13.5M5 16l-2.5 2.5M5 9.5h11a3 3 0 0 1 3 3v0a3 3 0 0 1-3 3H5',
+  loads: 'M12 3v9m-4-4 4 4 4-4M4 16h16M4 16v4h16v-4',
+  run: 'M4 17a8 8 0 0 1 16 0M12 17l4-5M6.3 11.3l1.4 1.4M12 9v2M17.7 11.3l-1.4 1.4',
+  // supports
+  fixed: 'M4 19h16M6 19l-2 2.5M10 19l-2 2.5M14 19l-2 2.5M18 19l-2 2.5M8 19V9h8v10',
+  slide: 'M12 5l6 8H6l6-8ZM8.5 16.5a1.5 1.5 0 1 0 0 .01M15.5 16.5a1.5 1.5 0 1 0 0 .01M4 20h16',
+  pin: 'M12 4a8 8 0 1 0 0 16 8 8 0 0 0 0-16Zm0 5a3 3 0 1 0 0 6 3 3 0 0 0 0-6Z',
+  // load shapes
+  face: 'M12 2v7m-3-3 3 3 3-3M3 13h18l-2 6H5l-2-6Z',
+  point: 'M12 2v10m-3-3 3 3 3-3M4 19h16',
+  circle: 'M12 2v8m-3-3 3 3 3-3M5 16.5c0-1.7 3.1-3 7-3s7 1.3 7 3-3.1 3-7 3-7-1.3-7-3Z',
+  // printing
+  printer: 'M9 3h6v4l-3 3-3-3V3ZM6 14h12M8 11.5h8M3 18h18v3H3v-3Z',
+  bedUp: 'M12 4v10m-4-6 4-4 4 4M3 19h18',
+  bedSideX: 'M4 12h11m-4-4 4 4-4 4M19 4v16',
+  bedSideY: 'M6 16l9-9m-6 0h6v6M3 20h18',
+  pick: 'M6 3l12 8-5.2 1.2L16 19l-2.3 1-3.2-6.7L6 17V3Z',
+  // misc
+  link: 'M9.5 14.5l5-5M8 11l-2 2a3.5 3.5 0 0 0 5 5l2-2M16 13l2-2a3.5 3.5 0 0 0-5-5l-2 2',
+  save: 'M5 4h11l3 3v12a1 1 0 0 1-1 1H6a1 1 0 0 1-1-1V4Zm3 0v5h7V4M8 20v-6h8v6',
+  camera: 'M4 8h3.5L9 5.5h6L16.5 8H20v11H4V8Zm8 3a3 3 0 1 0 0 6 3 3 0 0 0 0-6Z',
+  warn: 'M12 4 21 20H3L12 4Zm0 6v4.5m0 2.5v.01',
+  check: 'M5 12.5l4.5 4.5L19 7.5',
+  close: 'M6 6l12 12M18 6 6 18',
+  reset: 'M4 12a8 8 0 1 0 2.4-5.7M4 4v4.5h4.5',
+  probe: 'M12 3v4M12 17v4M3 12h4M17 12h4M12 8a4 4 0 1 0 0 8 4 4 0 0 0 0-8Z',
+  download: 'M12 4v11m-4.5-4.5L12 15l4.5-4.5M5 20h14',
+  back: 'M15 5l-7 7 7 7',
+  forward: 'M9 5l7 7-7 7',
+  sun: 'M12 8a4 4 0 1 0 0 8 4 4 0 0 0 0-8ZM12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4',
+  moon: 'M20 14.5A8 8 0 0 1 9.5 4a8 8 0 1 0 10.5 10.5Z',
+  layers: 'M12 4 20 8l-8 4-8-4 8-4ZM4 12l8 4 8-4',
+} as const;
+
+export type IconName = keyof typeof P;
+
+export function Icon(props: { name: IconName; size?: number; class?: string; title?: string }) {
+  const { name, size = 18, class: cls, title } = props;
+  return (
+    <svg
+      class={`icon-svg ${cls ?? ''}`}
+      viewBox="0 0 24 24"
+      width={size}
+      height={size}
+      fill="none"
+      stroke="currentColor"
+      stroke-width={1.75}
+      stroke-linecap="round"
+      stroke-linejoin="round"
+      aria-hidden={title ? undefined : true}
+      role={title ? 'img' : undefined}
+    >
+      {title && <title>{title}</title>}
+      <path d={P[name]} />
+      {name === 'point' && <circle cx="12" cy="15.5" r="1.6" fill="currentColor" stroke="none" />}
+    </svg>
+  );
+}
+
+/** Step badge: pictogram in a tinted rounded square. */
+export function StepIcon(props: { name: IconName; n: number }) {
+  return (
+    <span class="step" title={String(props.n)}>
+      <Icon name={props.name} size={18} />
+    </span>
+  );
+}

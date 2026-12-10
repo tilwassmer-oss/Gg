@@ -32,10 +32,20 @@ nicht verdeckt. Weiter:
 Erklärtexte und der Hinweis zur Genauigkeit liegen hinter den ⓘ-Knöpfen; ein Bodenraster
 (Maßstab unten links) und ein XYZ-Achsenkreuz helfen bei der Orientierung.
 
+Oberfläche: helles und **dunkles Design** (Mond/Sonne oben rechts, folgt beim ersten Start der
+Systemeinstellung), einheitliche Strich-Piktogramme statt Emojis. Die Farbskala läuft immer von
+**dunkelblau** (am wenigsten belastet) bis **rot** (Schwachstelle = Maximum der Skala).
+
+**3D-Druck-Füllung:** Bei „Dieses Modell wird 3D-gedruckt“ wählt man die Füllung – Essential als
+Voreinstellung (*Massiv*, *Leicht* 2 Wände/10 %, *Standard* 3 Wände/20 %, *Stabil* 4 Wände/40 %),
+Advanced mit Wanddicke in mm und Infill in %. Die Zellen innerhalb der Wanddicke (exakte
+Abstandstransformation zur Oberfläche) zählen voll, das Infill mit Dichte ρ zählt mit 0,5·ρ Steifigkeit und
+ρ Masse. Masse und Eigengewicht berücksichtigen die Füllung.
+
 ### Essential / Advanced
 
 Oben in der Mitte schaltet **Essential ↔ Advanced** um (wird gespeichert). Die Modi haben eigene
-Akzentfarben: Essential Petrol (#0D9488), Advanced Orange (#EA580C). Advanced blendet zusätzliche
+Akzentfarben: Essential Petrol (#0D9488), Advanced Violett (#7C3AED). Advanced blendet zusätzliche
 Zeilen direkt an Ort und Stelle ein. Beim Zurückschalten
 bleiben aktive erweiterte Einstellungen wirksam – ein Hinweis-Chip „N erweiterte Einstellung(en)
 aktiv“ zeigt sie an (*anzeigen* / *zurücksetzen*). Daneben: Lasteinheit **kg ↔ N**.
@@ -126,7 +136,9 @@ CAD-Geometrie):
 | achsweise Sperrung | exakter einachsiger Zug; nur eine Achse ⇒ „nicht ausreichend gelagert“ | < 1 % |
 | Lastfälle | jeder Lastfall = Einzelrechnung, Hüllkurve = ungünstigster | < 10⁻⁶ |
 | Schichthaftung | maßgebend quer zu den Schichten, wirkungslos längs; Torsion mit Schichten quer zur Achse: Schub maßgebend | – |
-| Platte mit Bohrung d/W = 0,25 (Zug) | Kerbspannung vs. Heywood, Ort der Schwachstelle | 2,7 % |
+| Platte mit Bohrung d/W = 0,25 (Zug) | Kerbspannung vs. Heywood, Ort der Schwachstelle | 5,8 % (600 k: 0,5 %) |
+| Kragbalken t = 6,3 / 5,7 / 2,4 mm mit 1-mm-Würfeln | Durchbiegung, Randspannung (Wand kein Vielfaches der Würfel) | ≤ 1,2 % / ≤ 1,5 % |
+| Hohlbalken 10×10, 1 mm Wand, 0 % Infill | Durchbiegung vs. I_hohl, Masse | 1,7 % / 0 % |
 | 1-Voxel-Platte unter Biegung | Randspannung vs. Balkentheorie | < 0,1 % |
 | Lasche mit Lagerlast | Schwachstelle am Nettoquerschnitt der Bohrung | – |
 | Bohrungsauswahl | 6-, 8- und 48-eckige Bohrung komplett aus einem Klick; Bolzen auf Einzelfacette ohne NaN | – |
@@ -144,26 +156,31 @@ Projektdatei-Round-Trip und Vollständigkeit der Übersetzungen (DE/EN).
   „Genau“ verwenden bzw. reale Radien modellieren – mit Verrundung konvergiert das Ergebnis.
 - Voxel-Treppenstufen: schräge/runde Flächen werden stufig abgebildet; Wände mit < 2 Voxeln Dicke
   werden gewarnt.
-- Wanddicken werden auf ganze Würfel gerundet. Weil die Biegesteifigkeit mit der Dicke³ geht, kann die
-  Verformung zwischen zwei Auflösungen um 10–15 % springen (Beispiel-Winkel, 6-mm-Wände: 95 k → 0,93 mm,
-  236 k → 0,80 mm); Spannungen schwanken deutlich weniger (≈ 5 %). Bei dünnen Wänden die Auflösung so
-  wählen, dass die Wand ungefähr ein ganzes Vielfaches der Würfelgröße ist, oder *Konvergenz prüfen*.
+- Teilweise gefüllte Randwürfel: Der Voxelizer misst je Würfel den Füllgrad (4×4 Strahlen) und je Achse,
+  wie weit die echte Oberfläche über die Würfelkante hinaus- bzw. hereinragt. Dünne Wände (≤ 8 Würfel)
+  bekommen Randgewichte, deren Biegesteifigkeit der echten Wanddicke entspricht; sonst zählt jeder
+  Würfel mit seinem Füllgrad. Randspannungen werden auf die echte Oberfläche extrapoliert. Damit
+  springen Verformungen nicht mehr mit der Auflösung (vorher bis 15 %, bei 2,4-mm-Wand +70 %).
 - Feste Einspannung ist ideal starr (Querdehnung behindert) → leicht erhöhte Spannungen direkt an der
   Einspannung; diese Zone wird bei der Bewertung ausgeklammert.
 - *Bolzen* hält die ganze Bohrungswand radial und axial fest (auch die Rückseite) – wird Last über die
   Bohrung eingeleitet, ist das zu günstig; dafür die *Lagerlast* verwenden.
 - Kerbspannungen an kleinen Bohrungen brauchen genug Würfel über den Radius: im Modus „Schnell“
-  (Bohrung Ø10 ≈ 10 Würfel) liegt die Spitze rund 15 % zu niedrig, „Genau“ ≈ 3 %. Im Zweifel
+  (Bohrung Ø10 ≈ 10 Würfel) liegt die Spitze bis 15 % zu niedrig, „Genau“ ≈ 6 %, feinste Stufe < 1 %. Im Zweifel
   *Konvergenz prüfen*.
 - *Gleitend* ist beidseitig (kein Abheben) und reibungsfrei. Eine breite Auflagefläche verhindert
   dadurch auch das Kippen und wirkt teilweise wie eine Einspannung – für eine echte „gelenkige“
   Lagerung den Bolzen verwenden.
 - Materialvergleich und Was-wäre-wenn vernachlässigen Unterschiede in der Querkontraktionszahl ν.
 - Schichthaftung: einfaches Festigkeitskriterium mit Pauschalfaktor; die Steifigkeit bleibt isotrop.
+- Infill ist „verschmiert“ (homogenes Ersatzmaterial, Faktor 0,5·ρ für typische Gitter/Gyroid-Muster);
+  Spannungen einzelner Infill-Stege werden nicht aufgelöst, Deckschichten oben/unten zählen wie Wände.
+- Linear-elastisch, kleine Verformungen: Biegt sich das Teil um mehr als 3 % seiner Größe, erscheint
+  eine Warnung, weil die echten Werte dann abweichen können.
 - Laufzeit (Desktop): Schnell ≈ 5 s, Genau ≈ 30–60 s.
 
 ## Noch nicht enthalten
-Infill und Wände, anisotrope Steifigkeit, Kontakt/Abheben, mitgerechnete Umgebungskörper, Knicken, Ermüdung,
+Anisotrope Steifigkeit, große Verformungen (geometrisch nichtlinear), Kontakt/Abheben, mitgerechnete Umgebungskörper, Knicken, Ermüdung,
 Plastizität, TPU, STEP-/Bericht-Export der Ergebnisse.
 
 ## Lizenzen

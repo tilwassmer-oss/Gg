@@ -9,6 +9,16 @@ export interface VoxelGrid {
   origin: Vec3;
   /** 1 = solid, index i + nx*(j + ny*k) */
   occ: Uint8Array;
+  /** filled volume fraction of each cell (0..1); absent = occ */
+  frac?: Float32Array;
+  /**
+   * per cell, axis and side (index cell*6 + axis*2 + side, side 0 = low, 1 = high): mean offset of the real
+   * surface from the voxel face at the end of a run of solid cells, in voxels (positive = material extends
+   * beyond the face); 0 where the cell is not at a run end
+   */
+  ends?: Float32Array;
+  /** stiffness weight per cell (set by the analysis), used to share surface loads among partly filled cells */
+  weight?: Float64Array;
 }
 
 export function cellIndex(g: VoxelGrid, i: number, j: number, k: number): number {
@@ -34,11 +44,82 @@ export function voxelSizeForTarget(volume: number, target: number, bbox?: BBox):
   return minDim / Math.max(1, Math.round(minDim / h));
 }
 
+/** Sub-rays per cell edge for the fill fractions (SUB² rays per cell column). */
+export const SUB = 4;
+
 /**
- * Voxelize a closed triangle mesh: a cell is solid if its centre lies inside the mesh.
- * Along +z through each (x,y) column centre the winding number is counted (triangle facing down:
- * entering, facing up: leaving), so overlapping or touching bodies are united correctly. Columns whose
- * winding does not return to zero (open or inconsistently oriented meshes) fall back to ray parity.
+ * Inside intervals along rays parallel to `axis`, SUB×SUB rays per cell column. Returns per ray (index
+ * a + ra*b over the two other axes in cyclic order) the flat list [z0, z1, z0, z1, ...] in cell units along
+ * the axis. Along each ray the winding number is counted (entering/leaving by the triangle's facing), so
+ * overlapping or touching bodies are united; rays whose winding does not return to zero (open or inconsistently
+ * oriented meshes) fall back to parity.
+ */
+function castRays(m: TriMesh, origin: Vec3, dims: number[], h: number, axis: number): { ra: number; rb: number; iv: (number[] | undefined)[] } {
+  const A = (axis + 1) % 3, B = (axis + 2) % 3;
+  const S = SUB, hs = h / S;
+  const ra = dims[A] * S, rb = dims[B] * S;
+  const hits: (number[] | undefined)[] = new Array(ra * rb);
+  // tiny irrational offsets so that rays never hit edges/vertices exactly
+  const ea = h * 1.3e-5 * Math.SQRT2, eb = h * 1.1e-5 * Math.PI;
+  const p = m.positions, ix = m.indices;
+  for (let t = 0; t < ix.length; t += 3) {
+    const a = ix[t] * 3, b = ix[t + 1] * 3, c = ix[t + 2] * 3;
+    const ax = p[a + A], ay = p[a + B], az = p[a + axis];
+    const bx = p[b + A], by = p[b + B], bz = p[b + axis];
+    const cx = p[c + A], cy = p[c + B], cz = p[c + axis];
+    const area2 = (bx - ax) * (cy - ay) - (by - ay) * (cx - ax);
+    if (area2 === 0) continue; // parallel to the rays
+    const minx = Math.min(ax, bx, cx), maxx = Math.max(ax, bx, cx);
+    const miny = Math.min(ay, by, cy), maxy = Math.max(ay, by, cy);
+    const i0 = Math.max(0, Math.ceil((minx - ea - origin[A]) / hs - 0.5));
+    const i1 = Math.min(ra - 1, Math.floor((maxx - ea - origin[A]) / hs - 0.5));
+    const j0 = Math.max(0, Math.ceil((miny - eb - origin[B]) / hs - 0.5));
+    const j1 = Math.min(rb - 1, Math.floor((maxy - eb - origin[B]) / hs - 0.5));
+    for (let j = j0; j <= j1; j++) {
+      const y = origin[B] + (j + 0.5) * hs + eb;
+      for (let i = i0; i <= i1; i++) {
+        const x = origin[A] + (i + 0.5) * hs + ea;
+        const w0 = ((bx - x) * (cy - y) - (by - y) * (cx - x)) / area2;
+        const w1 = ((cx - x) * (ay - y) - (cy - y) * (ax - x)) / area2;
+        const w2 = 1 - w0 - w1;
+        if (w0 < 0 || w1 < 0 || w2 < 0) continue;
+        const z = w0 * az + w1 * bz + w2 * cz;
+        // (A, B, axis) is a right-handed cyclic permutation: area2 > 0 = facing +axis = leaving the body
+        (hits[i + ra * j] ??= []).push((z - origin[axis]) / h, area2 > 0 ? -1 : 1);
+      }
+    }
+  }
+  const iv: (number[] | undefined)[] = new Array(ra * rb);
+  for (let r = 0; r < hits.length; r++) {
+    const hr = hits[r];
+    if (!hr || hr.length < 4) continue;
+    const order = Array.from({ length: hr.length / 2 }, (_, q) => q).sort((u, v) => hr[2 * u] - hr[2 * v]);
+    const zs = order.map((q) => hr[2 * q]);
+    const out: number[] = [];
+    let w = 0;
+    for (const q of order) w += hr[2 * q + 1];
+    if (w === 0) {
+      for (let s = 0; s < order.length - 1; s++) {
+        w += hr[2 * order[s] + 1];
+        if (w !== 0) {
+          if (out.length && out[out.length - 1] === zs[s]) out[out.length - 1] = zs[s + 1];
+          else out.push(zs[s], zs[s + 1]);
+        }
+      }
+    } else {
+      const n = zs.length - (zs.length % 2); // parity; drop unmatched hit of open meshes
+      for (let s = 0; s < n; s += 2) out.push(zs[s], zs[s + 1]);
+    }
+    if (out.length) iv[r] = out;
+  }
+  return { ra, rb, iv };
+}
+
+/**
+ * Voxelize a closed triangle mesh. The filled volume fraction of every cell is measured with SUB×SUB rays per
+ * cell column (exact along the ray); a cell counts as solid if it is at least half filled. Rays along all three
+ * axes also give, for every solid cell at the end of a run along an axis, the mean offset of the real surface
+ * from the voxel face (`ends`), used for the stiffness of walls that are no multiple of the voxel size.
  */
 export function voxelize(m: TriMesh, h: number): VoxelGrid {
   const bb = meshBBox(m);
@@ -46,71 +127,57 @@ export function voxelize(m: TriMesh, h: number): VoxelGrid {
   const origin: Vec3 = [0, 0, 0];
   for (let d = 0; d < 3; d++) {
     const L = bb.max[d] - bb.min[d];
-    // nearest cell count: the voxel body is then within ±h/2 of the true extent (not always larger)
-    const n = Math.max(1, Math.round(L / h));
+    // enough cells to contain the part (centred); partly filled boundary cells are handled by the fill fractions
+    const n = Math.max(1, Math.ceil(L / h - 1e-6));
     dims[d] = n;
     origin[d] = bb.min[d] - (n * h - L) / 2;
   }
   const [nx, ny, nz] = dims;
-  const occ = new Uint8Array(nx * ny * nz);
-  const cols: (number[] | undefined)[] = new Array(nx * ny);
-
-  // Tiny irrational offset of the ray so that it never hits edges/vertices exactly.
-  const ex = h * 1.3e-5 * Math.SQRT2, ey = h * 1.1e-5 * Math.PI;
-  const p = m.positions, ix = m.indices;
-  for (let t = 0; t < ix.length; t += 3) {
-    const a = ix[t] * 3, b = ix[t + 1] * 3, c = ix[t + 2] * 3;
-    const ax = p[a], ay = p[a + 1], az = p[a + 2];
-    const bx = p[b], by = p[b + 1], bz = p[b + 2];
-    const cx = p[c], cy = p[c + 1], cz = p[c + 2];
-    const area2 = (bx - ax) * (cy - ay) - (by - ay) * (cx - ax);
-    if (area2 === 0) continue; // vertical triangle, parallel to ray
-    const minx = Math.min(ax, bx, cx), maxx = Math.max(ax, bx, cx);
-    const miny = Math.min(ay, by, cy), maxy = Math.max(ay, by, cy);
-    const i0 = Math.max(0, Math.ceil((minx - ex - origin[0]) / h - 0.5));
-    const i1 = Math.min(nx - 1, Math.floor((maxx - ex - origin[0]) / h - 0.5));
-    const j0 = Math.max(0, Math.ceil((miny - ey - origin[1]) / h - 0.5));
-    const j1 = Math.min(ny - 1, Math.floor((maxy - ey - origin[1]) / h - 0.5));
-    for (let j = j0; j <= j1; j++) {
-      const y = origin[1] + (j + 0.5) * h + ey;
-      for (let i = i0; i <= i1; i++) {
-        const x = origin[0] + (i + 0.5) * h + ex;
-        // Barycentric coordinates in xy projection
-        const w0 = ((bx - x) * (cy - y) - (by - y) * (cx - x)) / area2;
-        const w1 = ((cx - x) * (ay - y) - (cy - y) * (ax - x)) / area2;
-        const w2 = 1 - w0 - w1;
-        if (w0 < 0 || w1 < 0 || w2 < 0) continue;
-        const z = w0 * az + w1 * bz + w2 * cz;
-        const ci = i + nx * j;
-        // normal z ∝ area2: facing up (> 0) = leaving the body
-        (cols[ci] ??= []).push(z, area2 > 0 ? -1 : 1);
+  const N = nx * ny * nz;
+  const strides = [1, nx, nx * ny];
+  const S = SUB, wRay = 1 / (S * S);
+  const frac = new Float32Array(N);
+  const zc = castRays(m, origin, dims, h, 2);
+  for (let r = 0; r < zc.iv.length; r++) {
+    const iv = zc.iv[r];
+    if (!iv) continue;
+    const ci = Math.floor((r % zc.ra) / S) + nx * Math.floor(Math.floor(r / zc.ra) / S);
+    for (let q = 0; q < iv.length; q += 2) {
+      const a = Math.max(0, iv[q]), b = Math.min(nz, iv[q + 1]);
+      for (let k = Math.floor(a); k < b; k++) {
+        const ov = Math.min(b, k + 1) - Math.max(a, k);
+        if (ov > 0) frac[ci + nx * ny * k] += ov * wRay;
       }
     }
   }
-
-  const fill = (i: number, j: number, z0: number, z1: number) => {
-    const k0 = Math.max(0, Math.ceil((z0 - origin[2]) / h - 0.5));
-    const k1 = Math.min(nz - 1, Math.floor((z1 - origin[2]) / h - 0.5));
-    for (let k = k0; k <= k1; k++) occ[i + nx * (j + ny * k)] = 1;
-  };
-  for (let ci = 0; ci < cols.length; ci++) {
-    const hits = cols[ci];
-    if (!hits || hits.length < 4) continue;
-    const order = Array.from({ length: hits.length / 2 }, (_, q) => q).sort((u, v) => hits[2 * u] - hits[2 * v]);
-    const zs = order.map((q) => hits[2 * q]);
-    const i = ci % nx, j = (ci - i) / nx;
-    let w = 0;
-    for (const q of order) w += hits[2 * q + 1];
-    if (w === 0) {
-      w = 0;
-      for (let s = 0; s < order.length - 1; s++) {
-        w += hits[2 * order[s] + 1];
-        if (w !== 0) fill(i, j, zs[s], zs[s + 1]);
+  const occ = new Uint8Array(N);
+  for (let c = 0; c < N; c++) {
+    if (frac[c] > 1) frac[c] = 1;
+    if (frac[c] >= 0.5 - 1e-6) occ[c] = 1;
+  }
+  // surface offsets at run ends: per cell, axis and side (lo = 0, hi = 1): sum of offsets and ray counts
+  const endSum = new Float32Array(N * 6), endCnt = new Uint16Array(N * 6);
+  for (let ax = 0; ax < 3; ax++) {
+    const cast = ax === 2 ? zc : castRays(m, origin, dims, h, ax);
+    const A = (ax + 1) % 3, B = (ax + 2) % 3, n = dims[ax];
+    for (let r = 0; r < cast.iv.length; r++) {
+      const iv = cast.iv[r];
+      if (!iv) continue;
+      const base = Math.floor((r % cast.ra) / S) * strides[A] + Math.floor(Math.floor(r / cast.ra) / S) * strides[B];
+      const solid = (k: number) => k >= 0 && k < n && occ[base + k * strides[ax]] === 1;
+      for (let q = 0; q < iv.length; q++) {
+        const z = iv[q], hi = q % 2 === 1;
+        // the voxel face nearest to the real surface point, with solid inside and empty outside
+        const f = Math.round(z);
+        const inner = hi ? f - 1 : f, outer = hi ? f : f - 1;
+        if (!solid(inner) || solid(outer) || Math.abs(z - f) > 0.5) continue;
+        const slot = (base + inner * strides[ax]) * 6 + ax * 2 + (hi ? 1 : 0);
+        endSum[slot] += hi ? z - f : f - z;
+        endCnt[slot]++;
       }
-    } else {
-      const n = zs.length - (zs.length % 2); // parity; drop unmatched hit of open meshes
-      for (let s = 0; s < n; s += 2) fill(i, j, zs[s], zs[s + 1]);
     }
   }
-  return { nx, ny, nz, h, origin, occ };
+  const ends = new Float32Array(N * 6);
+  for (let i = 0; i < ends.length; i++) if (endCnt[i]) ends[i] = endSum[i] / endCnt[i];
+  return { nx, ny, nz, h, origin, occ, frac, ends };
 }
