@@ -10,7 +10,7 @@ import {
   checkMesh, floodSelect, floodSelectHole, fromSoup, meshBBox, meshVolume, mergeMeshes, refineMesh, scaleHint, scaleMesh,
   subMesh, triangleAdjacency, triangleComponents, triangleNormal, type TriMesh, type Vec3,
 } from '../core/mesh';
-import type { SupportType } from '../core/supports';
+import { BED_PRESETS, type BedKey, type SupportType } from '../core/supports';
 import { bucklingModeData, evaluateScenario, factors, loadScaling, nonlinearStepData, READABLE_RESULT_VERSIONS, scaleResult, withNonlinear, type ScalableLoad } from '../core/whatif';
 import { fmt, getLang, onLangChange, setLang, t, help, type Key } from '../i18n';
 import { Viewer, type ArrowSpec, type Marking } from '../viewer/viewer';
@@ -50,6 +50,14 @@ const SHAPE_ICON: Record<LoadShape, IconName> = { face: 'face', point: 'point', 
 /** neighbour-to-neighbour angle for selecting the wall of a hole */
 const PIN_MIN_TOLERANCE = 25;
 const ALL_AXES: [boolean, boolean, boolean] = [true, true, true];
+/** load input of a counterpart: rigid stamp or a bedding of the material */
+function viaOf(l: { via: 'direct' | BedKey; kind: LoadKind; shape: LoadShape }): LoadInput['via'] {
+  if (l.via === 'direct' || l.shape === 'point' || (l.shape === 'face' && l.kind !== 'force')) return undefined;
+  const p = BED_PRESETS[l.via];
+  return p ? { E: p.E, nu: p.nu } : { E: 0, nu: 0, rigid: true };
+}
+/** counterpart of new supports: steel (compliant) – a rigid clamp gives singular stress peaks at its rim */
+const DEFAULT_BED: BedKey = 'steel';
 const ACCENT = { essential: '#0d9488', advanced: '#7c3aed' };
 
 type Role = 'test' | 'env' | 'remove';
@@ -72,6 +80,8 @@ interface Support {
   triangles: number[];
   /** fixed only: locked displacement components */
   axes: [boolean, boolean, boolean];
+  /** counterpart: rigid or a compliant material (elastic bedding) */
+  bed: BedKey;
 }
 
 interface LoadRegion {
@@ -94,6 +104,8 @@ interface LoadRegion {
   /** torque, N·m (sign = direction of rotation) */
   torqueNm: number;
   case: number;
+  /** force: introduced directly (uniform traction) or through a counterpart */
+  via: 'direct' | BedKey;
 }
 
 interface Model {
@@ -660,10 +672,10 @@ export function App() {
       // no seed: a painted region is kept as drawn when the load kind changes
       setLoads([...loads, {
         id: nextId++, triangles: tris, shape: 'face', radius: 0, kind: 'force', kg: 1, dir: 'down', vec: [0, 0, -1],
-        point: null, torqueNm: 1, case: 0,
+        point: null, torqueNm: 1, case: 0, via: 'direct',
       }]);
     } else if (tool === 'fixed' || tool === 'slide') {
-      setSupports([...supports, { id: nextId++, type: tool, triangles: tris, axes: ALL_AXES }]);
+      setSupports([...supports, { id: nextId++, type: tool, triangles: tris, axes: ALL_AXES, bed: DEFAULT_BED }]);
     } else return;
     setSel(emptyHistory());
   }
@@ -739,7 +751,7 @@ export function App() {
         const triangles = tool === 'face' ? floodSelect(model.mesh, model.adj, tri, tolerance) : discRegion(model.mesh, model.adj, tri, point, radius);
         setLoads([...loads, {
           id: nextId++, triangles, seed: tri, shape: tool, center: tool === 'face' ? undefined : point, radius,
-          kind: 'force', kg: 1, dir: 'down', vec: [0, 0, -1], point: null, torqueNm: 1, case: 0,
+          kind: 'force', kg: 1, dir: 'down', vec: [0, 0, -1], point: null, torqueNm: 1, case: 0, via: 'direct',
         }]);
       } else if (tool !== 'none') {
         let sel: number[];
@@ -752,7 +764,7 @@ export function App() {
           sel = hole.triangles;
         } else sel = floodSelect(model.mesh, model.adj, tri, tolerance);
         setPickError(null);
-        setSupports([...supports, { id: nextId++, type: tool, triangles: sel, axes: ALL_AXES }]);
+        setSupports([...supports, { id: nextId++, type: tool, triangles: sel, axes: ALL_AXES, bed: DEFAULT_BED }]);
       }
     };
   }, [model, tool, tolerance, circleD, supports, loads, running, showResult, advanced, view.probeMode, assigning, bodies]);
@@ -823,7 +835,7 @@ export function App() {
   async function openProject(file: File) {
     const p = await decodeProject(new Uint8Array(await file.arrayBuffer()));
     const m = makeModel(p.name, p.mesh);
-    const sups: Support[] = p.supports.map((x) => ({ id: nextId++, type: x.type, triangles: x.triangles, axes: x.axes ?? ALL_AXES }));
+    const sups: Support[] = p.supports.map((x) => ({ id: nextId++, type: x.type, triangles: x.triangles, axes: x.axes ?? ALL_AXES, bed: x.bed && x.bed in BED_PRESETS ? x.bed : 'rigid' }));
     const nTri = p.mesh.indices.length / 3;
     const lds: LoadRegion[] = p.loads.map((l) => ({
       id: nextId++, triangles: l.triangles, kg: l.kg,
@@ -831,6 +843,7 @@ export function App() {
       kind: (LOAD_KINDS as string[]).includes(l.kind ?? '') ? (l.kind as LoadKind) : 'force',
       shape: l.shape === 'point' || l.shape === 'circle' ? l.shape : 'face', center: l.center, radius: l.radius ?? 0,
       vec: l.vec ?? [0, 0, -1], point: l.point ?? null, torqueNm: l.torqueNm ?? 1, case: l.case ?? 0,
+      via: l.via === 'direct' || (l.via && l.via in BED_PRESETS) ? l.via : 'direct',
       seed: typeof l.seed === 'number' && l.seed >= 0 && l.seed < nTri ? l.seed : undefined,
     }));
     const pm = p.material && validMaterial(p.material) ? withCategory(p.material) : null;
@@ -916,10 +929,10 @@ export function App() {
       limits,
       mode,
       selfWeight,
-      supports: supports.map((x) => ({ type: x.type, triangles: x.triangles, axes: x.axes })),
+      supports: supports.map((x) => ({ type: x.type, triangles: x.triangles, axes: x.axes, bed: x.bed })),
       loads: loads.map((l) => ({
         triangles: l.triangles, kg: l.kg, dir: l.dir, kind: l.kind, vec: l.vec, point: l.point ?? undefined, torqueNm: l.torqueNm,
-        case: l.case, seed: l.seed, shape: l.shape, center: l.center, radius: l.radius,
+        case: l.case, seed: l.seed, shape: l.shape, center: l.center, radius: l.radius, via: l.via,
       })),
       settings: { advanced, voxelTarget, printed, printVec, fill, fillEnabled, caseNames, nl, buckling },
       result: withResult ? result : null,
@@ -999,11 +1012,12 @@ export function App() {
       material,
       mode,
       targetVoxels: tgt ?? target,
-      supports: supports.map((x) => ({ type: x.type, triangles: x.triangles, axes: x.type === 'fixed' ? x.axes : undefined })),
+      supports: supports.map((x) => ({ type: x.type, triangles: x.triangles, axes: x.type === 'fixed' ? x.axes : undefined, bed: BED_PRESETS[x.bed] })),
       loads: loads.map((l): LoadInput => ({
         triangles: l.triangles, kg: l.kg, dir: dirVector(model.mesh, l), kind: l.shape === 'face' ? l.kind : 'force',
         point: l.kind === 'remote' && l.shape === 'face' ? l.point ?? undefined : undefined, torqueNm: l.torqueNm, case: l.case,
         center: l.shape === 'face' ? undefined : l.center, radius: l.shape === 'face' ? undefined : l.radius,
+        via: viaOf(l),
       })),
       caseNames: caseNames.slice(0, Math.max(used, 1)),
       selfWeight,
@@ -1187,6 +1201,16 @@ export function App() {
             help={t('load.remoteHelp')} />
         )}
         {faceAdv && ld.kind === 'bearing' && <p class="muted small">{t('load.bearingHelp')}</p>}
+        {(ld.shape !== 'face' || ld.kind === 'force') && ld.shape !== 'point' && (
+          <div class="load">
+            <span class="muted">{t('load.via')}</span>
+            <select value={ld.via} aria-label={t('load.via')} onChange={(e) => updLoad(ld.id, { via: (e.target as HTMLSelectElement).value as LoadRegion['via'] })}>
+              <option value="direct">{t('load.viaDirect')}</option>
+              {(Object.keys(BED_PRESETS) as BedKey[]).filter((k) => k !== 'rubber').map((k) => <option value={k}>{t(`load.via.${k}` as Key)}</option>)}
+            </select>
+            <Info text={help('load.viaHelp', !advanced)} />
+          </div>
+        )}
         {advanced && (
           <div class="load">
             <span class="muted">{t('cases.case')}</span>
@@ -1450,7 +1474,7 @@ export function App() {
         {contacts.filter((c) => !usedTris(c.tris)).map((c) => (
           <div class="suggest" key={c.body.id}>
             <span class="with-ic"><Icon name="link" size={15} />{t('contact.touches', { name: c.body.name })}</span>
-            <button class="small" onClick={() => setSupports([...supports, { id: nextId++, type: c.type, triangles: c.tris, axes: ALL_AXES }])}>
+            <button class="small" onClick={() => setSupports([...supports, { id: nextId++, type: c.type, triangles: c.tris, axes: ALL_AXES, bed: DEFAULT_BED }])}>
               <Icon name={SUPPORT_ICON[c.type]} size={15} />{t('contact.asSupport')}
             </button>
           </div>
@@ -1480,9 +1504,17 @@ export function App() {
                 ))}
               </span>
             )}
+            <select class="bed" value={x.bed} aria-label={t('support.bed')} title={t('support.bed')}
+              onChange={(e) => {
+                const bed = (e.target as HTMLSelectElement).value as BedKey;
+                setSupports(supports.map((y) => (y.id === x.id ? { ...y, bed } : y)));
+              }}>
+              {(Object.keys(BED_PRESETS) as BedKey[]).map((k) => <option value={k}>{t(`support.bed.${k}` as Key)}</option>)}
+            </select>
             <button class="icon" title={t('bc.remove')} onClick={() => setSupports(supports.filter((y) => y.id !== x.id))}><Icon name="close" size={15} /></button>
           </div>
         ))}
+        {supports.length > 0 && <p class="muted small">{t('support.bedNote')} <Info text={help('support.bedHelp', !advanced)} /></p>}
         {advanced && supports.some((x) => x.type === 'fixed') && <p class="muted small">{t('support.axesHelp')}</p>}
       </section>
 
@@ -1510,7 +1542,7 @@ export function App() {
             <span class="with-ic"><Icon name="link" size={15} />{t('contact.touches', { name: c.body.name })}</span>
             <button class="small" onClick={() => setLoads([...loads, {
               id: nextId++, triangles: c.tris, seed: c.tris[0], shape: 'face', radius: 0, kind: 'force', kg: 1, dir: 'down',
-              vec: [0, 0, -1], point: null, torqueNm: 1, case: 0,
+              vec: [0, 0, -1], point: null, torqueNm: 1, case: 0, via: 'plastic',
             }])}><Icon name="loads" size={15} />{t('contact.asLoad')}</button>
           </div>
         ))}

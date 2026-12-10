@@ -18,6 +18,32 @@ export interface SupportInput {
   type: SupportType;
   /** fixed only: which displacement components are locked (default all three) */
   axes?: [boolean, boolean, boolean];
+  /**
+   * Compliant support (review: no artificially rigid clamps): the counterpart's material. The support becomes an
+   * elastic bedding (Winkler springs) with the stiffness of a rigid punch of the same area on an elastic half-space,
+   * see beddingModulus. Absent/null = rigid.
+   */
+  bed?: { E: number; nu: number } | null;
+}
+
+/** counterparts of a compliant support (E in MPa) */
+export const BED_PRESETS = {
+  rigid: null,
+  steel: { E: 210000, nu: 0.3 },
+  alu: { E: 70000, nu: 0.33 },
+  wood: { E: 1000, nu: 0.3 },
+  plastic: { E: 2500, nu: 0.35 },
+  rubber: { E: 10, nu: 0.48 },
+} as const;
+export type BedKey = keyof typeof BED_PRESETS;
+
+/**
+ * Bedding modulus c (N/mm³, force per area per displacement) of a contact area A (mm²) on a half-space of modulus E and
+ * Poisson's ratio ν: the stiffness of a rigid punch K ≈ E·√A / ((1−ν²)·0.88) (Boussinesq; square and circle within a
+ * few percent), spread over the area: c = K / A.
+ */
+export function beddingModulus(E: number, nu: number, area: number): number {
+  return E / ((1 - nu * nu) * 0.88 * Math.sqrt(Math.max(area, 1e-12)));
 }
 
 /** Penalty stiffness factor relative to element stiffness (E·area/h). */

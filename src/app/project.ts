@@ -10,7 +10,7 @@ import type { Limits } from '../core/evaluate';
 import type { Material } from '../core/materials';
 import type { LoadKind } from '../core/loads';
 import type { Vec3 } from '../core/mesh';
-import type { SupportType } from '../core/supports';
+import type { BedKey, SupportType } from '../core/supports';
 import type { PublicResult } from '../worker/analysis.worker';
 
 export const PROJECT_VERSION = 1;
@@ -34,11 +34,11 @@ export interface ProjectData {
   limits: Limits;
   mode: 'fast' | 'accurate';
   selfWeight: boolean;
-  supports: { type: SupportType; triangles: number[]; axes?: [boolean, boolean, boolean] }[];
+  supports: { type: SupportType; triangles: number[]; axes?: [boolean, boolean, boolean]; bed?: BedKey }[];
   loads: {
     triangles: number[]; kg: number; dir: string;
     kind?: LoadKind; vec?: Vec3; point?: Vec3; torqueNm?: number; case?: number; seed?: number;
-    shape?: 'face' | 'point' | 'circle'; center?: Vec3; radius?: number;
+    shape?: 'face' | 'point' | 'circle'; center?: Vec3; radius?: number; via?: 'direct' | BedKey;
   }[];
   /** further settings (absent in files of version 1.1; printDir / mode 'custom' from version 1.2) */
   settings?: {
@@ -144,7 +144,7 @@ export async function encodeProject(p: ProjectData): Promise<Uint8Array> {
     format: 'breakpoint',
     version: PROJECT_VERSION,
     ...p,
-    supports: p.supports.map((s) => ({ type: s.type, triangles: Int32Array.from(s.triangles) })),
+    supports: p.supports.map((s) => ({ ...s, triangles: Int32Array.from(s.triangles) })),
     loads: p.loads.map((l) => ({ ...l, triangles: Int32Array.from(l.triangles) })),
   };
   return pipe(packBinary(doc), new CompressionStream('gzip'));
@@ -177,7 +177,11 @@ export async function decodeProject(bytes: Uint8Array): Promise<ProjectData> {
     limits: doc.limits,
     mode: doc.mode === 'accurate' ? 'accurate' : 'fast',
     selfWeight: !!doc.selfWeight,
-    supports: (doc.supports ?? []).map((s) => ({ type: s.type, triangles: Array.from(s.triangles) })),
+    supports: (doc.supports ?? []).map((s) => ({
+      type: s.type, triangles: Array.from(s.triangles),
+      ...(Array.isArray(s.axes) && s.axes.length === 3 ? { axes: s.axes.map(Boolean) as [boolean, boolean, boolean] } : {}),
+      ...(typeof s.bed === 'string' ? { bed: s.bed } : {}),
+    })),
     loads: (doc.loads ?? []).map((l) => ({ ...l, triangles: Array.from(l.triangles) })),
     settings: doc.settings,
     result: doc.result ?? null,

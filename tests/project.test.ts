@@ -25,7 +25,7 @@ describe('project file', () => {
     const { fe: _fe, ...pub } = r;
     const p: ProjectData = {
       name: 'beam.stl', mesh: m, bodies: 1, material: DEFAULT_MATERIALS[0], limits: DEFAULT_LIMITS, mode: 'fast', selfWeight: true,
-      supports: [{ type: 'fixed', triangles: sup }], loads: [{ triangles: ld, kg: 2, dir: 'down' }], result: pub,
+      supports: [{ type: 'fixed', triangles: sup, axes: [true, false, true], bed: 'steel' }], loads: [{ triangles: ld, kg: 2, dir: 'down', via: 'alu' }], result: pub,
     };
     const bytes = await encodeProject(p);
     const q = await decodeProject(bytes);

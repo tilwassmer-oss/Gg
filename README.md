@@ -169,7 +169,9 @@ Default-Branch auf GitHub Pages (Repo-Einstellung *Pages → Source: GitHub Acti
 | Randbedingungen | markierte Dreiecke → freie Voxel-Flächen (Abstand + Normalenrichtung); Last flächengewichtet verteilt; Eigengewicht auf exaktes CAD-Volumen normiert | `src/core/bc.ts` |
 | Lagerungen | *Fest*: alle Knoten-Freiheitsgrade gesperrt. *Gleitend* / *Bolzen*: Penalty-Federn k·n nᵀ je Knoten (Flächennormale bzw. radial an der ganzen Wand, axial nur auf einem Knotenring in Wandmitte; Achse per Zylinder-Fit, auch bei Fasen/Senkungen), matrixfrei und im Multigrid mitvergröbert. Vorab Starrkörper-Check (Rang der 6×6-Gram-Matrix je Bauteil) → klare Meldung bei unzureichender Lagerung | `src/core/supports.ts` |
 | Was wäre wenn | linear ⇒ je Knoten werden Spannungstensor und Verschiebung für Eigengewicht und jeden Lastfall gespeichert: σ = ρσ_G + λσ_c. Last λ, Dichte ρ, E-Modul und Druckrichtung lassen sich so exakt umrechnen (gleiches ν vorausgesetzt) | `src/core/whatif.ts` |
-| Lasten | Kraft flächengewichtet; Punkt-/Kreislast auf die Oberflächenknoten im Radius um den Klickpunkt (Punkt: nächste Knoten; Kreise < 2 Schnell-Voxel werden wie Einspannungen von der Bewertung ausgenommen); Fernlast/Drehmoment RBE3-artig (f_i = w_i·θ×r_i, θ = I⁻¹M); Lagerlast cosinusgewichtet max(0, −n·d) | `src/core/loads.ts` |
+| Nachgiebige Lager | Jedes Lager hat ein **Gegenstück** (starr, Stahl, Alu, Holz, Kunststoff, Gummi; neue Lager: Stahl). Statt idealer Sperrung elastische Bettung (Winkler-Federn je Knoten, Fläche × c) mit der Steifigkeit eines Stempels auf elastischem Halbraum: c = E/((1−ν²)·0,88·√A), gedeckelt durch die Penalty-Steifigkeit. Fest: Federn in den gesperrten Achsen, Gleitend/Bolzen: in ihren Richtungen. Der Rand einer Einspannung bleibt eine verklebte Ecke (Spitze wächst mit der Netzfeinheit) und bleibt von der Bewertung ausgenommen | `src/core/supports.ts`, `src/core/analysis.ts` |
+| Lasteinleitung über Gegenstück | Kraft auf Fläche/Kreis optional über ein Gegenstück (starr oder Material): starrer Körper mit Gelenk im Flächenschwerpunkt, über Kontaktfedern (normal c, tangential 0,05·c) an die Fläche gekoppelt. Mit A = K + S und Starrkörperabbildung B: Z = A⁻¹SB (6 rechte Seiten, ein Block-CG), (BᵀSB − BᵀSZ) q = [F; 0], Kontaktkräfte f = S(Bq − u). Drückt das Gegenstück, heben gezogene Knoten ab (Active-Set, ≤ 6 Durchgänge); zieht es, bleibt es verbunden. Ergebnis ersetzt die gleichmäßige Verteilung (Lastfälle, Was-wäre-wenn, nichtlinear, Knicken unverändert). **Punktlasten** nie mehr auf einzelne Knoten: Kontaktfläche Radius ≥ 1,5 Voxel mit Hertz-Druck √(1 − (d/a)²) | `src/core/stamp.ts`, `src/core/loads.ts` |
+| Lasten | Kraft flächengewichtet; Punkt-/Kreislast auf die Oberflächenknoten im Radius um den Klickpunkt (Punkt: Hertz-Fläche, s. o.; Kreise < 2 Schnell-Voxel werden wie Einspannungen von der Bewertung ausgenommen); Fernlast/Drehmoment RBE3-artig (f_i = w_i·θ×r_i, θ = I⁻¹M); Lagerlast cosinusgewichtet max(0, −n·d) | `src/core/loads.ts` |
 | Lagerkräfte | gesperrte Freiheitsgrade: f − K·u; Penalty-Lager: S·u – Summe = Gesamtlast | `src/core/analysis.ts` |
 | Schichthaftung | Normal-/Schubspannung auf der Schichtebene: √(max(σn,0)² + 3τ²) ≤ σ_zul·Schichtfaktor (Schubfestigkeit der Fuge = Zugfestigkeit/√3) | `src/core/tensor.ts` |
 | Löser | matrixfreies CG, vorkonditioniert mit geometrischem Multigrid (V-Zyklus, Chebyshev-Glätter, dichte Cholesky auf grobem Gitter); Element-Kernel zur Laufzeit generiert. Alle Lastfälle und das Eigengewicht werden zusammen als **Block-CG** (O'Leary) gelöst: gemeinsamer Suchraum, je rechter Seite 20–35 % weniger Iterationen (Winkel 100k Würfel: 1 Lastfall + Eigengewicht 10,3 → 8,1 s, 3 Lastfälle + Eigengewicht 18,3 → 13,1 s, gleiche Ergebnisse). Bei fast abhängigen Lasten (z. B. zweimal dieselbe Fläche) bricht der Block ab und die Spalten werden einzeln fertig gerechnet | `src/core/fem.ts` |
@@ -225,6 +227,11 @@ CAD-Geometrie):
 | Grenzlast / empfohlen | mit Eigengewicht und Schichtkriterium: SF genau 1 bzw. SF_grün | < 10⁻⁶ |
 | Mehrere Körper | Vereinigung überlappender Körper, Schalen-Erkennung, Verfeinerung (dicht, Volumen exakt), Kontaktfläche | exakt |
 | Punkt-/Kreislast | Gesamtkraft, Radius, Lagerkraft | < 10⁻⁶ |
+| Zugstab auf nachgiebiger Einspannung | Zusatzverlängerung vs. F/(c·A) | < 5 % |
+| Kragbalken, Einspannung an Stahl / Kunststoff | Verformung größer als starr, Spannung (ohne Rand) wie starr | < 5 % |
+| Starres Gegenstück auf Stirnfläche (Zug und Druck) | Fläche verschiebt sich gleichmäßig, Lagerkraft = Last | < 0,5 % |
+| Gummi-Gegenstück | ≈ gleichmäßiger Druck | < 2 % |
+| Projektdatei | Achs-Sperren, Gegenstück der Lager und Lasten bleiben erhalten | exakt |
 | Euler-Knickstab (eingespannt–frei) 100×4, 200×6, 60×10 | Knicklast vs. π²EI/(4L²) | 0,1 % / 0,1 % / 1,4 % (Schub) |
 | Zugstab | kein Knicken (λ_cr = ∞) | – |
 | Zugstab S235 plastisch | Versagenslast vs. Rm·A | 0,3 % |
@@ -251,8 +258,10 @@ Projektdatei-Round-Trip und Vollständigkeit der Übersetzungen (DE/EN).
   bekommen Randgewichte, deren Biegesteifigkeit der echten Wanddicke entspricht; sonst zählt jeder
   Würfel mit seinem Füllgrad. Randspannungen werden auf die echte Oberfläche extrapoliert. Damit
   springen Verformungen nicht mehr mit der Auflösung (vorher bis 15 %, bei 2,4-mm-Wand +70 %).
-- Feste Einspannung ist ideal starr (Querdehnung behindert) → leicht erhöhte Spannungen direkt an der
-  Einspannung; diese Zone wird bei der Bewertung ausgeklammert.
+- Lager sind standardmäßig nachgiebig (Gegenstück Stahl, wählbar bis „starr“). Die Bettung ist verklebt
+  (beidseitig, kein Abheben am Lager); an der Kante einer Einspannung bleibt eine Spannungsspitze, diese Zone
+  wird bei der Bewertung ausgeklammert. Gegenstücke bei Lasten können abheben (einseitiger Kontakt), Reibung
+  ist pauschal (tangential 5 % der Normalsteifigkeit).
 - *Bolzen* hält die ganze Bohrungswand radial fest (auch die Rückseite, kein Abheben) – wird Last über die
   Bohrung eingeleitet, ist das zu günstig; dafür die *Lagerlast* verwenden. Die Spitze liegt dann an der
   Seite, an der der Bolzen „zieht“. Axial hält nur ein Ring in Wandmitte: Lasten längs der Bolzenachse

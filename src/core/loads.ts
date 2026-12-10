@@ -40,7 +40,15 @@ export interface LoadInput {
    */
   center?: Vec3;
   radius?: number;
+  /**
+   * force on a face / circle: introduced through a counterpart (stamp) with this material, coupled to the face by an
+   * elastic bedding (see stamp.ts); null/absent = uniform traction
+   */
+  via?: { E: number; nu: number; rigid?: boolean } | null;
 }
+
+/** Smallest contact radius of a point load, in voxels: a point load is spread over a small Hertz-like patch */
+export const POINT_PATCH_VOXELS = 1.5;
 
 export function isForceKind(k: LoadKind | undefined): boolean {
   return k !== 'torque';
@@ -99,14 +107,17 @@ export function distributeLoad(
     const [px, py, pz] = ld.center;
     const dist = nodes.map((nd) => Math.hypot(nd.x[0] - px, nd.x[1] - py, nd.x[2] - pz));
     const r = Math.max(0, ld.radius ?? 0);
-    let keep = nodes.filter((_, i) => dist[i] <= r);
+    // review: never on single nodes. A point (or a circle smaller than the patch) spreads over a contact patch of
+    // radius POINT_PATCH_VOXELS·h with the elliptic Hertz pressure p ∝ √(1 − (d/a)²); larger circles: uniform
+    const a = Math.max(r, POINT_PATCH_VOXELS * g.h);
+    const hertz = r < a;
+    let keep = nodes.map((nd, i) => ({ nd, d: dist[i] })).filter((q) => q.d <= a);
     if (keep.length === 0) {
-      // smaller than a voxel: the nearest node(s)
       const dmin = Math.min(...dist);
-      keep = nodes.filter((_, i) => dist[i] <= dmin + 0.25 * g.h);
+      keep = nodes.map((nd, i) => ({ nd, d: dist[i] })).filter((q) => q.d <= dmin + 0.25 * g.h);
     }
     nodes.length = 0;
-    nodes.push(...keep);
+    for (const { nd, d } of keep) nodes.push(hertz ? { ...nd, w: nd.w * Math.sqrt(Math.max(0.05, 1 - (d / a) ** 2)) } : nd);
   }
   if (nodes.length === 0) return null;
   const out = new Map<number, Vec3>();

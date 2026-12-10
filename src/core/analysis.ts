@@ -3,16 +3,17 @@
  * Units: mm, N, MPa, t/mm³.
  */
 import { cellWeights, extrapolateToSurface, type PrintStructure } from './fill';
-import { gridNodeIndex, unmappedTriangles } from './bc';
+import { gridNodeIndex, surfaceNodeData, unmappedTriangles } from './bc';
 import { DEFAULT_LIMITS, type Limits, type Rating } from './evaluate';
 import { evaluateScenario, RESULT_VERSION, type CaseFields, type CaseInfo, type ResultData } from './whatif';
 import { buildHierarchy, buildLevel, elasticForce, setPenalty, solveBlockPCG, solvePCG, type Level, type MatvecPool } from './fem';
 import { distributeLoad, loadIsActive, loadMagnitude, type LoadInput } from './loads';
-import { mapSupport, PENALTY_ALPHA, rigidRank, type SupportInput } from './supports';
+import { beddingModulus, mapSupport, PENALTY_ALPHA, rigidRank, type SupportInput } from './supports';
 import { buildHex8, type Hex8 } from './hex8';
 import { vonMises6 } from './tensor';
 import { DEFAULT_LAYER_FACTOR, densityToTonPerMm3, flowCurve, G_MM_S2, printable, type Material } from './materials';
 import { runBuckling } from './buckling';
+import { stampForces } from './stamp';
 import { runNonlinear, type NLMaterial } from './nonlinear';
 import { cylinderFit, meshBBox, meshVolume, subdivideForDisplay, type TriMesh, type Vec3 } from './mesh';
 import { runSubmodel, sampleSubmodel } from './submodel';
@@ -499,11 +500,38 @@ export function runAnalysis(inp: AnalysisInput, progress: ProgressFn = () => {},
   const fixedOwner = new Int32Array(L0.nNodes * 3).fill(-1);
   const supportPenalty: Map<number, Float64Array>[] = mapped.map(() => new Map());
   const AXES: Vec3[] = [[1, 0, 0], [0, 1, 0], [0, 0, 1]];
+  const addSpring = (si: number, n: number, k: number, dl: Vec3[]) => {
+    let blk = penalty.get(n);
+    if (!blk) penalty.set(n, (blk = new Float64Array(6)));
+    let own = supportPenalty[si].get(n);
+    if (!own) supportPenalty[si].set(n, (own = new Float64Array(6)));
+    for (const d of dl) {
+      for (const b of [blk, own]) {
+        b[0] += k * d[0] * d[0]; b[1] += k * d[1] * d[1]; b[2] += k * d[2] * d[2];
+        b[3] += k * d[0] * d[1]; b[4] += k * d[1] * d[2]; b[5] += k * d[2] * d[0];
+      }
+    }
+    constraintDirs.set(n, [...(constraintDirs.get(n) ?? []), ...dl]);
+  };
   mapped.forEach((ms, si) => {
     const axes = supports[si].axes ?? [true, true, true];
+    const bed = supports[si].bed;
+    // compliant support: bedding modulus of the counterpart over the support area (the penalty stiffness is the cap)
+    let c = 0;
+    if (bed && bed.E > 0) {
+      let area = 0;
+      for (const [gn, w] of ms.weights) if (L0.gridToNode[gn] >= 0) area += w;
+      c = beddingModulus(bed.E, bed.nu, area);
+    }
     for (const [gn, w] of ms.weights) {
       const n = L0.gridToNode[gn];
       if (n < 0) continue;
+      const kPen = ((inp.penaltyAlpha ?? PENALTY_ALPHA) * E * w) / h;
+      if (ms.type === 'fixed' && c > 0) {
+        const dl = AXES.filter((_, d) => axes[d]);
+        if (dl.length) addSpring(si, n, Math.min(kPen, c * w), dl);
+        continue;
+      }
       if (ms.type === 'fixed') {
         const dl: Vec3[] = [];
         for (let d = 0; d < 3; d++) {
@@ -517,18 +545,7 @@ export function runAnalysis(inp: AnalysisInput, progress: ProgressFn = () => {},
       }
       const dl = ms.dirs.get(gn);
       if (!dl) continue;
-      const k = ((inp.penaltyAlpha ?? PENALTY_ALPHA) * E * w) / h;
-      let blk = penalty.get(n);
-      if (!blk) penalty.set(n, (blk = new Float64Array(6)));
-      let own = supportPenalty[si].get(n);
-      if (!own) supportPenalty[si].set(n, (own = new Float64Array(6)));
-      for (const d of dl) {
-        for (const b of [blk, own]) {
-          b[0] += k * d[0] * d[0]; b[1] += k * d[1] * d[1]; b[2] += k * d[2] * d[2];
-          b[3] += k * d[0] * d[1]; b[4] += k * d[1] * d[2]; b[5] += k * d[2] * d[0];
-        }
-      }
-      constraintDirs.set(n, [...(constraintDirs.get(n) ?? []), ...dl]);
+      addSpring(si, n, c > 0 ? Math.min(kPen, c * w) : kPen, dl);
     }
   });
   setPenalty(L0, penalty);
@@ -576,6 +593,11 @@ export function runAnalysis(inp: AnalysisInput, progress: ProgressFn = () => {},
     if (ld.center) smallLoads.push({ nodes: [...nodalF.keys()], radius: ld.radius ?? 0 });
     // a load on less than a voxel is a point load: its compliance contains the (mesh-dependent) indentation
     if (ld.center && (ld.radius ?? 0) < h) caseInfo[c].pointLoad = true;
+    // load through a counterpart: the stamp decides how the force spreads over the face
+    if (ld.via && (ld.kind ?? 'force') === 'force' && nodalF.size > 1) {
+      const spread = stampSpread(nodalF, ld.via, ld.triangles);
+      if (spread) for (const [gn, fv] of spread) nodalF.set(gn, fv);
+    }
     for (const [gn, fv] of nodalF) {
       const n = L0.gridToNode[gn];
       for (let d = 0; d < 3; d++) f[n * 3 + d] += fv[d];
@@ -592,6 +614,30 @@ export function runAnalysis(inp: AnalysisInput, progress: ProgressFn = () => {},
     caseInfo[c].torqueNmm += mag.torqueNmm;
     if (ld.kind !== 'torque') caseInfo[c].totalKg += Math.max(0, ld.kg);
   }
+  /** contact forces of a stamp with the same resultant as the uniform distribution nodalF (null if singular) */
+  function stampSpread(nodalF: Map<number, Vec3>, via: { E: number; nu: number; rigid?: boolean }, tris: number[]): Map<number, Vec3> | null {
+    const gns = [...nodalF.keys()];
+    const F: Vec3 = [0, 0, 0];
+    for (const fv of nodalF.values()) for (let d = 0; d < 3; d++) F[d] += fv[d];
+    const Fm = Math.hypot(F[0], F[1], F[2]);
+    if (!(Fm > 0)) return null;
+    // areas: the uniform distribution is proportional to them; the total from the surface weights of the face
+    const { weights, normals } = surfaceNodeData(grid, mesh, tris);
+    const A = gns.reduce((a, gn) => a + (weights.get(gn) ?? 0), 0);
+    const area = gns.map((gn) => (Math.hypot(...nodalF.get(gn)!) / Fm) * A);
+    const cap = ((inp.penaltyAlpha ?? PENALTY_ALPHA) * E) / h;
+    const c = via.rigid ? cap : Math.min(cap, beddingModulus(via.E, via.nu, A));
+    const gx1 = grid.nx + 1, gy1 = grid.ny + 1;
+    const x = gns.map((gn): Vec3 => [
+      grid.origin[0] + (gn % gx1) * h, grid.origin[1] + (Math.floor(gn / gx1) % gy1) * h, grid.origin[2] + Math.floor(gn / (gx1 * gy1)) * h,
+    ]);
+    const ref: Vec3 = [0, 0, 0];
+    gns.forEach((_, i) => { for (let d = 0; d < 3; d++) ref[d] += (area[i] * x[i][d]) / A; });
+    const out = stampForces(L0, hex.K, E, { nodes: gns.map((gn) => L0.gridToNode[gn]), area, x, k: gns.map(() => c), n: gns.map((gn) => normalize(normals.get(gn) ?? [0, 0, 1])), F, ref }, tol);
+    if (!out) return null;
+    return new Map(gns.map((gn, i) => [gn, out[i]]));
+  }
+
   // Self weight (mass normalised to the exact mesh volume)
   const rho = densityToTonPerMm3(material.density);
   let fG: Float64Array | null = null;
@@ -731,6 +777,7 @@ export function runAnalysis(inp: AnalysisInput, progress: ProgressFn = () => {},
   };
   const clampNodes = new Set<number>();
   mapped.forEach((ms, si) => {
+    // also with a compliant (bedded) clamp: the rim stays a bonded corner whose peak grows with refinement
     if (ms.type !== 'fixed' || (supports[si].axes ?? [true, true, true]).filter(Boolean).length < 2) return;
     const own = new Set<number>();
     for (const gn of ms.weights.keys()) if (L0.gridToNode[gn] >= 0) own.add(gn);
