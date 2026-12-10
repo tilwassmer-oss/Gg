@@ -317,6 +317,7 @@ export function ResultPanel(props: {
               <tr><td>{t('details.dofs')}</td><td>{res.dofs.toLocaleString()}</td></tr>
               <tr><td>{t('details.iterations')}</td><td>{res.iterations}</td></tr>
               <tr><td>{t('details.time')}</td><td>{fmt(res.seconds, 1)} s</td></tr>
+              <tr><td>{t('details.threads')} <Info text={t('details.threadsHelp')} /></td><td>{res.threads ?? 1}</td></tr>
             </tbody>
           </table>
           <h3>{t('conv.title')} <Info text={t('conv.help')} /></h3>

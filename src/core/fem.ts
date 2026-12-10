@@ -45,6 +45,18 @@ export interface Level {
   /** penalty springs: node ids and symmetric 3x3 blocks (xx, yy, zz, xy, yz, zx) */
   penNode: Int32Array;
   penS: Float64Array;
+  /** parallel y = K_el x (set by a MatvecPool); without it the element loop runs on this thread */
+  par?: (x: Float64Array, y: Float64Array) => void;
+}
+
+/**
+ * Runs the element loop of the matrix–vector product on several threads (review D1.1). `attach` is called once the
+ * hierarchy is built and may set `Level.par`; `release` removes it again. Implemented in src/worker/pool.ts.
+ */
+export interface MatvecPool {
+  readonly threads: number;
+  attach(levels: Level[]): void;
+  release(): void;
 }
 
 /** Set penalty springs from a node -> 6-component block map. */
@@ -140,7 +152,7 @@ const kernelCache = new WeakMap<Float64Array, Kernel>();
  * matrix entries as constants (about 3x faster than a generic loop). Falls back to a loop if
  * runtime code generation is not allowed (CSP).
  */
-function kernelFor(K1: Float64Array): Kernel {
+export function kernelFor(K1: Float64Array): Kernel {
   let k = kernelCache.get(K1);
   if (k) return k;
   try {
@@ -191,8 +203,11 @@ export function elasticForce(L: Level, x: Float64Array, y: Float64Array): void {
 
 /** y = K x (fixed DOFs: x assumed 0, y set to 0). */
 export function matvec(L: Level, x: Float64Array, y: Float64Array): void {
-  y.fill(0);
-  kernelFor(L.K1)(L.elNodes, L.elW, L.nEl, L.scale, x, y);
+  if (L.par) L.par(x, y);
+  else {
+    y.fill(0);
+    kernelFor(L.K1)(L.elNodes, L.elW, L.nEl, L.scale, x, y);
+  }
   if (L.penNode.length) applyPenalty(L, x, y);
   const fixed = L.fixed;
   for (let i = 0; i < y.length; i++) if (fixed[i]) y[i] = 0;
@@ -327,7 +342,7 @@ export const COARSEST_MAX_DOFS = 900;
 const DENSE_MAX_DOFS = 2400;
 
 /** Build the multigrid hierarchy from a fine level whose `fixed` is already set. */
-export function buildHierarchy(fine: Level, Ke1: Float64Array, E: number): Level[] {
+export function buildHierarchy(fine: Level, Ke1: Float64Array, E: number, pool?: MatvecPool): Level[] {
   computeDiag(fine);
   const levels = [fine];
   let cur = fine;
@@ -338,6 +353,7 @@ export function buildHierarchy(fine: Level, Ke1: Float64Array, E: number): Level
     levels.push(next);
     cur = next;
   }
+  pool?.attach(levels);
   for (const L of levels) L.lmax = estimateLmax(L);
   if (cur.nNodes * 3 <= DENSE_MAX_DOFS) factorCoarsest(cur);
   return levels;

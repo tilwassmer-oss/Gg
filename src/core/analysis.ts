@@ -6,7 +6,7 @@ import { cellWeights, extrapolateToSurface, type PrintStructure } from './fill';
 import { gridNodeIndex, unmappedTriangles } from './bc';
 import { DEFAULT_LIMITS, type Limits, type Rating } from './evaluate';
 import { evaluateScenario, RESULT_VERSION, type CaseFields, type CaseInfo, type ResultData } from './whatif';
-import { buildHierarchy, buildLevel, elasticForce, setPenalty, solvePCG, type Level } from './fem';
+import { buildHierarchy, buildLevel, elasticForce, setPenalty, solvePCG, type Level, type MatvecPool } from './fem';
 import { distributeLoad, loadIsActive, loadMagnitude, type LoadInput } from './loads';
 import { mapSupport, PENALTY_ALPHA, rigidRank, type SupportInput } from './supports';
 import { buildHex8, type Hex8 } from './hex8';
@@ -358,7 +358,7 @@ function normalize(d: Vec3): Vec3 {
   return [d[0] / l, d[1] / l, d[2] / l];
 }
 
-export function runAnalysis(inp: AnalysisInput, progress: ProgressFn = () => {}): AnalysisResult {
+export function runAnalysis(inp: AnalysisInput, progress: ProgressFn = () => {}, opts: { pool?: MatvecPool } = {}): AnalysisResult {
   const t0 = performance.now();
   const { mesh, material } = inp;
   const limits = inp.limits ?? DEFAULT_LIMITS;
@@ -525,7 +525,7 @@ export function runAnalysis(inp: AnalysisInput, progress: ProgressFn = () => {})
       }
     }
   }
-  const levels = buildHierarchy(L0, hex.K, E);
+  const levels = buildHierarchy(L0, hex.K, E, opts.pool);
 
   const logTol = Math.log(tol);
   let iterations = 0;
@@ -550,6 +550,7 @@ export function runAnalysis(inp: AnalysisInput, progress: ProgressFn = () => {})
     return u;
   });
   const uG = fG ? solve(fG, 'solveWeight') : null;
+  opts.pool?.release();
 
   // Force of the part on each support: fixed DOFs f − K_el u − S u, penalty supports S_s u
   const reactionOf = (f: Float64Array, uu: Float64Array): Vec3[] => {

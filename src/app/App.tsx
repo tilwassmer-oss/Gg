@@ -15,7 +15,7 @@ import type { SupportType } from '../core/supports';
 import { evaluateScenario, factors, loadScaling, RESULT_VERSION, scaleResult, type ScalableLoad } from '../core/whatif';
 import { fmt, getLang, onLangChange, setLang, t, help, type Key } from '../i18n';
 import { Viewer, type ArrowSpec, type Marking } from '../viewer/viewer';
-import type { PublicResult, WorkerOut } from '../worker/analysis.worker';
+import type { PublicResult, WorkerIn, WorkerOut } from '../worker/analysis.worker';
 import { exampleBracket } from './examples';
 import { importFile } from './importers';
 import { matDesc, matName } from './materialText';
@@ -129,6 +129,12 @@ interface BandRun {
 }
 
 let nextId = 1;
+
+/** ?threads=N limits the solver threads (e.g. 1 to compare with the single-threaded solver) */
+const THREADS = (() => {
+  const n = Number(new URLSearchParams(typeof location === 'undefined' ? '' : location.search).get('threads'));
+  return Number.isInteger(n) && n > 0 ? n : undefined;
+})();
 
 /** identity of a triangle selection (arrays are replaced, never mutated, when a region changes) */
 const regionIds = new WeakMap<number[], number>();
@@ -854,7 +860,7 @@ export function App() {
       w.terminate();
       onError(t('error.generic', { msg: e.message }));
     };
-    w.postMessage({ type: 'run', input });
+    w.postMessage({ type: 'run', input, threads: THREADS } satisfies WorkerIn);
     return w;
   }
 

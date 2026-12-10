@@ -402,5 +402,7 @@
   "conv.oscillating": "Keine klare Tendenz: Die Netze streuen um {pct} %. Das ist die Unsicherheit durch das Würfelraster.",
   "conv.converging": "Konvergiert mit beobachteter Ordnung p = {p}. Extrapoliert auf ein unendlich feines Netz: SF ≈ {sf}.",
   "conv.diverging": "Nicht konvergent (p = {p}): Die Spitzenspannung wächst mit jedem feineren Netz. Typisch für eine scharfe Innenecke – dort hilft nur ein Radius im Modell.",
-  "conv.disp": "Verformung: {pct} % Streuung."
+  "conv.disp": "Verformung: {pct} % Streuung.",
+  "details.threads": "Rechenkerne",
+  "details.threadsHelp": "Der Löser verteilt die Rechnung auf mehrere Prozessorkerne, wenn der Browser das erlaubt (geteilter Speicher). Sonst rechnet er auf einem Kern – das Ergebnis ist dasselbe, nur langsamer."
 }

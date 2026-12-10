@@ -84,6 +84,10 @@ await page.locator('table.conv + p').waitFor({ timeout: 180000 });
 const convRows = await page.locator('table.conv tbody tr').count();
 const conv = (await page.locator('table.conv').innerText()) + ' ' + (await page.locator('table.conv + p').innerText());
 const accuracy = await page.locator('.verdict .accuracy').innerText();
+const threadsRow = await page.locator('table.values tr', { hasText: 'Rechenkerne' }).innerText();
+const threads = Number(threadsRow.replace(/\D+/g, ''));
+const isolated = await page.evaluate(() => crossOriginIsolated);
+console.log('threads:', threads, 'isolated:', isolated);
 console.log('accuracy:', accuracy);
 console.log('convergence:', conv.replace(/\s+/g, ' '));
 await page.screenshot({ path: `${out}/adv-conv.png` });
@@ -131,6 +135,7 @@ const checks = {
   envelope: /Maßgebend: Lastfall/.test(verdict),
   supportSum: Math.abs(-fz - (50 + weightN)) < 0.5,
   probes: probeRows === 2,
+  multiThread: isolated && threads > 1,
   convergence: convRows === 3 && /Netz|konverg|streuen/i.test(conv) && accuracy.length > 0,
   essential: tabsGone && /erweiterte Einstellung/.test(chip),
   slider: /100/.test(sliderLabel),

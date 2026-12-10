@@ -402,5 +402,7 @@
   "conv.oscillating": "No clear trend: the meshes scatter by {pct} %. This is the uncertainty from the voxel grid.",
   "conv.converging": "Converges with observed order p = {p}. Extrapolated to an infinitely fine mesh: SF ≈ {sf}.",
   "conv.diverging": "Not convergent (p = {p}): the peak stress grows with every finer mesh. Typical of a sharp inner corner – only a fillet in the model helps.",
-  "conv.disp": "Displacement: {pct} % scatter."
+  "conv.disp": "Displacement: {pct} % scatter.",
+  "details.threads": "Solver threads",
+  "details.threadsHelp": "The solver spreads the work over several processor cores if the browser allows it (shared memory). Otherwise it uses one core – same result, just slower."
 }
