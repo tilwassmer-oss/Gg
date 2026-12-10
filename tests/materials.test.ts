@@ -119,3 +119,20 @@ describe('project files', () => {
     expect(withCategory(q.material)).toMatchObject({ category: 'plastic', process: 'fdm' });
   });
 });
+
+describe('material texts', () => {
+  it('every default material has a name and a short description in German and English', async () => {
+    const { dictionaries } = await import('../src/i18n');
+    for (const lang of ['de', 'en'] as const) {
+      const d = dictionaries[lang] as Record<string, string>;
+      for (const m of DEFAULT_MATERIALS) {
+        expect(d[`mat.${m.id}`], `${lang} ${m.id}`).toBeTruthy();
+        const desc = d[`mat.${m.id}.desc`];
+        expect(desc, `${lang} ${m.id}.desc`).toBeTruthy();
+        // one or two short statements
+        expect(desc.split(/[.!]\s/).length).toBeLessThanOrEqual(2);
+        expect(desc.length).toBeLessThan(110);
+      }
+    }
+  });
+});

@@ -344,7 +344,7 @@ export class Viewer {
       this.bed.add(o);
     }
     this.bed.add(arrow);
-    this.floor.visible = false;
+    // the floor grid and the axis cross stay: orientation and scale are still needed when a print bed is shown
   }
 
   showFloor(on: boolean): void {

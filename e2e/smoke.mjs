@@ -66,9 +66,11 @@ console.log('current material row:', current.replace(/\s+/g, ' '));
 await page.getByRole('button', { name: 'Zug/Druck' }).click();
 await page.waitForTimeout(200);
 await page.screenshot({ path: `${out}/tc.png` });
-await page.getByRole('button', { name: 'Reserve' }).click();
+const noReserveView = (await page.getByRole('button', { name: 'Reserve', exact: true }).count()) === 0;
+await page.getByLabel(/Halterungen & Lasten/).uncheck();
 await page.waitForTimeout(200);
-await page.screenshot({ path: `${out}/safety.png` });
+await page.screenshot({ path: `${out}/no-bc.png` });
+await page.getByLabel(/Halterungen & Lasten/).check();
 await page.getByRole('button', { name: 'Spannung' }).click();
 await page.getByRole('group', { name: 'Schnitt' }).getByRole('button', { name: 'Y' }).click();
 await page.waitForTimeout(300);
@@ -120,12 +122,16 @@ await page.getByLabel(/Wände & Infill/).check();
 const fillShown = (await page.locator('.fill-row').count()) === 1;
 await page.getByLabel(/Wände & Infill/).uncheck();
 // metals: no 3D printing – the print area disappears and comes back with a plastic
-const matSelect = page.locator('section select').first();
-await matSelect.selectOption({ label: 'Baustahl S235' });
-await page.waitForTimeout(200);
+const pickMaterial = async (cat, name) => {
+  await page.locator('.mat-pick').click();
+  const head = page.locator('.mat-cat-head', { hasText: cat });
+  if ((await head.getAttribute('aria-expanded')) !== 'true') await head.click();
+  await page.locator('.mat-item', { hasText: name }).first().click();
+  await page.waitForTimeout(200);
+};
+await pickMaterial(/^Metalle/, 'Baustahl S235');
 const steelNoPrint = (await page.locator('.print-toggle').count()) === 0 && (await page.locator('.print-box').count()) === 0;
-await matSelect.selectOption({ label: 'PLA' });
-await page.waitForTimeout(200);
+await pickMaterial(/FDM/, /^PLA/);
 const plaPrintBack = (await page.locator('.print-box').count()) === 1;
 await page.screenshot({ path: `${out}/point-print.png` });
 await page.getByRole('button', { name: 'Berechnen' }).click();
@@ -162,7 +168,7 @@ const checks = {
   absSelected: /ABS/.test(current),
   reopened: noResultBefore && /Hält|Reserve|Bricht/.test(reopened),
   english: en === 'Edit',
-  fillHidden, expBadge, fillShown, solidResult, steelNoPrint, plaPrintBack,
+  noReserveView, fillHidden, expBadge, fillShown, solidResult, steelNoPrint, plaPrintBack,
 };
 console.log(checks);
 if (Object.values(checks).some((v) => !v)) process.exit(1);

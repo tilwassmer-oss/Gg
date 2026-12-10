@@ -7,21 +7,21 @@ import { dispAt, stressAt, type Factors, type ResultData } from '../core/whatif'
 export type Field =
   | 'vm' | 'tc' | 's1' | 's3' | 'sx' | 'sy' | 'sz' | 'strain' | 'layer'
   | 'disp' | 'ux' | 'uy' | 'uz'
-  | 'safety' | 'util';
+  | 'util';
 export type Axis = 0 | 1 | 2;
 
 /** Fields offered in essential mode. */
-export const BASIC_FIELDS: Field[] = ['util', 'vm', 'tc', 'disp', 'safety'];
-export const ADVANCED_FIELDS: Field[] = ['util', 'vm', 'tc', 's1', 's3', 'sx', 'sy', 'sz', 'strain', 'layer', 'disp', 'ux', 'uy', 'uz', 'safety'];
+export const BASIC_FIELDS: Field[] = ['util', 'vm', 'tc', 'disp'];
+export const ADVANCED_FIELDS: Field[] = ['util', 'vm', 'tc', 's1', 's3', 'sx', 'sy', 'sz', 'strain', 'layer', 'disp', 'ux', 'uy', 'uz'];
 
 /** Signed fields get a symmetric, diverging colour scale. */
 export const SIGNED: Record<Field, boolean> = {
   vm: false, tc: true, s1: true, s3: true, sx: true, sy: true, sz: true, strain: true, layer: false,
-  disp: false, ux: true, uy: true, uz: true, safety: false, util: false,
+  disp: false, ux: true, uy: true, uz: true, util: false,
 };
 export const UNIT: Record<Field, string> = {
   vm: 'MPa', tc: 'MPa', s1: 'MPa', s3: 'MPa', sx: 'MPa', sy: 'MPa', sz: 'MPa', strain: '%', layer: 'MPa',
-  disp: 'mm', ux: 'mm', uy: 'mm', uz: 'mm', safety: '', util: '%',
+  disp: 'mm', ux: 'mm', uy: 'mm', uz: 'mm', util: '%',
 };
 /** Fields with a fixed colour scale (not scaled to the result). */
 export const FIXED_RANGE: Partial<Record<Field, [number, number]>> = { util: [0, 100] };
@@ -60,7 +60,6 @@ export function fieldValue(field: Field, s: Float64Array, u: Float64Array, c: Fi
     case 'ux': return u[0];
     case 'uy': return u[1];
     case 'uz': return u[2];
-    case 'safety': return localSafety(s, c);
     case 'util': return utilization(s, c) * 100;
   }
 }
@@ -111,12 +110,6 @@ export function rampCss(stops: [number, RGB][]): string {
   const c = (v: RGB) => `rgb(${v.map((x) => Math.round(x * 255)).join(',')})`;
   return `linear-gradient(90deg, ${stops.map(([t, v]) => `${c(v)} ${(t * 100).toFixed(0)}%`).join(', ')})`;
 }
-export const SAFETY_RGB: Record<'green' | 'yellow' | 'red', RGB> = {
-  green: [0.18, 0.62, 0.27],
-  yellow: [0.94, 0.71, 0.0],
-  red: [0.88, 0.19, 0.19],
-};
-const GREY: RGB = [0.78, 0.8, 0.83];
 
 function interp(stops: [number, RGB][], t: number, out: Float32Array, o: number): void {
   const x = t > 0 ? (t < 1 ? t : 1) : 0;
@@ -135,16 +128,9 @@ export interface ColorScale {
   min: number;
   max: number;
   limits: Limits;
-  /** safety view: grey out everything with a local safety factor at or above this value */
-  sfBelow: number | null;
 }
 
 export function colorize(sc: ColorScale, v: number, out: Float32Array, o: number): void {
-  if (sc.field === 'safety') {
-    if (sc.sfBelow !== null && v >= sc.sfBelow) { out.set(GREY, o); return; }
-    out.set(v >= sc.limits.green ? SAFETY_RGB.green : v >= sc.limits.yellow ? SAFETY_RGB.yellow : SAFETY_RGB.red, o);
-    return;
-  }
   const t = sc.max > sc.min ? (v - sc.min) / (sc.max - sc.min) : 0;
   interp(sc.field === 'util' ? UTIL_STOPS : SIGNED[sc.field] ? DIVERGING : STOPS, t, out, o);
 }
@@ -168,7 +154,6 @@ export function displaySource(d: ResultData, ci: number): FieldSource {
  * max displacement); excluded spots (clamp rims, point-load indentation) are shown grey or clipped.
  */
 export function autoRange(d: ResultData, ci: number, field: Field, f: Factors, c: FieldContext): [number, number] {
-  if (field === 'safety') return [0, 1];
   const fixed = FIXED_RANGE[field];
   if (fixed) return fixed;
   const src = nodeSource(d, ci);

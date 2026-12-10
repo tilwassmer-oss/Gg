@@ -5,9 +5,10 @@ import type { Material } from '../core/materials';
 import { G_N_PER_KG, printable } from '../core/materials';
 import type { Vec3 } from '../core/mesh';
 import { compareMaterials, factors, reactionsFor, type CaseSel, type Evaluation, type Stiffness } from '../core/whatif';
-import { fmt, t, type Key } from '../i18n';
+import { fmt, help, t, type Key } from '../i18n';
 import type { PublicResult } from '../worker/analysis.worker';
 import { Info } from './Info';
+import { matName } from './materialText';
 import { Icon } from './icons';
 import {
   ADVANCED_FIELDS, BASIC_FIELDS, rampCss, SIGNED, UNIT, UTIL_STOPS, probeValues,
@@ -24,15 +25,16 @@ export interface ViewState {
   deformed: boolean;
   /** draw the deformation 1:1 instead of exaggerated */
   trueScale: boolean;
+  /** show supports and load arrows on the result */
+  showBC: boolean;
   section: { axis: Axis; at: number } | null;
   /** manual colour range, null = automatic */
   scale: { min: number; max: number } | null;
-  sfBelow: number | null;
   probeMode: boolean;
 }
 
 export const initialView = (advanced = false): ViewState => ({
-  factor: 1, caseSel: 0, field: advanced ? 'vm' : 'util', deformed: true, trueScale: false, section: null, scale: null, sfBelow: null, probeMode: false,
+  factor: 1, caseSel: 0, field: advanced ? 'vm' : 'util', deformed: true, trueScale: false, showBC: true, section: null, scale: null, probeMode: false,
 });
 
 export interface Convergence {
@@ -121,8 +123,23 @@ export function ResultPanel(props: {
   const setFactor = (f: number) => props.onView({ ...view, factor: Math.max(0, f) });
   const total = inForce ? caseInfo.totalKg : 1;
 
-  // plain-language verdict: how many times the current load the part takes before it may break
-  const times = hf !== null && Number.isFinite(hf) ? hf : ev.safetyFactor;
+  // plain-language verdict: how many times the load set now (incl. the what-if factor) the part takes before it may break
+  const lam = advanced ? view.factor : 1;
+  const times = hf !== null && Number.isFinite(hf) && lam > 0 ? hf / lam : ev.safetyFactor;
+  const loadText = () => {
+    if (sel === 'envelope') return t('result.loadCases', { n: cases.length });
+    const parts: string[] = [];
+    const amount = (l: number) => [
+      caseInfo.totalKg > 0 ? fmtForce(caseInfo.totalKg * l, unit) : '',
+      caseInfo.torqueNmm > 0 ? `${fmt((caseInfo.torqueNmm / 1000) * l, 2)} N·m` : '',
+    ].filter(Boolean).join(' + ');
+    const now = amount(lam);
+    if (now) parts.push(now);
+    if (d.base.selfWeight) parts.push(t('result.selfWeight'));
+    if (!parts.length) return null;
+    const v = parts.join(' + ');
+    return Math.abs(lam - 1) > 1e-9 && now ? t('result.loadScaled', { v, c: amount(1) }) : t('result.loadUsed', { v });
+  };
   const vkey = ev.failsUnderOwnWeight ? 'own' : ev.rating === 'red' ? (times < 1 ? 'breaks' : 'red') : ev.rating;
   const half = Math.abs(props.limits.green - 2) < 1e-9;
   const breakText = () => {
@@ -140,13 +157,13 @@ export function ResultPanel(props: {
     <section>
       <table class="values">
         <tbody>
-          <tr><td>{t('result.maxStress')} <Info text={t('result.maxStressHelp')} /></td><td>{fmt(ev.maxStress, 2)} MPa</td></tr>
-          <tr><td>{t('result.allowable')} <Info text={t('result.allowableHelp')} /></td><td>{fmt(ev.allowable, 1)} MPa</td></tr>
+          <tr><td>{t('result.maxStress')} <Info text={help('result.maxStressHelp', !advanced)} /></td><td>{fmt(ev.maxStress, 2)} MPa</td></tr>
+          <tr><td>{t('result.allowable')} <Info text={help('result.allowableHelp', !advanced)} /></td><td>{fmt(ev.allowable, 1)} MPa</td></tr>
           {ev.maxLayerStress !== null && (
             <tr><td>{t('layer.stress')}</td><td>{fmt(ev.maxLayerStress, 2)} / {fmt(ev.layerAllowable!, 1)} MPa</td></tr>
           )}
           <tr><td>{t('result.disp')}</td><td>{fmt(ev.maxDisplacement, 3)} mm</td></tr>
-          {advanced && <tr><td>{t('result.sf')} <Info text={t('result.sfHelp', { green: fmt(props.limits.green, 1), yellow: fmt(props.limits.yellow, 1) })} /></td><td>{fmtSf(ev.safetyFactor)}</td></tr>}
+          {advanced && <tr><td>{t('result.sf')} <Info text={help('result.sfHelp', !advanced, { green: fmt(props.limits.green, 1), yellow: fmt(props.limits.yellow, 1) })} /></td><td>{fmtSf(ev.safetyFactor)}</td></tr>}
           {advanced && <tr><td>{t('result.stiffness')} <Info text={t('result.stiffnessHelp')} /></td><td>{fmtStiffness(ev.stiffness)}</td></tr>}
           <tr><td>{t('result.mass')}</td><td>{fmt(ev.massG, 1)} g</td></tr>
         </tbody>
@@ -172,9 +189,10 @@ export function ResultPanel(props: {
 
       {props.infill && (
         <p class="exp-note"><span class="exp-badge">{t('print.experimental')}</span>{t('result.infillNote')}
-          <Info text={t('print.fillExperimental')} align="right" /></p>
+          <Info text={help('print.fillExperimental', !advanced)} align="right" /></p>
       )}
       <section class={`verdict ${ev.rating}`}>
+        {loadText() && <p class="load-used"><Icon name="loads" size={15} />{loadText()}</p>}
         <div class="light">
           {(['red', 'yellow', 'green'] as const).map((c) => (
             <span class={`lamp ${c} ${ev.rating === c ? 'on' : ''}`}>{ev.rating === c && <Icon name={RATING_ICON[c]} size={14} />}</span>
@@ -186,10 +204,10 @@ export function ResultPanel(props: {
         </p>
         {breakText() && (
           <div class="limits">
-            <div class="limit-row"><span class="limit-ic break"><Icon name="warn" size={14} /></span><span>{breakText()}</span><Info text={t('result.breakHelp')} /></div>
+            <div class="limit-row"><span class="limit-ic break"><Icon name="warn" size={14} /></span><span>{breakText()}</span><Info text={help('result.breakHelp', !advanced)} /></div>
             {recText() && (
               <div class="limit-row"><span class="limit-ic ok"><Icon name="check" size={14} /></span><span>{recText()}</span>
-                <Info text={half ? t('result.recHelpHalf') : t('result.recHelp', { g: fmt(props.limits.green, 1) })} /></div>
+                <Info text={half ? help('result.recHelpHalf', !advanced) : help('result.recHelp', !advanced, { g: fmt(props.limits.green, 1) })} /></div>
             )}
           </div>
         )}
@@ -284,7 +302,7 @@ export function ResultPanel(props: {
       )}
 
       <section>
-        <h3>{t('compare.title')} <Info text={t('compare.help')} /></h3>
+        <h3>{t('compare.title')} <Info text={help('compare.help', !advanced)} /></h3>
         <table class="compare">
           <thead>
             <tr><th>{t('material.name')}</th><th>{advanced ? t('compare.sf') : t('compare.reserve')}</th><th>{t('compare.holds')}</th><th>{t('compare.disp')}</th></tr>
@@ -292,7 +310,7 @@ export function ResultPanel(props: {
           <tbody>
             {rows.filter((r) => showAllMat || r.material.id === props.material.id).map((r) => (
               <tr class={`${r.material.id === props.material.id ? 'current' : ''}`} title={t('compare.pick')} onClick={() => props.onMaterial(r.material.id)}>
-                <td><span class={`chip mark ${r.rating}`} title={t(`verdict.${r.rating}` as Key)}><Icon name={RATING_ICON[r.rating]} size={10} /></span>{r.material.name}</td>
+                <td><span class={`chip mark ${r.rating}`} title={t(`verdict.${r.rating}` as Key)}><Icon name={RATING_ICON[r.rating]} size={10} /></span>{matName(r.material)}</td>
                 <td>{advanced ? fmtSf(r.safetyFactor) : r.holdsFactor !== null && Number.isFinite(r.holdsFactor) ? `${fmt(r.holdsFactor, 1)}×` : fmtSf(r.safetyFactor)}</td>
                 <td>{r.holdsFactor === null ? '–' : r.failsUnderOwnWeight ? '0' : !Number.isFinite(r.holdsFactor) ? '∞'
                   : r.holdsKg !== null && inForce ? fmtForce(r.holdsKg, unit) : `${fmt(r.holdsFactor * 100, 0)} %`}</td>
@@ -457,14 +475,19 @@ export function ViewBar(props: {
           </div>
         )}
         <label class="check">
-          <input type="checkbox" checked={view.deformed} onChange={(e) => set({ deformed: (e.target as HTMLInputElement).checked })} />
-          {t('result.showDeformed')}
+          <input type="checkbox" checked={view.showBC} onChange={(e) => set({ showBC: (e.target as HTMLInputElement).checked })} />
+          {t('result.showBC')}
         </label>
-        {view.deformed && (
+        <label class={`check ${sec ? 'disabled' : ''}`} title={sec ? t('result.deformedSection') : undefined}>
+          <input type="checkbox" checked={view.deformed && !sec} disabled={!!sec} onChange={(e) => set({ deformed: (e.target as HTMLInputElement).checked })} />
+          {t('result.showDeformed')}
+          {sec && <span class="muted small"> ({t('result.deformedSection')})</span>}
+        </label>
+        {view.deformed && !sec && (
           <span class="seg deform-info">
             <span class="seg-label">{props.deformFactor > 1 ? t('view.exaggerated', { f: fmt(props.deformFactor, 0) }) : t('view.trueScale')}
               {' · '}{t('view.maxDisp', { v: fmt(props.maxDisp, props.maxDisp >= 1 ? 2 : 3) })}</span>
-            <button class={view.trueScale ? 'on' : ''} aria-pressed={view.trueScale} onClick={() => set({ trueScale: !view.trueScale })}>1:1</button>
+            {advanced && <button class={view.trueScale ? 'on' : ''} aria-pressed={view.trueScale} onClick={() => set({ trueScale: !view.trueScale })}>1:1</button>}
           </span>
         )}
         <div class="seg" role="group" aria-label={t('view.section')}>
@@ -479,7 +502,7 @@ export function ViewBar(props: {
               {'XYZ'[a]}
             </button>
           ))}
-          <Info text={t('view.sectionHelp')} />
+          <Info text={help('view.sectionHelp', !advanced)} />
         </div>
         {sec && (
           <input class="section-slider" type="range" min={lo} max={hi} step={(hi - lo) / 400} value={sec.at}
@@ -493,24 +516,7 @@ export function ViewBar(props: {
         )}
       </div>
       <div class="legend-box">
-        {view.field === 'safety' ? (
-          <>
-            <div class="legend safety">
-              <span><span class="chip green" />{t('legend.safe', { v: fmt(props.limits.green, 1) })}</span>
-              <span><span class="chip yellow" />{t('legend.tight', { a: fmt(props.limits.yellow, 1), b: fmt(props.limits.green, 1) })}</span>
-              <span><span class="chip red" />{t('legend.critical', { v: fmt(props.limits.yellow, 1) })}</span>
-            </div>
-            {advanced && (
-              <label class="legend-opt">
-                <input type="checkbox" checked={view.sfBelow !== null} onChange={(e) => set({ sfBelow: (e.target as HTMLInputElement).checked ? props.limits.green : null })} />
-                {t('legend.sfBelow')}
-                {view.sfBelow !== null && (
-                  <input type="number" step={0.1} min={0.1} value={view.sfBelow} onChange={(e) => set({ sfBelow: Math.max(0.1, +(e.target as HTMLInputElement).value || 1) })} />
-                )}
-              </label>
-            )}
-          </>
-        ) : (
+        {(
           <>
             <div class="legend">
               {view.field === 'tc' && <b class="lg-word comp">{t('legend.compression')}</b>}
@@ -526,10 +532,10 @@ export function ViewBar(props: {
                 <span class="lg-allow">{t(props.allowable > max ? 'legend.allowableAbove' : 'legend.allowable', { v: fmt(props.allowable, 1) })}</span>
               )}
               {view.field === 'tc' && <b class="lg-word tens">{t('legend.tension')}</b>}
-              <Info text={t(view.field === 'vm' ? 'legend.stressHelp' : view.field === 'disp' ? 'legend.dispHelp' : view.field === 'util' ? 'legend.utilHelp' : `field.${view.field}Help` as Key)} align="right" up />
+              <Info text={help(view.field === 'vm' ? 'legend.stressHelp' : view.field === 'disp' ? 'legend.dispHelp' : view.field === 'util' ? 'legend.utilHelp' : `field.${view.field}Help` as Key, !advanced)} align="right" up />
             </div>
             {props.hasExcluded && !['disp', 'ux', 'uy', 'uz'].includes(view.field) && (
-              <div class="legend-opt"><span class="chip excluded" />{t('legend.excluded')}<Info text={t('legend.excludedHelp')} align="right" up /></div>
+              <div class="legend-opt"><span class="chip excluded" />{t('legend.excluded')}<Info text={help('legend.excludedHelp', !advanced)} align="right" up /></div>
             )}
             {advanced && (
               <div class="legend-opt">

@@ -12,6 +12,14 @@ const MARGIN = 8;
  * it is never cut off by the side panel or hidden behind the 3D view. The button scales with the
  * font size of the text it belongs to.
  */
+/** "i" drawn as a path, so it sits exactly in the middle of its circle whatever the font and line height */
+const INFO_GLYPH = (
+  <svg viewBox="0 0 16 16" width="100%" height="100%">
+    <circle cx="8" cy="4.6" r="1.25" fill="currentColor" />
+    <path d="M8 7.4v4.8" stroke="currentColor" stroke-width="2" stroke-linecap="round" fill="none" />
+  </svg>
+);
+
 export function Info(props: { text: string; label?: ComponentChildren; class?: string; align?: 'left' | 'right'; up?: boolean }) {
   const [open, setOpen] = useState(false);
   const btn = useRef<HTMLButtonElement>(null);
@@ -63,8 +71,8 @@ export function Info(props: { text: string; label?: ComponentChildren; class?: s
         aria-expanded={open}
         onClick={(e) => { e.stopPropagation(); setOpen(!open); }}
       >
-        {props.label ?? 'i'}
-        {props.label && <span class="info-i">i</span>}
+        {props.label}
+        <span class={props.label ? 'info-i' : 'info-glyph'} aria-hidden="true">{INFO_GLYPH}</span>
       </button>
       {open && createPortal(
         <span ref={pop} class="popover" role="tooltip"

@@ -19,7 +19,7 @@ describe('utilisation field', () => {
 
   it('has a fixed scale 0 … 100 %; red only at or above 100 %', () => {
     expect(FIXED_RANGE.util).toEqual([0, 100]);
-    const sc = { field: 'util' as const, min: 0, max: 100, limits: DEFAULT_LIMITS, sfBelow: null };
+    const sc = { field: 'util' as const, min: 0, max: 100, limits: DEFAULT_LIMITS };
     const red = UTIL_STOPS[UTIL_STOPS.length - 1][1];
     const c = new Float32Array(3);
     const isRed = () => Math.abs(c[0] - red[0]) < 0.02 && Math.abs(c[1] - red[1]) < 0.02 && Math.abs(c[2] - red[2]) < 0.02;

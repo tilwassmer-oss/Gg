@@ -13,11 +13,12 @@ import {
 } from '../core/mesh';
 import type { SupportType } from '../core/supports';
 import { evaluateScenario, factors, loadScaling, RESULT_VERSION, scaleResult, type ScalableLoad } from '../core/whatif';
-import { fmt, getLang, onLangChange, setLang, t, type Key } from '../i18n';
+import { fmt, getLang, onLangChange, setLang, t, help, type Key } from '../i18n';
 import { Viewer, type ArrowSpec, type Marking } from '../viewer/viewer';
 import type { PublicResult, WorkerOut } from '../worker/analysis.worker';
 import { exampleBracket } from './examples';
 import { importFile } from './importers';
+import { matDesc, matName } from './materialText';
 import { analysisPrint, DEFAULT_FILL, layerDirection, legacyFillEnabled, presetOf, PRINT_PRESETS, samePrint, type PrintPreset } from './printSetup';
 import { Info } from './Info';
 import { regionCentroidNormal, SUPPORT_COLORS, supportGlyph } from './glyphs';
@@ -25,7 +26,7 @@ import { Icon, StepIcon, type IconName } from './icons';
 import { decodeProject, download, encodeProject, isProjectFile, PROJECT_EXT, ProjectError, type ProjectData } from './project';
 import { initialView, ResultPanel, ViewBar, type Convergence, type ForceUnit, type ViewState } from './ResultScreen';
 import {
-  autoRange, axisRange, BASIC_FIELDS, deformScale, displayExcluded, nodeLookup, probeValues, sectionView, surfaceView, type FieldContext, type Probe,
+  ADVANCED_FIELDS, autoRange, axisRange, BASIC_FIELDS, deformScale, displayExcluded, nodeLookup, probeValues, sectionView, surfaceView, type FieldContext, type Probe,
 } from './resultView';
 import { loadLimits, loadMaterials, saveLimits, saveMaterials, validMaterial } from './storage';
 
@@ -380,7 +381,7 @@ export function App() {
   const lookup = useMemo(() => (result ? nodeLookup(result.data) : null), [result]);
   const size = useMemo(() => (model ? modelSize(model.mesh) : 1), [model]);
   const excluded = useMemo(() => (result && lookup ? displayExcluded(result.data, lookup) : null), [result, lookup]);
-  const field = view.field === 'layer' && !layerVec ? 'vm' : !advanced && !BASIC_FIELDS.includes(view.field) ? 'util' : view.field;
+  const field = view.field === 'layer' && !layerVec ? 'vm' : !(advanced ? ADVANCED_FIELDS : BASIC_FIELDS).includes(view.field) ? 'util' : view.field;
   const range = useMemo<[number, number]>(() => {
     if (!result || !fieldContext || !ev) return [0, 1];
     if (field === 'vm') return [0, ev.maxStress || 1];
@@ -458,10 +459,11 @@ export function App() {
         ...supports.map((f) => ({ color: SUPPORT_COLORS[f.type], triangles: f.triangles })),
         ...loads.filter((l) => l.shape === 'face').map((l) => ({ color: LOAD_COLORS[loads.indexOf(l) % LOAD_COLORS.length], triangles: l.triangles })),
       ],
-      showResult ? [] : arrows,
-      supports.map((sp) => supportGlyph(model.mesh, sp, size)),
+      // in the result, supports and load arrows share one switch
+      showResult && !view.showBC ? [] : arrows,
+      showResult && !view.showBC ? [] : supports.map((sp) => supportGlyph(model.mesh, sp, size)),
     );
-  }, [model, supports, loads, showResult, assigning, size]);
+  }, [model, supports, loads, showResult, assigning, size, view.showBC]);
 
   // result display: colours only when the field, the scale or the scenario changes; section, deformation and probes
   // separately (moving the section slider does not recolour the whole surface)
@@ -469,9 +471,9 @@ export function App() {
   const surface = useMemo(() => {
     if (!showResult || !result || !ev || !fieldContext) return null;
     const f = factors(result.data, { ...scenario, caseIndex: displayCase });
-    const scale = { field, min: scaleMin, max: scaleMax, limits, sfBelow: view.sfBelow };
+    const scale = { field, min: scaleMin, max: scaleMax, limits };
     return { f, scale, fc: fieldContext, ...surfaceView(result.data, displayCase, f, fieldContext, scale, excluded ?? undefined) };
-  }, [showResult, result, ev, displayCase, field, scaleMin, scaleMax, limits, view.sfBelow, excluded]);
+  }, [showResult, result, ev, displayCase, field, scaleMin, scaleMax, limits, excluded]);
   useEffect(() => {
     const v = viewer.current;
     if (!v || !model || assigning) return;
@@ -480,9 +482,10 @@ export function App() {
       return;
     }
     const d = result.data;
-    const dispScale = deformScale(size, ev.maxDisplacement, view.deformed, view.trueScale);
+    // with a section the shape is shown undeformed: the cut face belongs to the undeformed part
+    const dispScale = deformScale(size, ev.maxDisplacement, view.deformed && !view.section, advanced && view.trueScale);
     v.setResult({ positions: d.display.positions, indices: d.display.indices, colors: surface.colors, disp: surface.disp, dispScale, weakPoint: ev.weakPoint });
-  }, [surface, view.deformed, view.trueScale, size, model, assigning]);
+  }, [surface, view.deformed, view.trueScale, advanced, !!view.section, size, model, assigning]);
   useEffect(() => {
     const v = viewer.current;
     if (!v || !model || assigning || !surface || !result) return;
@@ -971,7 +974,7 @@ export function App() {
 
   const toleranceSlider = advanced && (
     <label class="slider">
-      {t('bc.tolerance', { deg: tolerance })} <Info text={t('bc.toleranceHelp')} />
+      {t('bc.tolerance', { deg: tolerance })} <Info text={help('bc.toleranceHelp', !advanced)} />
       <input type="range" min={1} max={60} value={tolerance} onInput={(e) => setTolerance(+(e.target as HTMLInputElement).value)} />
     </label>
   );
@@ -1059,7 +1062,7 @@ export function App() {
                 <input type="checkbox" checked={yUp} disabled={importing}
                   onChange={(e) => { const v = (e.target as HTMLInputElement).checked; setYUp(v); onFile(objFile.current ?? undefined, v); }} />
                 {t('import.yUp')}
-                <Info text={t('import.yUpHelp')} />
+                <Info text={help('import.yUpHelp', !advanced)} />
               </label>
             )}
             {model.boundaryEdges > 0 && <p class="warn">{t('warn.open', { n: model.boundaryEdges })}</p>}
@@ -1084,14 +1087,11 @@ export function App() {
 
       <section class={model ? '' : 'disabled'}>
         <h2><StepIcon name="material" n={2} />{t('step.material')}</h2>
-        <div class="row">
-          <select value={matId} onChange={(e) => setMatId((e.target as HTMLSelectElement).value)}>
-            {materialGroups(materials).map((g) => (
-              <optgroup label={t(g.label)}>{g.items.map((m) => <option value={m.id}>{m.name}</option>)}</optgroup>
-            ))}
-          </select>
-          <button class="small" onClick={() => setShowTable(true)}>{t('material.edit')}</button>
-        </div>
+        <button class="mat-pick" onClick={() => setShowTable(true)} aria-haspopup="dialog">
+          <span class="mat-pick-name">{matName(material)}</span>
+          <span class="mat-pick-cat">{t(materialGroups([material])[0].label)}</span>
+          <Icon name="chevron" size={16} />
+        </button>
         {printAvailable && <button class={`print-toggle ${printed ? 'on' : ''}`} aria-pressed={printed} onClick={() => setPrinted(!printed)}>
           <span class="box">{printed && <Icon name="check" size={13} />}</span><Icon name="printer" size={18} />{t('print.toggle')}
         </button>}
@@ -1120,7 +1120,7 @@ export function App() {
               }} />
               {t('print.fillEnable')}
               <span class="exp-badge">{t('print.experimental')}</span>
-              <Info text={t('print.fillExperimental')} align="right" />
+              <Info text={help('print.fillExperimental', !advanced)} align="right" />
             </label>}
             {isFdm(material) && fillEnabled && <div class="row fill-row">
               <label>{t('print.fill')}</label>
@@ -1141,7 +1141,7 @@ export function App() {
                   {presetOf(fill) === 'custom' && <option value="custom">{t('print.preset.custom', { wall: fill.wall, infill: Math.round(fill.infill * 100) })}</option>}
                 </select>
               )}
-              <Info text={t('print.fillHelp')} align="right" />
+              <Info text={help('print.fillHelp', !advanced)} align="right" />
             </div>}
           </div>
         )}
@@ -1152,7 +1152,7 @@ export function App() {
         <p class="muted">{t('support.intro')}</p>
         <div class="tools">
           {SUPPORT_TYPES.map((ty) => toolBtn(ty, t(`support.${ty}` as Key), `sup-${ty}`, SUPPORT_ICON[ty]))}
-          <Info text={t('support.help')} align="right" />
+          <Info text={help('support.help', !advanced)} align="right" />
         </div>
         {toleranceSlider}
         {pickError?.at === 'support' && <p class="error" role="alert">{pickError.msg}</p>}
@@ -1294,7 +1294,7 @@ export function App() {
               ))}
             </div>
           )}
-          <Info label={t('disclaimer.badge')} text={t('disclaimer')} class="badge-warn" align="right" />
+          <Info label={t('disclaimer.badge')} text={help('disclaimer', !advanced)} class="badge-warn" align="right" />
           <button class="theme-btn" onClick={() => setDark(!dark)} title={dark ? t('theme.light') : t('theme.dark')} aria-label={dark ? t('theme.light') : t('theme.dark')}>
             <Icon name={dark ? 'sun' : 'moon'} size={18} />
           </button>
@@ -1347,7 +1347,7 @@ export function App() {
           {showResult && result && ev && (
             <ViewBar view={{ ...view, field }} onView={setView} ev={ev} limits={limits} advanced={advanced}
               layerActive={!!layerVec} range={range} axisRange={(a) => axisRange(result.data, a)} allowable={ev.allowable} hasExcluded={!!excluded?.some((x) => x === 1)}
-              deformFactor={deformScale(size, ev.maxDisplacement, view.deformed, view.trueScale)} maxDisp={ev.maxDisplacement} />
+              deformFactor={deformScale(size, ev.maxDisplacement, view.deformed && !view.section, advanced && view.trueScale)} maxDisp={ev.maxDisplacement} />
           )}
           {showResult && advanced && view.probeMode && <div class="probe-hint">{t('probe.hint')}</div>}
         </div>
@@ -1357,6 +1357,8 @@ export function App() {
       {showTable && (
         <MaterialTable
           materials={materials}
+          selected={matId}
+          onSelect={setMatId}
           limits={limits}
           advanced={advanced}
           onChange={setMaterials}
@@ -1388,6 +1390,8 @@ function VecInput(p: { label: string; value: Vec3; unit?: string; help?: string;
 
 function MaterialTable(props: {
   materials: Material[];
+  selected: string;
+  onSelect: (id: string) => void;
   limits: Limits;
   advanced: boolean;
   onChange: (m: Material[]) => void;
@@ -1406,36 +1410,56 @@ function MaterialTable(props: {
     const next = props.materials.map((m) => (m.id === id ? { ...m, [key]: value } : m));
     if (next.every(validMaterial)) props.onChange(next);
   };
+  const current = props.materials.find((m) => m.id === props.selected);
+  const [open, setOpen] = useState<Set<Key>>(() => new Set(materialGroups(current ? [current] : []).map((g) => g.label)));
+  const toggle = (k: Key) => { const n = new Set(open); if (n.has(k)) n.delete(k); else n.add(k); setOpen(n); };
   return (
     <div class="modal" onClick={props.onClose}>
-      <div class="dialog" onClick={(e) => e.stopPropagation()}>
-        <h2>{t('material.edit')}</h2>
-        <table class="mat">
-          <thead>
-            <tr><th>{t('material.name')}</th>{fields.map((f) => <th>{t(f.label)}</th>)}</tr>
-          </thead>
-          {materialGroups(props.materials).map((g) => (
-            <tbody>
-              <tr class="mat-group"><th colSpan={fields.length + 1}>{t(g.label)}</th></tr>
-              {g.items.map((m) => (
-                <tr>
-                  <td>{m.name}</td>
-                  {fields.map((f) => (
-                    <td>
-                      {f.key === 'layer' && m.category !== 'plastic' ? <span class="muted">–</span> : (
-                        <input type="number" step={f.step} value={(m[f.key] as number | undefined) ?? DEFAULT_LAYER_FACTOR}
-                          onChange={(e) => update(m.id, f.key, +(e.target as HTMLInputElement).value)} />
-                      )}
-                    </td>
+      <div class={`dialog mat-dialog ${props.advanced ? 'adv' : ''}`} onClick={(e) => e.stopPropagation()}>
+        <h2>{t(props.advanced ? 'material.chooseEdit' : 'material.choose')}</h2>
+        {materialGroups(props.materials).map((g) => (
+          <div class={`mat-cat ${open.has(g.label) ? 'open' : ''}`}>
+            <button class="mat-cat-head" aria-expanded={open.has(g.label)} onClick={() => toggle(g.label)}>
+              <Icon name="chevron" size={16} class="mat-cat-chev" />{t(g.label)}<span class="muted small">{g.items.length}</span>
+            </button>
+            {open.has(g.label) && (props.advanced ? (
+              <table class="mat">
+                <thead><tr><th>{t('material.name')}</th>{fields.map((f) => <th>{t(f.label)}</th>)}</tr></thead>
+                <tbody>
+                  {g.items.map((m) => (
+                    <tr class={m.id === props.selected ? 'sel' : ''}>
+                      <td><label class="mat-radio"><input type="radio" name="mat" checked={m.id === props.selected}
+                        onChange={() => props.onSelect(m.id)} />{matName(m)}</label></td>
+                      {fields.map((f) => (
+                        <td>
+                          {f.key === 'layer' && m.category !== 'plastic' ? <span class="muted">–</span> : (
+                            <input type="number" step={f.step} value={(m[f.key] as number | undefined) ?? DEFAULT_LAYER_FACTOR}
+                              onChange={(e) => update(m.id, f.key, +(e.target as HTMLInputElement).value)} />
+                          )}
+                        </td>
+                      ))}
+                    </tr>
                   ))}
-                </tr>
-              ))}
-            </tbody>
-          ))}
-        </table>
-        <p class="help">{t('material.strength')} <Info text={t('material.strengthHelp')} /> · {t('material.reduction')} <Info text={t('material.reductionHelp')} /></p>
+                </tbody>
+              </table>
+            ) : (
+              <ul class="mat-list">
+                {g.items.map((m) => (
+                  <li>
+                    <button class={`mat-item ${m.id === props.selected ? 'sel' : ''}`} aria-pressed={m.id === props.selected}
+                      onClick={() => { props.onSelect(m.id); props.onClose(); }}>
+                      <strong>{matName(m)}</strong>
+                      {matDesc(m) && <span class="muted">{matDesc(m)}</span>}
+                    </button>
+                  </li>
+                ))}
+              </ul>
+            ))}
+          </div>
+        ))}
         {props.advanced && (
           <>
+            <p class="help">{t('material.strength')} <Info text={t('material.strengthHelp')} /> · {t('material.reduction')} <Info text={t('material.reductionHelp')} /></p>
             <h3>{t('limits.title')} <Info text={t('limits.help')} /></h3>
             <div class="row">
               <label>{t('limits.green')} <input type="number" step={0.1} min={0.1} value={props.limits.green}
@@ -1446,9 +1470,9 @@ function MaterialTable(props: {
           </>
         )}
         <div class="row end">
-          <button onClick={() => { props.onChange(DEFAULT_MATERIALS.map((m) => ({ ...m }))); props.onLimits({ green: 2, yellow: 1.2 }); }}>
+          {props.advanced && <button onClick={() => { props.onChange(DEFAULT_MATERIALS.map((m) => ({ ...m }))); props.onLimits({ green: 2, yellow: 1.2 }); }}>
             {t('material.reset')}
-          </button>
+          </button>}
           <button class="primary" onClick={props.onClose}>{t('material.close')}</button>
         </div>
       </div>

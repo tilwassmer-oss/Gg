@@ -24,15 +24,17 @@ und wo es zuerst versagt. Läuft komplett im Browser – keine Installation, kei
 5. **Berechnen** (nach „Bearbeiten“: *Neu berechnen*; oben führt „Ergebnis ansehen“ zurück).
 
 Der **Ergebnis-Screen** spricht Laiensprache: „Hält – mit genug Reserve“ / „Hält – aber knapp“ /
-„Zu wenig Reserve“ / „Bricht wahrscheinlich“, dazu „verträgt etwa das x-Fache“, *Bruchgefahr ab ca.
+„Zu wenig Reserve“ / „Bricht wahrscheinlich“, dazu „verträgt etwa das x-Fache“ (bezogen auf die oben
+angezeigte, gerechnete Last bzw. die Was-wäre-wenn-Last), *Bruchgefahr ab ca.
 X kg* und *Empfohlen bis ca. Y kg* (die Hälfte). Die Schwachstelle ist ein Ring, der das Ergebnis
 nicht verdeckt. Weiter:
 
 - Ansichten **Auslastung** (Voreinstellung: Spannung / zulässige Spannung in %, feste Skala 0–100 %,
-  rot erst ab 100 %) / **Spannung / Zug/Druck / Verformung / Reserve**; die Legende markiert die zulässige
-  Spannung. Die Verformung wird überhöht gezeigt, mit Angabe „× N überhöht · max. X mm“ und Schalter 1:1.
+  rot erst ab 100 %) / **Spannung / Zug/Druck / Verformung**; die Legende markiert die zulässige
+  Spannung. Die Verformung wird überhöht gezeigt, mit Angabe „× N überhöht · max. X mm“ (Schalter 1:1 nur
+  in Advanced). Halterungen und Lastpfeile sind auch im Ergebnis sichtbar (ein gemeinsamer Schalter).
   Nicht bewertete Stellen (Ränder fester Einspannungen, Punktlasten) sind **grau**.
-- **Schnittebene** X/Y/Z
+- **Schnittebene** X/Y/Z – solange ein Schnitt aktiv ist, wird das Teil unverformt gezeigt
 - Die Ampel und die Material-Chips tragen zusätzlich ein Symbol (✓ / ! / ✕).
 - Ändert man nach dem Rechnen nur Lastbeträge, wird das Ergebnis linear umgerechnet statt neu gerechnet.
 - **Messwerte** (max. Spannung, zulässige Spannung, …) erst auf Klick
@@ -62,8 +64,9 @@ Füllung macht das Ergebnis ungültig (Neu berechnen), die Druckrichtung dagegen
 
 ### Materialien
 
-Typische Werte aus Datenblatt bzw. Norm, keine Garantie; alle in der Materialtabelle änderbar
-(gruppiert, Kategorie fest). `strength` bedeutet bei **Kunststoffen** die Zugfestigkeit des
+Typische Werte aus Datenblatt bzw. Norm, keine Garantie. Gewählt wird im Material-Dialog mit
+aufklappbaren Kategorien: in Essential Name + kurze Beschreibung, in Advanced die änderbare Tabelle
+(Kategorie fest). Namen und Beschreibungen gibt es auf Deutsch und Englisch. `strength` bedeutet bei **Kunststoffen** die Zugfestigkeit des
 Vollmaterials, bei **Metallen** die Streckgrenze Rp0,2 (Mindestwert). Zulässig ist
 Festigkeit × Abminderung: Kunststoffe 0,5 (Druckqualität, Streuung), Metalle 1 (die Mindest-Streckgrenze
 ist schon ein sicherer Kennwert). Den Schichtfaktor gibt es nur bei Kunststoffen.
