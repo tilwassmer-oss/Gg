@@ -313,6 +313,7 @@ export function App() {
   const [conv, setConv] = useState<Convergence | null>(null);
   const [runError, setRunError] = useState<string | null>(null);
   /** rejected click (e.g. a pin on a face that is no hole), shown under the tools */
+  const [showUnmapped, setShowUnmapped] = useState(false);
   const [pickError, setPickErrorState] = useState<{ msg: string; at: 'support' | 'load' } | null>(null);
   const setPickError = (msg: string | null, at: 'support' | 'load' = 'support') => setPickErrorState(msg ? { msg, at } : null);
   const [dragOver, setDragOver] = useState(false);
@@ -484,6 +485,11 @@ export function App() {
       v.setSection({ ...view.section, ...sec });
     } else v.setSection(null);
   }, [surface, view.section, lookup, model, assigning]);
+  useEffect(() => {
+    const v = viewer.current;
+    if (!v) return;
+    v.setHighlight(showResult && showUnmapped && result?.unmapped && !assigning ? result.unmapped.triangles : null);
+  }, [showResult, showUnmapped, result, assigning, model]);
   useEffect(() => {
     const v = viewer.current;
     if (!v || !model || assigning) return;
@@ -1268,6 +1274,8 @@ export function App() {
           {assigning ? assignPanel : showResult && result && ev && fieldContext ? (
             <ResultPanel
               result={result}
+              showUnmapped={showUnmapped}
+              onShowUnmapped={setShowUnmapped}
               ev={ev}
               view={view}
               onView={setView}

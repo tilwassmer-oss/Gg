@@ -81,6 +81,9 @@ export function ResultPanel(props: {
   onConvergence: () => void;
   onMaterial: (id: string) => void;
   onBack: () => void;
+  /** highlight the surface the voxels do not represent */
+  showUnmapped: boolean;
+  onShowUnmapped: (on: boolean) => void;
   onSave: () => void;
   onImage: () => void;
   onCsv: () => void;
@@ -174,7 +177,14 @@ export function ResultPanel(props: {
         )}
         {sel === 'envelope' && <p class="muted">{t('cases.governing', { n: cases[ev.caseIndex].name })}</p>}
         {ev.governing === 'layer' && <p class="warn">{t('layer.governs')}</p>}
-        {res.warnings.map((w) => <p class="warn">{t(`warn.${w}` as Key)}</p>)}
+        {res.warnings.map((w) => w === 'unmapped' ? (
+          <p class="warn">
+            {t('warn.unmapped', { pct: fmt((res.unmapped?.share ?? 0) * 100, 1), h: fmt(res.voxelSize / 2, 2) })}{' '}
+            {res.unmapped && (
+              <label class="check inline"><input type="checkbox" checked={props.showUnmapped} onChange={(e) => props.onShowUnmapped((e.target as HTMLInputElement).checked)} /> {t('warn.unmappedShow')}</label>
+            )}
+          </p>
+        ) : <p class="warn">{t(`warn.${w}` as Key)}</p>)}
         {bigDeform > BIG_DEFORM && <p class="warn">{t('result.bigDeform', { pct: fmt(bigDeform * 100, 0) })}</p>}
         <p class="hint"><span class="ring" /> {t('result.weak')}</p>
       </section>

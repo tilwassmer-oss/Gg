@@ -323,5 +323,7 @@
   "view.trueScale": "1:1",
   "view.maxDisp": "max. {v} mm",
   "legend.excluded": "grau = nicht bewertet",
-  "legend.excludedHelp": "Direkt an den Rändern einer festen Einspannung und unter sehr kleinen Lastflächen steigt die Spannung im Rechenmodell unbegrenzt an (mathematische Spitze, die es im echten Teil so nicht gibt). Diese Stellen werden nicht bewertet und grau dargestellt."
+  "legend.excludedHelp": "Direkt an den Rändern einer festen Einspannung und unter sehr kleinen Lastflächen steigt die Spannung im Rechenmodell unbegrenzt an (mathematische Spitze, die es im echten Teil so nicht gibt). Diese Stellen werden nicht bewertet und grau dargestellt.",
+  "warn.unmapped": "{pct} % der Oberfläche bildet das Rechennetz nicht ab – Details, die dünner oder kleiner als etwa ein halber Würfel ({h} mm) sind, fehlen in der Rechnung. Eine feinere Auflösung hilft.",
+  "warn.unmappedShow": "Stellen zeigen"
 }

@@ -323,5 +323,7 @@
   "view.trueScale": "1:1",
   "view.maxDisp": "max. {v} mm",
   "legend.excluded": "grey = not evaluated",
-  "legend.excludedHelp": "Right at the rim of a rigid clamp and under very small load patches the stress in the model grows without bound (a mathematical peak that the real part does not have). These spots are not evaluated and drawn grey."
+  "legend.excludedHelp": "Right at the rim of a rigid clamp and under very small load patches the stress in the model grows without bound (a mathematical peak that the real part does not have). These spots are not evaluated and drawn grey.",
+  "warn.unmapped": "{pct} % of the surface is not represented by the analysis grid – details thinner or smaller than about half a cube ({h} mm) are missing from the analysis. A finer resolution helps.",
+  "warn.unmappedShow": "Show spots"
 }

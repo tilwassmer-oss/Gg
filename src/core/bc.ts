@@ -140,3 +140,53 @@ export function surfaceNodeData(g: VoxelGrid, m: TriMesh, tris: Iterable<number>
   }
   return { weights, normals };
 }
+
+/**
+ * Mesh triangles that no voxel face represents: no exposed face of a solid voxel with a matching normal lies within
+ * 0.87 h of the triangle (same criterion as surfaceNodeData). Typically features thinner or smaller than about half
+ * a voxel. Returns the triangles and their area share of the whole surface.
+ */
+export function unmappedTriangles(g: VoxelGrid, m: TriMesh): { triangles: number[]; share: number } {
+  const { nx, ny, nz, h, origin, occ } = g;
+  const dmax2 = (0.87 * h) ** 2;
+  const n: Vec3 = [0, 0, 0];
+  const a: Vec3 = [0, 0, 0], b: Vec3 = [0, 0, 0], c: Vec3 = [0, 0, 0];
+  const p = m.positions, ix = m.indices;
+  const solid = (i: number, j: number, k: number) =>
+    i >= 0 && j >= 0 && k >= 0 && i < nx && j < ny && k < nz && occ[i + nx * (j + ny * k)] === 1;
+  const dims = [nx, ny, nz];
+  const out: number[] = [];
+  let total = 0, missing = 0;
+  const nT = ix.length / 3;
+  for (let t = 0; t < nT; t++) {
+    const A = triangleNormal(m, t, n);
+    if (!(A > 0)) continue;
+    total += A;
+    for (let d = 0; d < 3; d++) {
+      a[d] = p[ix[t * 3] * 3 + d];
+      b[d] = p[ix[t * 3 + 1] * 3 + d];
+      c[d] = p[ix[t * 3 + 2] * 3 + d];
+    }
+    const lo = [0, 0, 0], hi = [0, 0, 0];
+    for (let d = 0; d < 3; d++) {
+      lo[d] = Math.max(0, Math.floor((Math.min(a[d], b[d], c[d]) - 1.87 * h - origin[d]) / h));
+      hi[d] = Math.min(dims[d] - 1, Math.floor((Math.max(a[d], b[d], c[d]) + 1.87 * h - origin[d]) / h));
+    }
+    let found = false;
+    for (let k = lo[2]; k <= hi[2] && !found; k++)
+      for (let j = lo[1]; j <= hi[1] && !found; j++)
+        for (let i = lo[0]; i <= hi[0] && !found; i++) {
+          if (!solid(i, j, k)) continue;
+          for (let f = 0; f < 6; f++) {
+            const [dx, dy, dz] = DIRS[f];
+            if (solid(i + dx, j + dy, k + dz) || dx * n[0] + dy * n[1] + dz * n[2] < 0.25) continue;
+            const fx = origin[0] + (i + 0.5 + 0.5 * dx) * h;
+            const fy = origin[1] + (j + 0.5 + 0.5 * dy) * h;
+            const fz = origin[2] + (k + 0.5 + 0.5 * dz) * h;
+            if (pointTriangleDist2(fx, fy, fz, a, b, c) <= dmax2) { found = true; break; }
+          }
+        }
+    if (!found) { out.push(t); missing += A; }
+  }
+  return { triangles: out, share: total > 0 ? missing / total : 0 };
+}

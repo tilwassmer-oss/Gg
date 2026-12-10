@@ -103,7 +103,7 @@ export function disposeTree(root: THREE.Object3D): void {
 /** Methods that change what is drawn: each call schedules one new frame. */
 const DRAWING_METHODS = [
   'setEnvironment', 'setPrintBed', 'showFloor', 'setMesh', 'setTheme', 'viewFrom', 'fit', 'setMarkings', 'setResult',
-  'setSection', 'setProbes',
+  'setSection', 'setProbes', 'setHighlight',
 ] as const;
 
 export class Viewer {
@@ -722,6 +722,32 @@ export class Viewer {
       }
     }
     col.needsUpdate = true;
+  }
+
+  private highlight: THREE.Mesh | null = null;
+
+  /** Emphasise triangles of the model (e.g. surface the voxel model does not represent); null removes it. */
+  setHighlight(tris: ArrayLike<number> | null, color = '#d6336c'): void {
+    if (this.highlight) {
+      this.scene.remove(this.highlight);
+      disposeTree(this.highlight);
+      this.highlight = null;
+    }
+    const m = this.mesh;
+    if (!tris || !tris.length || !m) return;
+    const pos = new Float32Array(tris.length * 9);
+    for (let i = 0; i < tris.length; i++)
+      for (let c = 0; c < 3; c++) {
+        const v = m.indices[tris[i] * 3 + c];
+        for (let d = 0; d < 3; d++) pos[i * 9 + c * 3 + d] = m.positions[v * 3 + d];
+      }
+    const g = new THREE.BufferGeometry();
+    g.setAttribute('position', new THREE.BufferAttribute(pos, 3));
+    this.highlight = new THREE.Mesh(g, new THREE.MeshBasicMaterial({
+      color, side: THREE.DoubleSide, depthTest: false, transparent: true, opacity: 0.85,
+    }));
+    this.highlight.renderOrder = 9;
+    this.scene.add(this.highlight);
   }
 
   /** Numbered probe markers on the result. */

@@ -3,7 +3,7 @@
  * Units: mm, N, MPa, t/mm³.
  */
 import { cellWeights, extrapolateToSurface, type PrintStructure } from './fill';
-import { gridNodeIndex } from './bc';
+import { gridNodeIndex, unmappedTriangles } from './bc';
 import { DEFAULT_LIMITS, type Limits, type Rating } from './evaluate';
 import { evaluateScenario, RESULT_VERSION, type CaseFields, type CaseInfo, type ResultData } from './whatif';
 import { buildHierarchy, buildLevel, elasticForce, setPenalty, solvePCG, type Level } from './fem';
@@ -56,7 +56,10 @@ export const EXCLUDE_FAST_VOXELS = 2;
 export type Stage = 'voxelize' | 'setup' | 'solveLoad' | 'solveWeight' | 'post';
 export type ProgressFn = (stage: Stage, fraction: number) => void;
 
-export type WarningCode = 'floatingRemoved' | 'thinWalls' | 'notConverged' | 'loadOnRemoved' | 'coarse';
+export type WarningCode = 'floatingRemoved' | 'thinWalls' | 'notConverged' | 'loadOnRemoved' | 'coarse' | 'unmapped';
+
+/** share of the surface not represented by the voxels above which a warning is given */
+export const UNMAPPED_WARN = 0.005;
 
 export class AnalysisError extends Error {
   constructor(public code: 'noFixed' | 'noLoad' | 'empty' | 'fixedNotOnPart' | 'underconstrained' | 'pinNoHole') {
@@ -84,6 +87,8 @@ export interface AnalysisResult {
   weakPoint: Vec3 | null;
   maxDisplacement: number;
   warnings: WarningCode[];
+  /** surface the voxel model does not represent (thin / small features): triangles and their area share; absent in older results */
+  unmapped?: { triangles: Uint32Array; share: number };
   /** everything needed to re-evaluate / display / save the result */
   data: ResultData;
   /** internals, used by tests */
@@ -658,6 +663,9 @@ export function runAnalysis(inp: AnalysisInput, progress: ProgressFn = () => {})
       thin++;
   }
   if (thin > 0.05 * L0.nEl) warnings.push('thinWalls');
+  // geometry fidelity: surface that no voxel face represents
+  const um = unmappedTriangles({ ...grid, occ }, mesh);
+  if (um.share > UNMAPPED_WARN) warnings.push('unmapped');
 
   const data: ResultData = {
     version: RESULT_VERSION,
@@ -689,6 +697,7 @@ export function runAnalysis(inp: AnalysisInput, progress: ProgressFn = () => {})
     weakPoint: ev.weakPoint,
     maxDisplacement: ev.maxDisplacement,
     warnings: data.base.warnings as WarningCode[],
+    unmapped: { triangles: Uint32Array.from(um.triangles), share: um.share },
     data,
     fe: { grid, level: L0, coords, u, stress: s, candidate },
   };
