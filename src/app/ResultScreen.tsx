@@ -510,6 +510,7 @@ function NonlinearSection(props: {
       <h3>{t('nl.title')} <Info text={help('nl.help', !props.advanced)} /></h3>
       <p class={`nl-fail ${nl.failure}`}><Icon name={nl.failure === 'none' ? 'check' : 'warn'} size={14} />{failText}
         {nl.failure === 'collapse' && <Info text={t('nl.collapseHelp')} />}</p>
+      {nl.bracket && nl.failFactor !== null && <p class="muted small">{t('nl.bracket', { lo: amount(nl.bracket[0]), hi: amount(nl.bracket[1]) })} <Info text={t('nl.bracketHelp')} /></p>}
       {nl.failFactor !== null && nl.failure !== 'ownWeight' && same && (
         <p class="muted small">{t('nl.allowed', { r: fmt(props.material.reduction, 2), v: amount(nl.failFactor * props.material.reduction) })}</p>
       )}

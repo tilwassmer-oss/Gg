@@ -926,6 +926,8 @@ export function runAnalysis(inp: AnalysisInput, progress: ProgressFn = () => {},
       levels, hex, nu: material.nu, mats: nlMats, elMat: matInfo?.elMat ?? null, elE: matInfo?.elE ?? null, elGeom,
       nodeMat: matInfo?.nodeMat, E, fG, fL: fCases[ci], plastic: nl.plastic, geometric: nl.geometric, candidate,
       printDir: b, firstFactor: Math.min(first, nl.upTo ?? Infinity), maxFactor: nl.upTo ?? (nl.plastic ? 25 : 10) * lamS, postNodal: post, tol: 5e-4, prof: opts.prof, pool: opts.pool,
+      // review P4b: in fast mode the failure load is bracketed to 5 % (accurate: 2 %), shown as an interval
+      bracket: inp.mode === 'fast' ? 0.05 : undefined,
       progress: (f) => progress('nonlinear', Math.min(0.99, f / Math.max(lamS * (nl.plastic ? 3 : 1.5), 1e-12))),
     });
     if (opts.prof) opts.prof.cuts = r.cuts;
@@ -942,6 +944,7 @@ export function runAnalysis(inp: AnalysisInput, progress: ProgressFn = () => {},
       failPoint: fn >= 0 ? [coords[fn * 3], coords[fn * 3 + 1], coords[fn * 3 + 2]] : null,
       linearFactor: lamS,
       curve: r.curve, steps, iterations: r.iterations, cgIterations: r.cgIterations, seconds: (performance.now() - t1) / 1000,
+      bracket: r.bracket,
       flow: nlMats.map((m) => m.curve), material: { id: material.id, E: material.E, strength: material.strength },
     };
     data.base.seconds = (performance.now() - t0) / 1000;

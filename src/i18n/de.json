@@ -494,6 +494,8 @@
   "nl.viewStep": "Laststufe {i}: {v}",
   "nl.stepNote": "Die Ansicht zeigt eine Laststufe der nichtlinearen Rechnung (Spannungen mit Eigengewicht).",
   "nl.stats": "{steps} Laststufen · {iter} Newton-Iterationen · {time} s",
+  "nl.bracket": "Eingegabelt zwischen {lo} und {hi}",
+  "nl.bracketHelp": "Die Last wird gesteigert, bis das Versagen zwischen zwei Laststufen eingegrenzt ist: im Modus „Schnell“ auf 5 %, im Modus „Genau“ auf 2 %. Die angegebene Bruchlast ist dazwischen interpoliert.",
   "nl.maxPeeq": "Größte plastische Dehnung: {v} %",
   "field.peeq": "Plastische Dehnung (%)",
   "field.peeqHelp": "Bleibende (plastische) Vergleichsdehnung in %. Erreicht sie die Bruchdehnung des Materials, reißt es dort.",

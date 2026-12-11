@@ -68,6 +68,8 @@ export interface NLInput {
   postNodal: (s: Float64Array) => Float64Array;
   /** relative residual of an equilibrium (default 5e-4) */
   tol?: number;
+  /** relative width to which the failure load is bracketed (default BRACKET = 2 %; review P4b: 5 % in fast mode) */
+  bracket?: number;
   progress?: (factor: number, step: number) => void;
   /** optional profile: accumulated milliseconds per part of the solver (for measurements) */
   prof?: Record<string, number>;
@@ -109,6 +111,8 @@ export interface NLResult {
   cgIterations: number;
   /** load steps without equilibrium (cut) */
   cuts: number;
+  /** the failure load lies between these load factors (last equilibrium, first failed step); null without failure */
+  bracket: [number, number] | null;
 }
 
 /** relative bracket of the failure load */
@@ -126,6 +130,7 @@ export function runNonlinear(inp: NLInput): NLResult {
   const h = L.h;
   const en = L.elNodes;
   const tol = inp.tol ?? 5e-4;
+  const bracket = inp.bracket ?? BRACKET;
   const elMat = inp.elMat;
   const fixed = L.fixed;
   const geometric = inp.geometric, plastic = inp.plastic;
@@ -422,7 +427,11 @@ export function runNonlinear(inp: NLInput): NLResult {
   let failNode = -1;
   let failure: NLFailure = 'none';
   let failFactor: number | null = null;
-  const done = () => ({ failFactor, failure, failNode, curve, steps, iterations: totalIter, cgIterations: cgTotal, cuts });
+  let lamBad = Infinity;
+  const done = (): NLResult => ({
+    failFactor, failure, failNode, curve, steps, iterations: totalIter, cgIterations: cgTotal, cuts,
+    bracket: failFactor !== null && failure !== 'ownWeight' && Number.isFinite(lamBad) ? [lam, lamBad] : null,
+  });
 
   // self weight alone
   if (inp.fG) {
@@ -438,7 +447,7 @@ export function runNonlinear(inp: NLInput): NLResult {
   uC.set(u); aC.set(alpha); uP.set(u); aP.set(alpha);
   let lamP = 0;
   let dl = Math.max(1e-9, inp.firstFactor);
-  let lamBad = Infinity, badKind: NLFailure = 'none', badUtil = 0, badNode = -1;
+  let badKind: NLFailure = 'none', badUtil = 0, badNode = -1;
   let lastUtil = curve[0].util;
   for (let step = 0; step < MAX_STEPS; step++) {
     let target = lam + dl;
@@ -460,7 +469,7 @@ export function runNonlinear(inp: NLInput): NLResult {
       // fails it is the limit (plastic collapse / instability)
       cuts++;
       u.set(uC); alpha.set(aC); cacheOk = false;
-      if (target - lam <= BRACKET * Math.max(lam, 1e-12)) {
+      if (target - lam <= bracket * Math.max(lam, 1e-12)) {
         if (target < lamBad) { lamBad = target; badKind = 'collapse'; badUtil = 0; badNode = -1; }
         break;
       }
@@ -472,7 +481,7 @@ export function runNonlinear(inp: NLInput): NLResult {
       // failure criterion exceeded: bracket the failure load
       if (target < lamBad) { lamBad = target; badKind = o.kind; badUtil = o.util; badNode = o.node; }
       u.set(uC); alpha.set(aC); cacheOk = false;
-      if (lamBad - lam <= BRACKET * lamBad) break;
+      if (lamBad - lam <= bracket * lamBad) break;
       continue;
     }
     // equilibrium below failure: commit
@@ -483,7 +492,7 @@ export function runNonlinear(inp: NLInput): NLResult {
     curve.push({ factor: lam, disp: o.disp, maxStress: o.maxS, maxPeeq: o.maxP, util: o.util, iterations: r.iterations });
     store(lam, o);
     failNode = o.node;
-    if (Number.isFinite(lamBad) && lamBad - lam <= BRACKET * lamBad) break;
+    if (Number.isFinite(lamBad) && lamBad - lam <= bracket * lamBad) break;
     if (lam >= inp.maxFactor) break;
     // step size: few Newton iterations / slow growth of the failure criterion -> larger steps
     const growth = o.util - lastUtil;

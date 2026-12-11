@@ -41,6 +41,11 @@ describe('non-linear analysis', () => {
     expect(nl.curve.length).toBeGreaterThan(2);
     for (let i = 1; i < nl.curve.length; i++) expect(nl.curve[i].factor).toBeGreaterThan(nl.curve[i - 1].factor);
     expect(nl.steps.at(-1)!.nodes.peeq.some((p) => p > 0.002)).toBe(true);
+    // the failure load lies in the bracket, which is at most 2 % wide (no mode given: accurate bracketing)
+    const [lo, hi] = nl.bracket!;
+    expect(lo).toBeLessThanOrEqual(nl.failFactor!);
+    expect(hi).toBeGreaterThanOrEqual(nl.failFactor!);
+    expect(hi - lo).toBeLessThanOrEqual(0.02 * hi + 1e-12);
   }, 120000);
 
   it('cantilever forms a plastic hinge near Mp/L (perfectly plastic)', () => {

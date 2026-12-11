@@ -126,6 +126,8 @@ export interface NonlinearData {
   curve: { factor: number; disp: number; maxStress: number; maxPeeq: number; util: number; iterations: number }[];
   /** a few load steps with their fields, ascending (the last one is the last equilibrium before failure) */
   steps: NonlinearStep[];
+  /** the failure load lies between these factors (last equilibrium, first failed step); absent in older results */
+  bracket?: [number, number] | null;
   /** Newton iterations and tangent products */
   iterations: number;
   cgIterations: number;
@@ -579,6 +581,7 @@ function scaleNonlinear(nl: NonlinearData, l: number): NonlinearData {
     ...nl,
     failFactor: nl.failFactor === null ? null : nl.failFactor / l,
     linearFactor: nl.linearFactor / l,
+    bracket: nl.bracket ? [nl.bracket[0] / l, nl.bracket[1] / l] : nl.bracket,
     curve: nl.curve.map((p) => ({ ...p, factor: p.factor / l })),
     steps: nl.steps.map((s) => ({ ...s, factor: s.factor / l })),
   };

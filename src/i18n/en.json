@@ -494,6 +494,8 @@
   "nl.viewStep": "Load step {i}: {v}",
   "nl.stepNote": "The view shows a load step of the non-linear analysis (stresses including self weight).",
   "nl.stats": "{steps} load steps · {iter} Newton iterations · {time} s",
+  "nl.bracket": "Bracketed between {lo} and {hi}",
+  "nl.bracketHelp": "The load is raised until failure is narrowed down between two load steps: to 5 % in “Fast” mode, to 2 % in “Accurate” mode. The failure load shown is interpolated in between.",
   "nl.maxPeeq": "Largest plastic strain: {v} %",
   "field.peeq": "Plastic strain (%)",
   "field.peeqHelp": "Permanent (plastic) equivalent strain in %. Where it reaches the material's elongation at break, the material tears.",
