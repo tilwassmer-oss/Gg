@@ -7,6 +7,7 @@
  * Summing K·x in Float32 made it much worse (2191 iterations: the element contributions cancel for smooth x), and
  * the flexible Polak–Ribière β needed about 60× more iterations than the classic one.
  */
+import type { LoopJob, LoopRunner } from './nlkernels';
 
 export interface Level {
   /** cell dims and edge length */
@@ -57,6 +58,13 @@ export interface MatvecPool {
   readonly threads: number;
   attach(levels: Level[]): void;
   release(): void;
+  /**
+   * Runs the element loops of a job (non-linear solver, buckling; see nlkernels.ts) on the threads, split like K·x
+   * on level L (review P1). The job's arrays must come from `share`. null: the loops stay on this thread.
+   */
+  loops?(L: Level, job: LoopJob): LoopRunner | null;
+  /** a copy of `a` in a SharedArrayBuffer (for the arrays of a job) */
+  share?<T extends Int32Array | Float64Array | Float32Array | Uint8Array>(a: T): T;
 }
 
 /** Set penalty springs from a node -> 6-component block map. */

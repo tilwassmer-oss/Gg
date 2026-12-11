@@ -95,6 +95,20 @@ export interface LoopContext {
   run(op: number, a: number, b: number): void;
 }
 
+/** Element loops handed to the solver pool (MatvecPool.loops). */
+export type LoopJob = { kind: 'nl'; arrays: NLArrays; params: NLParams } | { kind: 'bk'; arrays: BKArrays };
+
+/** The job on the pool: one element loop over all elements, split over the threads. */
+export interface LoopRunner {
+  run(op: number): void;
+  /** some arrays of the job were replaced (e.g. grown): hand the new ones to the threads */
+  update(arrays: Partial<NLArrays>): void;
+}
+
+/** The context of a job on one thread. */
+export function loopContext(job: LoopJob): LoopContext {
+  return job.kind === 'nl' ? nlContext(job.arrays, job.params) : bkContext(job.arrays);
+}
 
 /** unit-cube gradients at the Gauss points (GR: 8 × 8 nodes × 3, GM: incompatible modes 8 × 3) and the extrapolation */
 function tables() {

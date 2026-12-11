@@ -19,7 +19,7 @@
  * instability) or that exceeds a failure criterion is cut in half from the last equilibrium, until the failure
  * load is bracketed within 2 %.
  */
-import { vcyclePreconditioner, type Level } from './fem';
+import { vcyclePreconditioner, type Level, type MatvecPool } from './fem';
 import type { Hex8 } from './hex8';
 import type { FlowCurve } from './materials';
 import type { Vec3 } from './mesh';
@@ -71,6 +71,8 @@ export interface NLInput {
   progress?: (factor: number, step: number) => void;
   /** optional profile: accumulated milliseconds per part of the solver (for measurements) */
   prof?: Record<string, number>;
+  /** threads for the element loops (review P1); without it everything runs on this thread */
+  pool?: MatvecPool;
 }
 
 export type NLFailure = 'fracture' | 'strength' | 'layer' | 'collapse' | 'none' | 'ownWeight';
@@ -146,37 +148,41 @@ export function runNonlinear(inp: NLInput): NLResult {
     elFill[e] = inp.elE ? w / inp.elE[e] : w;
   }
 
+  // arrays of the element loops (nlkernels.ts), shared with the pool's threads when there is one; the plastic state
+  // is kept for the elements that ever yielded (slots)
+  const pool = inp.pool?.loops && inp.pool.share ? inp.pool : null;
+  const sh = <T extends Int32Array | Float64Array | Float32Array | Uint8Array>(a: T): T => (pool ? pool.share!(a) : a);
+  const f64 = (n: number) => sh(new Float64Array(n));
   // CG work vectors
   const xU = new Float64Array(nDof), xA = new Float64Array(nA);
-  const cRU = new Float64Array(nDof), cRA = new Float64Array(nA);
-  const zU = new Float64Array(nDof), zA = new Float64Array(nA);
-  const pU = new Float64Array(nDof), pA = new Float64Array(nA);
-  const qU = new Float64Array(nDof), qA = new Float64Array(nA);
-  const tU = new Float64Array(nDof);
-
-  // arrays of the element loops (nlkernels.ts); the plastic state is kept for the elements that ever yielded (slots)
+  const cRU = new Float64Array(nDof), cRA = f64(nA);
+  const zU = f64(nDof), zA = f64(nA);
+  const pU = f64(nDof), pA = f64(nA);
+  const qU = f64(nDof), qA = f64(nA);
+  const tU = f64(nDof);
   let cap = 256;
   const A: NLArrays = {
-    en, elFill, elMat, elGeom: inp.elGeom, nodeMat: inp.nodeMat ?? null,
-    slotOf: new Int32Array(nEl).fill(-1), slotCtl: Int32Array.of(0, cap),
-    epC: new Float64Array(cap * EP_SLOT), epT: new Float64Array(cap * EP_SLOT), cPl: new Float64Array(cap * CACHE_PL),
-    cHS: geometric ? new Float32Array(nEl * CACHE_HS) : null,
-    u: new Float64Array(nDof), alpha: new Float64Array(nA), fu: new Float64Array(nDof), fa: new Float64Array(nA),
-    elPlastic: new Uint8Array(nEl),
-    accS: new Float64Array(nN * 6), accP: new Float64Array(nN * 6), accW: new Float64Array(nN),
+    en: sh(en), elFill: sh(elFill), elMat: elMat && sh(elMat), elGeom: sh(inp.elGeom), nodeMat: inp.nodeMat ? sh(inp.nodeMat) : null,
+    slotOf: sh(new Int32Array(nEl).fill(-1)), slotCtl: sh(Int32Array.of(0, cap)),
+    epC: f64(cap * EP_SLOT), epT: f64(cap * EP_SLOT), cPl: f64(cap * CACHE_PL),
+    cHS: geometric ? sh(new Float32Array(nEl * CACHE_HS)) : null,
+    u: f64(nDof), alpha: f64(nA), fu: f64(nDof), fa: f64(nA), elPlastic: sh(new Uint8Array(nEl)),
+    accS: f64(nN * 6), accP: f64(nN * 6), accW: f64(nN),
     v: pU, w: pA, yu: qU, ya: qA,
     rA: cRA, tU, zu: zU, zA,
   };
   const params: NLParams = { h, nu, geometric, plastic, mE, mG, mK, mY, mU, mEU, mH, R: hex.R, KaaInv: hex.KaaInv };
-  const ctx = nlContext(A, params);
-  const loop = (op: number) => ctx.run(op, 0, nEl);
+  const runner = pool?.loops!(L, { kind: 'nl', arrays: A, params }) ?? null;
+  const ctx = runner ? null : nlContext(A, params);
+  const loop = (op: number) => (runner ? runner.run(op) : ctx!.run(op, 0, nEl));
   const { u, alpha, fu, fa, accS, accP, accW } = A;
   /** more slots were handed out than there is room for: grow (the evaluation is then repeated) */
   const growSlots = () => {
     const need = A.slotCtl[0];
     while (cap < need) cap *= 2;
-    const grow = (a: Float64Array, per: number) => { const b = new Float64Array(cap * per); b.set(a); return b; };
+    const grow = (a: Float64Array, per: number) => { const b = f64(cap * per); b.set(a); return b; };
     A.epC = grow(A.epC, EP_SLOT); A.epT = grow(A.epT, EP_SLOT); A.cPl = grow(A.cPl, CACHE_PL);
+    runner?.update({ epC: A.epC, epT: A.epT, cPl: A.cPl });
     A.slotCtl[1] = cap;
   };
   /** the Gauss point cache belongs to the current (u, α): false after u or α changed without an evaluation */

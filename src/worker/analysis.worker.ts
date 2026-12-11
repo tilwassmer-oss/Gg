@@ -39,6 +39,7 @@ ctx.onmessage = async (ev: MessageEvent<WorkerIn>) => {
       res = runAnalysis(msg.input, progress, { pool: pool ?? undefined, prof });
     } catch (e) {
       if (!(e instanceof ParallelError)) throw e;
+      console.warn('parallel solver failed, again on one thread:', (e as Error).message);
       // a helper got lost: the same again on one thread
       pool?.close();
       threads = 1;

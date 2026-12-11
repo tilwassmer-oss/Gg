@@ -9,7 +9,7 @@
  * K_σ per element: h·w_e Σ_g ⅛ ∇N_aᵀ σ_e ∇N_b (all three displacement components), σ_e = element-centre stress of
  * the case at λ = 1, w_e = fill weight, ∇N for the unit cube at the 2×2×2 Gauss points.
  */
-import { matvec, vcyclePreconditioner, type Level } from './fem';
+import { matvec, vcyclePreconditioner, type Level, type MatvecPool } from './fem';
 import type { Hex8 } from './hex8';
 import { bkContext, OP_NEGKS, type BKArrays } from './nlkernels';
 
@@ -27,6 +27,8 @@ export interface BucklingInput {
   maxIter?: number;
   /** optional profile: accumulated milliseconds per part (for measurements) */
   prof?: Record<string, number>;
+  /** threads for the element loop of K_σ (review P1) */
+  pool?: MatvecPool;
 }
 
 export interface BucklingResult {
@@ -68,13 +70,24 @@ export function runBuckling(inp: BucklingInput): BucklingResult {
     const w = -h * inp.elGeom[e];
     for (let c = 0; c < 6; c++) sw[e * 6 + c] = sig[e * 6 + c] * w;
   }
-  const bk: BKArrays = { en: elNodes, sw, x: new Float64Array(0), y: new Float64Array(0) };
-  const ctx = bkContext(bk);
+  // on the pool's threads the loop works on shared copies of x and y
+  const pool = inp.pool?.loops && inp.pool.share ? inp.pool : null;
+  const bk: BKArrays = pool
+    ? { en: pool.share!(elNodes), sw: pool.share!(sw), x: pool.share!(new Float64Array(nDof)), y: pool.share!(new Float64Array(nDof)) }
+    : { en: elNodes, sw, x: new Float64Array(0), y: new Float64Array(0) };
+  const runner = pool?.loops!(L, { kind: 'bk', arrays: bk }) ?? null;
+  const ctx = runner ? null : bkContext(bk);
   /** y = −K_σ x */
   const negKs = timed('negKs', (x: Float64Array, y: Float64Array) => {
-    bk.x = x; bk.y = y;
-    y.fill(0);
-    ctx.run(OP_NEGKS, 0, nEl);
+    if (runner) {
+      bk.x.set(x); bk.y.fill(0);
+      runner.run(OP_NEGKS);
+      y.set(bk.y);
+    } else {
+      bk.x = x; bk.y = y;
+      y.fill(0);
+      ctx!.run(OP_NEGKS, 0, nEl);
+    }
     for (let i = 0; i < nDof; i++) if (fixed[i]) y[i] = 0;
   });
   const Kx = timed('Kx', (x: Float64Array, y: Float64Array) => matvec(L, x, y));

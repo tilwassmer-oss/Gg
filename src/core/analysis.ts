@@ -881,7 +881,7 @@ export function runAnalysis(inp: AnalysisInput, progress: ProgressFn = () => {},
     const cases = uCases.map((uc) => {
       if (!uc) return null;
       progress('buckling', done++ / loadedCases);
-      const r = runBuckling({ levels, hex, E, elE: matInfo?.elE ?? null, elGeom, u: uc, prof: opts.prof });
+      const r = runBuckling({ levels, hex, E, elE: matInfo?.elE ?? null, elGeom, u: uc, prof: opts.prof, pool: opts.pool });
       if (opts.prof) opts.prof.bucklingIterations = (opts.prof.bucklingIterations ?? 0) + r.iterations;
       if (!r.mode || !Number.isFinite(r.factor)) return { factor: null, point: null, nodes: new Float32Array(0), display: new Float32Array(0) };
       const nodes = Float32Array.from(r.mode);
@@ -925,7 +925,7 @@ export function runAnalysis(inp: AnalysisInput, progress: ProgressFn = () => {},
     const r = runNonlinear({
       levels, hex, nu: material.nu, mats: nlMats, elMat: matInfo?.elMat ?? null, elE: matInfo?.elE ?? null, elGeom,
       nodeMat: matInfo?.nodeMat, E, fG, fL: fCases[ci], plastic: nl.plastic, geometric: nl.geometric, candidate,
-      printDir: b, firstFactor: Math.min(first, nl.upTo ?? Infinity), maxFactor: nl.upTo ?? (nl.plastic ? 25 : 10) * lamS, postNodal: post, tol: 5e-4, prof: opts.prof,
+      printDir: b, firstFactor: Math.min(first, nl.upTo ?? Infinity), maxFactor: nl.upTo ?? (nl.plastic ? 25 : 10) * lamS, postNodal: post, tol: 5e-4, prof: opts.prof, pool: opts.pool,
       progress: (f) => progress('nonlinear', Math.min(0.99, f / Math.max(lamS * (nl.plastic ? 3 : 1.5), 1e-12))),
     });
     if (opts.prof) opts.prof.cuts = r.cuts;
