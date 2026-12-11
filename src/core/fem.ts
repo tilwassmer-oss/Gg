@@ -6,6 +6,17 @@
  * is bound by arithmetic, not by memory traffic (bracket, 200k voxels: 18.4 s vs. 18.3 s, 54 vs. 48 iterations).
  * Summing K·x in Float32 made it much worse (2191 iterations: the element contributions cancel for smooth x), and
  * the flexible Polak–Ribière β needed about 60× more iterations than the classic one.
+ *
+ * Feasibility notes (review P6, not implemented):
+ * - WASM SIMD (f64x2) for the element kernels: the unrolled kernels could be emitted as WASM bytecode at runtime like
+ *   kernelFor (no toolchain); expected 1.3–2× on K·x and the tangent. But all solver arrays would have to live in one
+ *   shared WebAssembly.Memory (threads), a refactor of the whole solver. Supported by all current browsers.
+ * - WebGPU: WGSL has no f64, and K·x in Float32 fails (above). Only mixed precision is realistic: the V-cycle in f32
+ *   on the GPU as preconditioner, CG and residuals in f64 on the CPU (the f32 V-cycle costs few iterations, above).
+ *   The V-cycle is ~60 % of the non-linear analysis (bracket 95k voxels, 4 cores), K·x on a GPU is typically
+ *   10× faster, transfers are ~1 MB per CG iteration: overall about 1.5–2× (the tangent stays on the CPU). Needs WGSL
+ *   kernels for K·x (node-wise gather or 8-colour scatter), Chebyshev, restriction and prolongation, and a CPU
+ *   fallback: WebGPU is not yet available in every browser (Chrome/Edge desktop yes, Firefox/Safari only recently).
  */
 import type { LoopJob, LoopRunner } from './nlkernels';
 
