@@ -72,6 +72,8 @@ class WorkerPool implements MatvecPool {
       if (!chunks) return;
       const P = chunks.length / 2;
       const en = shared(L.elNodes), w = L.elW ? shared(L.elW) : null;
+      // the level works on the shared weights from now on: changed weights (topology optimisation) reach the helpers
+      if (w) L.elW = w;
       const X = new Float64Array(new SharedArrayBuffer(L.nNodes * 24)), Y = new Float64Array(new SharedArrayBuffer(L.nNodes * 24));
       for (let p = 1; p < P; p++) {
         helpers[p - 1].postMessage({ type: 'level', id, en, w, X, Y, K1: L.K1, scale: L.scale, ranges: [chunks[2 * p], chunks[2 * p + 1]] } satisfies HelperIn);

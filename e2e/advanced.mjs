@@ -41,7 +41,7 @@ await page.getByLabel('Richtung', { exact: true }).nth(1).selectOption('+y');
 await page.getByLabel('Lastfall', { exact: true }).nth(1).selectOption('1');
 await page.getByRole('button', { name: /3D-gedruckt/ }).click();
 await page.getByRole('button', { name: /Wie in der Datei/ }).click();
-const sliderLabel = await page.locator('.res-value').innerText();
+const sliderLabel = await page.locator('.res-value').first().innerText();
 console.log('slider:', sliderLabel);
 await page.screenshot({ path: `${out}/adv-setup.png` });
 

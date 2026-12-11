@@ -166,6 +166,7 @@ export class Viewer {
     this.camera.position.set(150, -200, 150);
     this.controls = new OrbitControls(this.camera, this.renderer.domElement);
     this.controls.enableDamping = true;
+    this.controls.mouseButtons = { LEFT: THREE.MOUSE.ROTATE, MIDDLE: THREE.MOUSE.PAN, RIGHT: THREE.MOUSE.PAN };
     this.scene.add(new THREE.HemisphereLight('#ffffff', '#8a8f99', 1.6));
     const dl = new THREE.DirectionalLight('#ffffff', 1.4);
     dl.position.set(1, -1.5, 2);
@@ -270,9 +271,10 @@ export class Viewer {
     this.selectMode = mode;
     this.stroke = null;
     this.controls.enabled = true;
-    // with a selection tool the left button selects; the right button turns the view, the middle one pans
+    // left turns, right or wheel press pans, the wheel zooms; with a selection tool the left button selects,
+    // so the right one turns instead
     this.controls.mouseButtons = mode === 'off'
-      ? { LEFT: THREE.MOUSE.ROTATE, MIDDLE: THREE.MOUSE.DOLLY, RIGHT: THREE.MOUSE.PAN }
+      ? { LEFT: THREE.MOUSE.ROTATE, MIDDLE: THREE.MOUSE.PAN, RIGHT: THREE.MOUSE.PAN }
       : { LEFT: THREE.MOUSE.ROTATE, MIDDLE: THREE.MOUSE.PAN, RIGHT: THREE.MOUSE.ROTATE };
     this.renderer.domElement.style.cursor = mode === 'off' ? 'grab' : 'crosshair';
     this.drawOverlay(null);
@@ -516,6 +518,41 @@ export class Viewer {
     if (!this.pickEnabled || !this.onPick) return;
     const hit = this.pickHit(e);
     if (hit) this.onPick(hit.tri, hit.point);
+  }
+
+  private design: THREE.Group = new THREE.Group();
+
+  /**
+   * Optimised shape of a topology optimisation (generative design): drawn solid, the original part translucent
+   * (with its support and load colours); null shows the part again.
+   */
+  setDesign(d: { positions: Float32Array; indices: Uint32Array } | null, showPart = true): void {
+    if (!this.design.parent) this.scene.add(this.design);
+    for (const c of [...this.design.children]) {
+      this.design.remove(c);
+      disposeTree(c);
+    }
+    if (this.object) {
+      const m = this.object.material as THREE.MeshStandardMaterial;
+      m.transparent = !!d;
+      m.opacity = d ? 0.16 : 1;
+      m.depthWrite = !d;
+      m.visible = !d || showPart;
+      m.needsUpdate = true;
+    }
+    if (this.edges) this.edges.visible = !d || showPart;
+    if (d) {
+      const g = new THREE.BufferGeometry();
+      g.setAttribute('position', new THREE.BufferAttribute(d.positions, 3));
+      g.setIndex(new THREE.BufferAttribute(d.indices, 1));
+      g.computeVertexNormals();
+      g.computeBoundingSphere();
+      const mesh = new THREE.Mesh(g, new THREE.MeshStandardMaterial({
+        color: this.dark ? '#a78bfa' : '#7c3aed', metalness: 0.05, roughness: 0.6, side: THREE.DoubleSide,
+      }));
+      this.design.add(mesh);
+    }
+    this.dirty = true;
   }
 
   /** Surrounding bodies (not analysed): drawn translucent. */

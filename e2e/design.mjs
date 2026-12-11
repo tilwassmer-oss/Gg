@@ -1,0 +1,59 @@
+// End-to-end test of the generative design (topology optimisation): node e2e/design.mjs [url] [screenshotDir]
+// Example bracket: wall fixed, 50 N down on the arm top; keep 30 % of the material.
+import { createRequire } from 'node:module';
+import { readFileSync } from 'node:fs';
+const require = createRequire(import.meta.url);
+const { chromium } = require('playwright');
+
+const url = process.argv[2] ?? 'http://localhost:4173/';
+const out = process.argv[3] ?? '.';
+const browser = await chromium.launch({ args: ['--use-gl=swiftshader', '--enable-unsafe-swiftshader'] });
+const page = await browser.newPage({ viewport: { width: 1400, height: 900 }, locale: 'de-DE', acceptDownloads: true });
+const errors = [];
+page.on('pageerror', (e) => errors.push(String(e)));
+page.on('console', (m) => m.type() === 'error' && errors.push(m.text()));
+await page.goto(url);
+await page.getByRole('button', { name: 'Advanced' }).click();
+await page.getByText('Beispiel laden').click();
+await page.waitForTimeout(400);
+const clickAt = async (p, view) => {
+  const xy = await page.evaluate(([p, view]) => {
+    const v = window.breakpointViewer;
+    v.viewFrom(view);
+    return v.project(p);
+  }, [p, view]);
+  await page.waitForTimeout(300);
+  await page.mouse.click(xy.x, xy.y);
+  await page.waitForTimeout(200);
+};
+await clickAt([0, 10, 20], [-1, -0.4, 0.3]); // wall -> fixed
+await page.getByRole('button', { name: /Fläche/ }).first().click();
+await clickAt([55, 10, 40], [0.6, -1, 0.7]); // arm top
+await page.getByLabel('Betrag', { exact: true }).nth(0).fill('5');
+await page.getByLabel('Anteil des Materials, der bleibt').fill('0.3');
+const res = { keepLabel: await page.locator('.design-sec .res-value').innerText() };
+await page.getByRole('button', { name: 'Form optimieren' }).click();
+// live view in the running window
+await page.locator('.rm-density').first().waitFor({ timeout: 120000 });
+await page.waitForTimeout(3000);
+await page.screenshot({ path: `${out}/design-running.png` });
+res.liveText = (await page.locator('.rm-panel').innerText()).replace(/\n+/g, ' | ');
+await page.locator('.design-panel').waitFor({ timeout: 900000 });
+await page.waitForTimeout(600);
+await page.screenshot({ path: `${out}/design-result.png` });
+res.panel = (await page.locator('.design-panel').innerText()).replace(/\n+/g, ' | ');
+await page.getByLabel('Originalteil durchscheinend zeigen').uncheck();
+await page.waitForTimeout(400);
+await page.screenshot({ path: `${out}/design-only.png` });
+const [dl] = await Promise.all([page.waitForEvent('download'), page.getByRole('button', { name: 'Als STL herunterladen' }).click()]);
+const file = await dl.path();
+const buf = readFileSync(file);
+res.stlName = dl.suggestedFilename();
+res.stlTris = buf.readUInt32LE(80);
+res.stlSizeOk = buf.length === 84 + 50 * res.stlTris;
+// back to editing and reopen
+await page.getByRole('button', { name: /Bearbeiten/ }).first().click();
+res.reopen = await page.getByRole('button', { name: 'Optimierte Form öffnen' }).count() === 1;
+res.noErrors = errors.length === 0;
+console.log(res, errors);
+await browser.close();

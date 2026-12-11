@@ -18,6 +18,7 @@ import { runNonlinear, type NLMaterial } from './nonlinear';
 import { cylinderFit, meshBBox, meshVolume, subdivideForDisplay, type TriMesh, type Vec3 } from './mesh';
 import { runSubmodel, sampleSubmodel } from './submodel';
 import { cellFractions, countSolid, voxelize, voxelSizeForTarget, type VoxelGrid } from './voxelize';
+import { optimizeTopology, type TopoOptions, type TopoProgress, type TopoResult } from './topopt';
 
 export type Mode = 'fast' | 'accurate';
 
@@ -62,6 +63,8 @@ export interface AnalysisInput {
    * with a third of the voxel size (submodel, boundary values from the coarse solution).
    */
   refine?: boolean;
+  /** result surface for display: sample spacing in voxel edges (default 1.5) and triangle cap (default 300 000) */
+  display?: { spacing: number; maxTriangles: number };
   /** layer direction of a printed part: the refinement then follows the weak point including layer adhesion */
   printDir?: Vec3 | null;
   /**
@@ -92,7 +95,7 @@ export const SMOOTH_PASSES = 1;
 /** Radius of the zone around clamps and load patches excluded from the evaluation, in fast-mode voxels. */
 export const EXCLUDE_FAST_VOXELS = 2;
 
-export type Stage = 'voxelize' | 'setup' | 'solveLoad' | 'solveWeight' | 'post' | 'buckling' | 'nonlinear';
+export type Stage = 'voxelize' | 'setup' | 'solveLoad' | 'solveWeight' | 'post' | 'buckling' | 'nonlinear' | 'topo';
 /** live figures for the progress display (all optional; a later message only carries what changed) */
 export interface ProgressInfo {
   /** solid voxels / voxel edge, mm */
@@ -121,7 +124,9 @@ export interface ProgressInfo {
   /** total load of the increased case, kg (factor × this = load) */
   nlKg?: number;
 }
-export type ProgressFn = (stage: Stage, fraction: number, info?: ProgressInfo) => void;
+/** live figures, including those of a topology optimisation */
+export type RunProgressInfo = ProgressInfo & Partial<TopoProgress>;
+export type ProgressFn = (stage: Stage, fraction: number, info?: RunProgressInfo) => void;
 
 export type WarningCode = 'floatingRemoved' | 'thinWalls' | 'notConverged' | 'loadOnRemoved' | 'unmapped' | 'nuMixed';
 
@@ -432,7 +437,31 @@ function normalize(d: Vec3): Vec3 {
   return [d[0] / l, d[1] / l, d[2] / l];
 }
 
-export function runAnalysis(inp: AnalysisInput, progress: ProgressFn = () => {}, opts: { pool?: MatvecPool; /** solve all right-hand sides together (default true) */ block?: boolean; /** optional profile of the non-linear and buckling solvers, ms per part (measurements) */ prof?: Record<string, number> } = {}): AnalysisResult {
+type RunOptions = { pool?: MatvecPool; /** solve all right-hand sides together (default true) */ block?: boolean; /** optional profile of the non-linear and buckling solvers, ms per part (measurements) */ prof?: Record<string, number> };
+
+export function runAnalysis(inp: AnalysisInput, progress: ProgressFn = () => {}, opts: RunOptions = {}): AnalysisResult {
+  return analysisImpl(inp, progress, opts, null) as AnalysisResult;
+}
+
+/** Result of a topology optimisation (generative design): the design and figures of the full part. */
+export type TopologyResult = TopoResult & {
+  /** voxels and edge of the analysis grid, material volume (mm³) and mass (g) of the full part, seconds */
+  voxels: number;
+  voxelSize: number;
+  solidVolume: number;
+  massG: number;
+  seconds: number;
+};
+
+/**
+ * Generative design (stage 1): the same set-up as runAnalysis (voxels, supports, loads, solver), then a
+ * topology optimisation for maximum stiffness with the given share of the material (see topopt.ts).
+ */
+export function runTopology(inp: AnalysisInput, topo: TopoOptions, progress: ProgressFn = () => {}, opts: RunOptions = {}): TopologyResult {
+  return analysisImpl(inp, progress, opts, topo) as TopologyResult;
+}
+
+function analysisImpl(inp: AnalysisInput, progress: ProgressFn, opts: RunOptions, topo: TopoOptions | null): AnalysisResult | TopologyResult {
   const t0 = performance.now();
   const { mesh, material } = inp;
   const limits = inp.limits ?? DEFAULT_LIMITS;
@@ -690,6 +719,26 @@ export function runAnalysis(inp: AnalysisInput, progress: ProgressFn = () => {},
   const levels = buildHierarchy(L0, hex.K, E, opts.pool);
   progress('setup', 1, { voxels: L0.nEl, dofs: nDof, levels: levels.length });
 
+  if (topo) {
+    // supports and loads stay solid
+    const keep = new Uint8Array(L0.nNodes);
+    for (let i = 0; i < nDof; i++) if (L0.fixed[i]) keep[(i / 3) | 0] = 1;
+    for (const nn of L0.penNode) keep[nn] = 1;
+    const forces = fCases.filter((f) => f.some((v) => v !== 0));
+    if (!forces.length) throw new AnalysisError('noLoad');
+    for (const f of forces) for (let i = 0; i < nDof; i++) if (f[i] !== 0) keep[(i / 3) | 0] = 1;
+    progress('topo', 0);
+    const res = optimizeTopology(
+      { levels, grid: { nx: grid.nx, ny: grid.ny, nz: grid.nz, h, origin: grid.origin }, forces, elVol: elGeom, keepNodes: keep, tol: 1e-6 },
+      topo, (p) => progress('topo', p.topoIt / p.topoMax, p),
+    );
+    opts.pool?.release();
+    return {
+      ...res, voxels: L0.nEl, voxelSize: h, solidVolume, massG: rho * solidVolume * 1e6,
+      seconds: (performance.now() - t0) / 1000,
+    };
+  }
+
   const logTol = Math.log(tol);
   let iterations = 0;
   const solve = (f: Float64Array, stage: Stage) => {
@@ -833,8 +882,8 @@ export function runAnalysis(inp: AnalysisInput, progress: ProgressFn = () => {},
   const f32 = (a: Float64Array | null, len: number) => (a ? Float32Array.from(a) : new Float32Array(len));
   const nodeSG = f32(sG, L0.nNodes * 6), nodeUG = f32(uG, nDof);
   const nodeCases: CaseFields[] = uCases.map((uc, c) => ({ sL: f32(sCases[c], L0.nNodes * 6), uL: f32(uc, nDof) }));
-  const dispSpacing = Math.max(1.5 * h, 1e-9);
-  const disp = subdivideForDisplay(mesh, dispSpacing);
+  const dispSpacing = Math.max((inp.display?.spacing ?? 1.5) * h, 1e-9);
+  const disp = subdivideForDisplay(mesh, dispSpacing, inp.display?.maxTriangles);
   const dispNormals = vertexNormals(disp.positions, disp.indices);
   const sampled = sampleAtPoints(disp.positions, grid, L0, [
     { data: nodeSG, comps: 6 },

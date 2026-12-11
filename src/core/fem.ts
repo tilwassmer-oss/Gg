@@ -292,6 +292,39 @@ export function coarsen(fine: Level, Ke1: Float64Array, E: number): Level {
   return coarse;
 }
 
+const coarseCellMap = new WeakMap<Level, Int32Array>();
+
+/**
+ * The element weights of the finest level changed (topology optimisation): the coarse levels get the averaged
+ * weights again (as in coarsen), their diagonals, smoother bounds and the coarsest factorisation are renewed.
+ * The weights must stay > 0 (the element sets of the levels do not change). Writes into the existing elW arrays,
+ * so threads that share them (MatvecPool) see the new values.
+ */
+export function reweightHierarchy(levels: Level[]): void {
+  computeDiag(levels[0]);
+  levels[0].lmax = estimateLmax(levels[0]);
+  for (let l = 1; l < levels.length; l++) {
+    const fine = levels[l - 1], coarse = levels[l];
+    let map = coarseCellMap.get(coarse);
+    if (!map) {
+      map = new Int32Array(coarse.nx * coarse.ny * coarse.nz).fill(-1);
+      for (let e = 0; e < coarse.nEl; e++) map[coarse.elCell[e]] = e;
+      coarseCellMap.set(coarse, map);
+    }
+    const w = coarse.elW!;
+    w.fill(0);
+    const fnx = fine.nx, fny = fine.ny, cx = coarse.nx, cy = coarse.ny;
+    for (let e = 0; e < fine.nEl; e++) {
+      const c = fine.elCell[e];
+      const i = c % fnx, j = Math.floor(c / fnx) % fny, k = Math.floor(c / (fnx * fny));
+      w[map[(i >> 1) + cx * ((j >> 1) + cy * (k >> 1))]] += (fine.elW ? fine.elW[e] : 1) / 8;
+    }
+    computeDiag(coarse);
+    coarse.lmax = estimateLmax(coarse);
+    if (coarse.chol) factorCoarsest(coarse);
+  }
+}
+
 /** Dense Cholesky of the coarsest level (singular pivots are pinned). */
 export function factorCoarsest(L: Level): void {
   const n = L.nNodes * 3;
@@ -526,6 +559,8 @@ export interface SolveOptions {
   tol?: number;
   maxIter?: number;
   onIteration?: (it: number, relRes: number) => void;
+  /** start value (warm start, e.g. the previous design in an optimisation); the tolerance stays relative to ‖f‖ */
+  x0?: Float64Array;
 }
 
 /** Preconditioned CG on the finest level with multigrid V-cycle preconditioner. */
@@ -546,6 +581,12 @@ export function solvePCG(levels: Level[], f: Float64Array, opts: SolveOptions = 
   };
   const bnorm = Math.sqrt(dot(r, r));
   if (bnorm === 0) return { u, iterations: 0, relResidual: 0, converged: true };
+  if (opts.x0) {
+    for (let i = 0; i < n; i++) u[i] = L.fixed[i] ? 0 : opts.x0[i];
+    matvec(L, u, q);
+    for (let i = 0; i < n; i++) r[i] -= q[i];
+    if (Math.sqrt(dot(r, r)) / bnorm < tol) return { u, iterations: 0, relResidual: Math.sqrt(dot(r, r)) / bnorm, converged: true };
+  }
   vcycle(levels, work, 0, r, z);
   p.set(z);
   let rz = dot(r, z);

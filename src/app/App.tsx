@@ -1,5 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'preact/hooks';
-import type { AnalysisInput, AnalysisPart, Mode } from '../core/analysis';
+import type { AnalysisInput, AnalysisPart, Mode, TopologyResult } from '../core/analysis';
+import { binaryStl, type TopoOptions } from '../core/topopt';
+import { DesignPanel } from './DesignPanel';
 import { MODE_TARGET } from '../core/analysis';
 import { contactTriangles } from '../core/contact';
 import type { Limits } from '../core/evaluate';
@@ -14,6 +16,7 @@ import { BED_PRESETS, type BedKey, type SupportType } from '../core/supports';
 import { bucklingModeData, evaluateScenario, factors, loadScaling, nonlinearStepData, READABLE_RESULT_VERSIONS, scaleResult, type ScalableLoad } from '../core/whatif';
 import { fmt, getLang, onLangChange, setLang, t, help, type Key } from '../i18n';
 import { Viewer, type ArrowSpec, type Marking } from '../viewer/viewer';
+import { detailTier, MODEL_DETAIL, RESULT_DETAIL } from '../viewer/detail';
 import type { PublicResult, WorkerIn, WorkerOut } from '../worker/analysis.worker';
 import { exampleBracket } from './examples';
 import { importFile } from './importers';
@@ -214,6 +217,11 @@ function makeModel(name: string, mesh: TriMesh): Model {
   return { name, mesh, adj: triangleAdjacency(mesh), ...checkMesh(mesh) };
 }
 
+/** largest voxel count of a topology optimisation (each design iteration is a full solve) */
+const TOPO_MAX_VOXELS = 100_000;
+/** display detail of this device (more triangles on fast machines) */
+const TIER = detailTier();
+
 function baseName(name: string): string {
   return name.replace(/\.[^.]+$/, '') || 'model';
 }
@@ -338,7 +346,15 @@ export function App() {
   const [running, setRunning] = useState<RunState | null>(null);
   const runInput = useRef<AnalysisInput | null>(null);
   const [storedRes, setStored] = useState<StoredResult | null>(null);
-  const [screen, setScreen] = useState<'edit' | 'result'>('edit');
+  const [screen, setScreen] = useState<'edit' | 'result' | 'design'>('edit');
+  // generative design: share of the material to keep, the last design and whether the original part is shown
+  const [topoVol, setTopoVol] = useState(0.4);
+  const [design, setDesign] = useState<{ res: TopologyResult & { threads?: number }; model: { name: string }; supportsKey: string; loadsKey: string; volume: number } | null>(null);
+  const [showPart, setShowPart] = useState(true);
+  const runTopo = useRef<TopoOptions | null>(null);
+  useEffect(() => {
+    viewer.current?.setDesign(screen === 'design' && design ? design.res.surface : null, showPart);
+  }, [screen, design, showPart, model, dark]);
   const [view, setView] = useState<ViewState>(() => initialView());
   const [probes, setProbes] = useState<Probe[]>([]);
   const [band, setBand] = useState<BandRun | null>(null);
@@ -801,7 +817,7 @@ export function App() {
       return;
     }
     const merged = mergeMeshes(test.map((b) => b.mesh));
-    const mesh = refineMesh(merged, modelSize(merged) / 60);
+    const mesh = refineMesh(merged, modelSize(merged) / MODEL_DETAIL[TIER].div, MODEL_DETAIL[TIER].maxTriangles);
     const m = makeModel(test.length === 1 && list.length > 1 ? test[0].name : name, mesh);
     setModel(m);
     viewer.current?.setMesh(m.mesh);
@@ -1016,12 +1032,13 @@ export function App() {
       material,
       mode,
       targetVoxels: tgt ?? target,
-      supports: supports.map((x) => ({ type: x.type, triangles: x.triangles, axes: x.type === 'fixed' ? x.axes : undefined, bed: BED_PRESETS[x.bed] })),
+      supports: supports.map((x) => ({ type: x.type, triangles: x.triangles, axes: x.type === 'fixed' ? x.axes : undefined, bed: BED_PRESETS[advanced ? x.bed : DEFAULT_BED] })),
       loads: loads.map((l): LoadInput => ({
         triangles: l.triangles, kg: l.kg, dir: dirVector(model.mesh, l), kind: l.shape === 'face' ? l.kind : 'force',
         point: l.kind === 'remote' && l.shape === 'face' ? l.point ?? undefined : undefined, torqueNm: l.torqueNm, case: l.case,
         center: l.shape === 'face' ? undefined : l.center, radius: l.shape === 'face' ? undefined : l.radius,
-        via: viaOf(l),
+        // Essential offers no choice of counterpart or load introduction: its defaults apply
+        via: advanced ? viaOf(l) : undefined,
       })),
       caseNames: caseNames.slice(0, Math.max(used, 1)),
       selfWeight,
@@ -1029,6 +1046,7 @@ export function App() {
       print,
       ...(parts.length ? { parts } : {}),
       refine,
+      display: RESULT_DETAIL[TIER],
       printDir: layerVec,
       buckling,
       nonlinear: nl.plastic || nl.geometric ? { plastic: nl.plastic, geometric: nl.geometric, caseIndex: Math.min(nl.caseIndex, Math.max(used, 1) - 1) } : null,
@@ -1047,6 +1065,7 @@ export function App() {
       if (msg.type === 'progress') onProgress({ stage: msg.stage, fraction: msg.fraction, info: msg.info });
       else {
         w.terminate();
+        if (msg.type === 'topoDone') return;
         if (msg.type === 'done') {
           // review P7: show whether the solver could use several threads (needs a cross-origin isolated page)
           console.info(`BreakPoint: solver threads ${msg.result.threads ?? 1}, crossOriginIsolated ${globalThis.crossOriginIsolated === true}`);
@@ -1062,23 +1081,73 @@ export function App() {
     return w;
   }
 
-  function run() {
+  /** the input of a run, or null (with a message) if supports or loads are missing */
+  function checkedInput(needLoad: boolean): AnalysisInput | null {
     const input = buildInput();
-    if (!input || !model) return;
+    if (!input || !model) return null;
     if (supports.length === 0) {
       setRunError(t('run.needFixed'));
-      return;
+      return null;
     }
     const anyLoad = loads.some((l) => (l.kind === 'torque' && l.shape === 'face' ? l.torqueNm !== 0 : l.kg > 0));
-    if (!anyLoad && !selfWeight) {
+    if (!anyLoad && (needLoad || !selfWeight)) {
       setRunError(t('run.needLoad'));
-      return;
+      return null;
     }
     if (loads.some((l) => l.kind === 'remote' && l.shape === 'face' && !l.point)) {
       setRunError(t('load.needPoint'));
-      return;
+      return null;
     }
     setRunError(null);
+    return input;
+  }
+
+  /** generative design: topology optimisation with the current supports and loads */
+  function optimize() {
+    const checked = checkedInput(true);
+    if (!checked || !model) return;
+    // the optimisation runs 30–60 solves: the resolution is capped
+    const input: AnalysisInput = { ...checked, voxelSize: undefined, targetVoxels: Math.min(checked.targetVoxels ?? 25_000, TOPO_MAX_VOXELS), nonlinear: null, buckling: false, refine: false };
+    const topo: TopoOptions = { volume: topoVol };
+    bandWorker.current?.terminate();
+    bandWorker.current = null;
+    runInput.current = input;
+    runTopo.current = topo;
+    setRunning({ stage: 'voxelize', fraction: 0 });
+    const w = new Worker(new URL('../worker/analysis.worker.ts', import.meta.url), { type: 'module' });
+    worker.current = w;
+    const snap = { model, supportsKey: JSON.stringify(supports), loadsKey: JSON.stringify(loads), volume: topoVol };
+    w.onmessage = (e: MessageEvent<WorkerOut>) => {
+      const msg = e.data;
+      if (msg.type === 'progress') { setRunning({ stage: msg.stage, fraction: msg.fraction, info: msg.info }); return; }
+      w.terminate();
+      worker.current = null;
+      runTopo.current = null;
+      setRunning(null);
+      if (msg.type === 'topoDone') {
+        setDesign({ res: msg.result, ...snap });
+        setShowPart(true);
+        setScreen('design');
+      } else if (msg.type === 'error') setRunError(msg.code === 'generic' ? t('error.generic', { msg: msg.message }) : t(`error.${msg.code}` as Key));
+    };
+    w.onerror = (e) => {
+      w.terminate();
+      worker.current = null;
+      runTopo.current = null;
+      setRunning(null);
+      setRunError(t('error.generic', { msg: e.message }));
+    };
+    w.postMessage({ type: 'topo', input, topo, threads: THREADS } satisfies WorkerIn);
+  }
+
+  function saveDesignStl() {
+    if (!design) return;
+    download(binaryStl(design.res.surface), `${baseName(design.model.name)}-${t('design.fileSuffix')}.stl`);
+  }
+
+  function run() {
+    const input = checkedInput(false);
+    if (!input || !model) return;
     const snapshot = { model, supports, loads, selfWeight, target, print: input.print ?? null, input, partsKey };
     // the background levels of the previous result would only slow the new run down
     bandWorker.current?.terminate();
@@ -1107,6 +1176,7 @@ export function App() {
   function cancel() {
     worker.current?.terminate();
     worker.current = null;
+    runTopo.current = null;
     setRunning(null);
   }
 
@@ -1209,7 +1279,7 @@ export function App() {
             help={t('load.remoteHelp')} />
         )}
         {faceAdv && ld.kind === 'bearing' && <p class="muted small">{t('load.bearingHelp')}</p>}
-        {(ld.shape !== 'face' || ld.kind === 'force') && ld.shape !== 'point' && (
+        {advanced && (ld.shape !== 'face' || ld.kind === 'force') && ld.shape !== 'point' && (
           <div class="load">
             <span class="muted">{t('load.via')}</span>
             <select value={ld.via} aria-label={t('load.via')} onChange={(e) => updLoad(ld.id, { via: (e.target as HTMLSelectElement).value as LoadRegion['via'] })}>
@@ -1512,13 +1582,13 @@ export function App() {
                 ))}
               </span>
             )}
-            <select class="bed" value={x.bed} aria-label={t('support.bed')} title={t('support.bed')}
+            {advanced && <select class="bed" value={x.bed} aria-label={t('support.bed')} title={t('support.bed')}
               onChange={(e) => {
                 const bed = (e.target as HTMLSelectElement).value as BedKey;
                 setSupports(supports.map((y) => (y.id === x.id ? { ...y, bed } : y)));
               }}>
               {(Object.keys(BED_PRESETS) as BedKey[]).map((k) => <option value={k}>{t(`support.bed.${k}` as Key)}</option>)}
-            </select>
+            </select>}
             <button class="icon" title={t('bc.remove')} onClick={() => setSupports(supports.filter((y) => y.id !== x.id))}><Icon name="close" size={15} /></button>
           </div>
         ))}
@@ -1641,6 +1711,25 @@ export function App() {
         )}
         {runError && <p class="error">{runError}</p>}
       </section>
+
+      {advanced && (
+        <section class={`design-sec ${model ? '' : 'disabled'}`}>
+          <h2><StepIcon name="run" n={6} />{t('design.title')} <span class="beta">Beta</span> <Info text={t('design.help')} /></h2>
+          <div class="res-slider">
+            <div class="res-value">{t('design.keep', { p: fmt(topoVol * 100, 0) })}</div>
+            <input type="range" min={0.1} max={0.9} step={0.05} value={topoVol} aria-label={t('design.keepLabel')}
+              onInput={(e) => setTopoVol(+(e.target as HTMLInputElement).value)} />
+            <div class="res-ends"><span>{t('design.light')}</span><span>{t('design.stiff')}</span></div>
+          </div>
+          <div class="row">
+            <button class="secondary" disabled={!model || !!running} onClick={optimize}>{t('design.run')}</button>
+            {design && design.model === model && !running && (
+              <button class="link" onClick={() => setScreen('design')}>{t('design.open')}</button>
+            )}
+          </div>
+          <small class="muted">{t('design.note')}</small>
+        </section>
+      )}
     </>
   );
 
@@ -1700,6 +1789,9 @@ export function App() {
               onSave={saveResult}
               onCsv={saveCsv}
             />
+          ) : screen === 'design' && design ? (
+            <DesignPanel design={design.res} target={design.volume} showPart={showPart} onShowPart={setShowPart}
+              onStl={saveDesignStl} onBack={() => setScreen('edit')} />
           ) : editPanel}
         </aside>
 
@@ -1710,7 +1802,7 @@ export function App() {
           {!model && !assigning && <div class="empty">{t('import.drop')}</div>}
           {assigning && <div class="probe-hint">{t('bodies.clickHint')}</div>}
           {model && grid > 0 && !assigning && <div class="grid-label">{t('view.grid', { mm: fmt(grid, grid < 1 ? 1 : 0) })}</div>}
-          {!showResult && model && !assigning && tool !== 'none' && (
+          {!showResult && screen !== 'design' && model && !assigning && tool !== 'none' && (
             <div class="probe-hint">{areaSelect ? t(selMode === 'brush' ? 'sel.tipBrush' : 'sel.tipLasso') : t(`hint.${tool}` as Key)}</div>
           )}
           {showResult && result && ev && (
@@ -1736,7 +1828,7 @@ export function App() {
           onClose={() => setShowTable(false)}
         />
       )}
-      {running && <RunningModal run={running} input={runInput.current} unit={unitK} onCancel={cancel} />}
+      {running && <RunningModal run={running} input={runInput.current} topo={runTopo.current} unit={unitK} onCancel={cancel} />}
     </div>
   );
 }

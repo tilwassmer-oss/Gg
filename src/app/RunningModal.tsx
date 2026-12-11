@@ -1,9 +1,10 @@
 import { useEffect, useRef, useState } from 'preact/hooks';
-import type { AnalysisInput, ProgressInfo } from '../core/analysis';
+import type { AnalysisInput, RunProgressInfo } from '../core/analysis';
+import type { TopoOptions, TopoProgress } from '../core/topopt';
 import { fmt, t, type Key } from '../i18n';
 import { fmtForce, type ForceUnit } from './ResultScreen';
 
-export type RunInfo = ProgressInfo & { threads?: number };
+export type RunInfo = RunProgressInfo & { threads?: number };
 export interface RunState {
   stage: string;
   fraction: number;
@@ -11,10 +12,9 @@ export interface RunState {
 }
 
 /** the steps shown in the list; solveLoad / solveWeight are one step */
-type Step = 'voxelize' | 'setup' | 'solve' | 'post' | 'buckling' | 'nonlinear';
+type Step = 'voxelize' | 'setup' | 'solve' | 'post' | 'buckling' | 'nonlinear' | 'topo';
 const stepOf = (stage: string): Step => (stage === 'solveLoad' || stage === 'solveWeight' ? 'solve' : (stage as Step));
 
-const FACTS = 14;
 
 /** rough operation count of one preconditioned CG iteration per element (K·x 24×24 plus a multigrid V-cycle ≈ 10 K·x) */
 const OPS_PER_EL_IT = 2 * 24 * 24 * 10;
@@ -39,15 +39,18 @@ function humanTime(s: number): string {
 
 /**
  * Large centred window while an analysis runs: steps, live figures of the solver (model size, CG convergence,
- * load stepping), a small log and rotating facts, so the wait is visibly busy (and a bit entertaining).
+ * load stepping) and a small log, so the wait is visibly busy.
  */
-export function RunningModal(props: { run: RunState; input: AnalysisInput | null; unit: ForceUnit; onCancel: () => void }) {
+export function RunningModal(props: { run: RunState; input: AnalysisInput | null; topo?: TopoOptions | null; unit: ForceUnit; onCancel: () => void }) {
   const { run, input } = props;
   const info = run.info ?? {};
   const step = stepOf(run.stage);
-  const steps: Step[] = ['voxelize', 'setup', 'solve', 'post',
+  const steps: Step[] = props.topo ? ['voxelize', 'setup', 'topo'] : ['voxelize', 'setup', 'solve', 'post',
     ...(input?.buckling ? ['buckling' as Step] : []),
     ...(input?.nonlinear && (input.nonlinear.plastic || input.nonlinear.geometric) ? ['nonlinear' as Step] : [])];
+  // topology: last density picture and the stiffness history
+  const topoProj = useRef<TopoProgress['topoProj'] | null>(null);
+  const topoHist = useRef<number[]>([]);
 
   const [now, setNow] = useState(() => performance.now());
   const t0 = useRef(performance.now());
@@ -59,13 +62,11 @@ export function RunningModal(props: { run: RunState; input: AnalysisInput | null
   const cgTotal = useRef(0);
   const lastCg = useRef(0);
   const log = useRef<{ at: number; text: string }[]>([]);
-  const seen = useRef<{ stage?: string; dofs?: number; voxels?: number; nlStep?: number; bkCase?: number; minRes?: number }>({});
-  const [fact, setFact] = useState(() => Math.floor(Math.random() * FACTS));
+  const seen = useRef<{ stage?: string; dofs?: number; voxels?: number; nlStep?: number; bkCase?: number; minRes?: number; topoIt?: number }>({});
 
   useEffect(() => {
     const id = setInterval(() => setNow(performance.now()), 100);
-    const fid = setInterval(() => setFact((f) => (f + 1) % FACTS), 9000);
-    return () => { clearInterval(id); clearInterval(fid); };
+    return () => clearInterval(id);
   }, []);
 
   // collect the history from the progress messages (render-time bookkeeping on refs: each message renders once)
@@ -119,6 +120,15 @@ export function RunningModal(props: { run: RunState; input: AnalysisInput | null
     }
     say(t('wait.log.nlStep', { i: info.nlStep, f: load(info.nlTarget ?? 0) }));
   }
+
+  if (step === 'topo' && info.topoIt !== undefined && info.topoIt !== s.topoIt) {
+    s.topoIt = info.topoIt;
+    topoHist.current.push(info.topoC ? 1 / info.topoC : 0);
+    if (info.topoIt === 1 || info.topoIt % 5 === 0) {
+      say(t('wait.log.topo', { i: info.topoIt, s: fmt((info.topoC ? 1 / info.topoC : 0) * 100, 0), v: fmt((info.topoVol ?? 0) * 100, 0) }));
+    }
+  }
+  if (info.topoProj && info.topoProj !== topoProj.current) topoProj.current = info.topoProj;
 
   function load(f: number) {
     return info.nlKg && info.nlKg > 0 ? fmtForce(f * info.nlKg, props.unit) : `${fmt(f * 100, 0)} %`;
@@ -188,7 +198,9 @@ export function RunningModal(props: { run: RunState; input: AnalysisInput | null
               <Stat label={t('wait.cgTotal')} value={big(cgTotal.current)} title={t('wait.cgHelp')} />
             </div>
 
-            {step === 'nonlinear' ? (
+            {step === 'topo' ? (
+              <TopoPanel proj={topoProj.current} hist={topoHist.current} info={info} />
+            ) : step === 'nonlinear' ? (
               <NlPanel curve={nlCurve.current} info={info} load={load} />
             ) : step === 'buckling' ? (
               <div class="rm-panel">
@@ -216,11 +228,6 @@ export function RunningModal(props: { run: RunState; input: AnalysisInput | null
               </p>
             )}
           </div>
-        </div>
-
-        <div class="rm-fact">
-          <span class="rm-fact-tag">{t('wait.factTag')}</span>
-          <span key={fact} class="rm-fact-text">{t(`wait.fact${fact + 1}` as Key)}</span>
         </div>
 
         <div class="rm-foot">
@@ -301,4 +308,62 @@ function NlPanel(p: { curve: { f: number; u: number; d: number }[]; info: RunInf
       </div>
     </div>
   );
+}
+
+/** topology optimisation: density pictures along the three axes, stiffness over the iterations */
+function TopoPanel(p: { proj: TopoProgress['topoProj'] | null; hist: number[]; info: RunInfo }) {
+  const { proj, hist, info } = p;
+  const W = 320, H = 46;
+  const hi = Math.max(...hist, 1e-9);
+  const n = Math.max(hist.length - 1, 1);
+  const d = hist.map((v, i) => `${i ? 'L' : 'M'}${((i / n) * W).toFixed(1)},${(H - 3 - (v / hi) * (H - 6)).toFixed(1)}`).join('');
+  return (
+    <div class="rm-panel">
+      <div class="rm-panel-h">
+        {t('wait.topoTitle')}
+        <span class="mono">{info.topoIt ? t('wait.topoIt', { i: info.topoIt, n: info.topoMax ?? 0 }) : ''}</span>
+      </div>
+      {proj ? (
+        <div class="rm-topo">
+          <DensityImage w={proj.nx} h={proj.ny} data={proj.xy} flip />
+          <DensityImage w={proj.nx} h={proj.nz} data={proj.xz} flip />
+          <DensityImage w={proj.ny} h={proj.nz} data={proj.yz} flip />
+        </div>
+      ) : <div class="rm-topo muted small">…</div>}
+      <div class="muted small">{t('wait.topoViews')}</div>
+      {hist.length > 1 && (
+        <svg class="rm-spark rm-topo-spark" viewBox={`0 0 ${W} ${H}`} preserveAspectRatio="none">
+          <path d={d} class="line" />
+        </svg>
+      )}
+      <div class="rm-nlgrid small">
+        <span class="muted">{t('wait.topoStiff')}</span><b>{info.topoC ? `${fmt(100 / info.topoC, 0)} %` : '…'}</b>
+        <span class="muted">{t('wait.topoVol')}</span><b>{info.topoVol !== undefined ? `${fmt(info.topoVol * 100, 0)} %` : '…'}</b>
+        <span class="muted">{t('wait.topoChange')}</span><b>{info.topoChange !== undefined ? fmt(info.topoChange, 3) : '…'}</b>
+      </div>
+    </div>
+  );
+}
+
+/** a density field as a small greyscale picture (z up when flipped) */
+function DensityImage(p: { w: number; h: number; data: Float32Array; flip?: boolean }) {
+  const ref = useRef<HTMLCanvasElement>(null);
+  useEffect(() => {
+    const c = ref.current;
+    if (!c) return;
+    c.width = p.w;
+    c.height = p.h;
+    const ctx = c.getContext('2d');
+    if (!ctx) return;
+    const img = ctx.createImageData(p.w, p.h);
+    for (let j = 0; j < p.h; j++)
+      for (let i = 0; i < p.w; i++) {
+        const v = Math.min(1, Math.max(0, p.data[i + p.w * j]));
+        const o = ((p.flip ? p.h - 1 - j : j) * p.w + i) * 4;
+        // violet on transparent: the brand colour, stronger where more material is
+        img.data[o] = 124; img.data[o + 1] = 58; img.data[o + 2] = 237; img.data[o + 3] = Math.round(255 * v);
+      }
+    ctx.putImageData(img, 0, 0);
+  }, [p.data, p.w, p.h, p.flip]);
+  return <canvas ref={ref} class="rm-density" style={{ aspectRatio: `${p.w} / ${p.h}` }} />;
 }
