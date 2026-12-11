@@ -122,7 +122,9 @@ export function runBuckling(inp: BucklingInput): BucklingResult {
   const r = new Float64Array(nDof), w = new Float64Array(nDof), Aw = new Float64Array(nDof), Bw = new Float64Array(nDof);
   const p = new Float64Array(nDof), Ap = new Float64Array(nDof), Bp = new Float64Array(nDof);
   let hasP = false;
-  const tol = inp.tol ?? 1e-4;
+  // relative residual 1e-3 (review P5): the error of the Rayleigh quotient falls with the square of the eigenvector
+  // error – bracket 95k voxels: 62 -> 43 iterations, λ_cr changes by 1e-6 relative
+  const tol = inp.tol ?? 1e-3;
   const maxIter = inp.maxIter ?? 300;
   let it = 0, converged = false;
   for (; it < maxIter; it++) {
