@@ -10,7 +10,8 @@
  * the case at λ = 1, w_e = fill weight, ∇N for the unit cube at the 2×2×2 Gauss points.
  */
 import { matvec, vcyclePreconditioner, type Level } from './fem';
-import { NODE_SIGNS, type Hex8 } from './hex8';
+import type { Hex8 } from './hex8';
+import { bkContext, OP_NEGKS, type BKArrays } from './nlkernels';
 
 export interface BucklingInput {
   levels: Level[];
@@ -24,6 +25,8 @@ export interface BucklingInput {
   u: Float64Array;
   tol?: number;
   maxIter?: number;
+  /** optional profile: accumulated milliseconds per part (for measurements) */
+  prof?: Record<string, number>;
 }
 
 export interface BucklingResult {
@@ -35,29 +38,14 @@ export interface BucklingResult {
   converged: boolean;
 }
 
-/** Q[ij][a*8+b] = Σ_g ⅛ ∂_i N_a ∂_j N_b at the Gauss points of the unit cube (i, j = x, y, z). */
-function gradientProducts(): Float64Array[] {
-  const g = 1 / Math.sqrt(3);
-  const Q = Array.from({ length: 9 }, () => new Float64Array(64));
-  for (const [p0, q0, r0] of NODE_SIGNS) {
-    const xi = p0 * g, eta = q0 * g, zeta = r0 * g;
-    const G = NODE_SIGNS.map(([p, q, r]) => [
-      (p * (1 + q * eta) * (1 + r * zeta)) / 4,
-      ((1 + p * xi) * q * (1 + r * zeta)) / 4,
-      ((1 + p * xi) * (1 + q * eta) * r) / 4,
-    ]);
-    for (let i = 0; i < 3; i++)
-      for (let j = 0; j < 3; j++)
-        for (let a = 0; a < 8; a++) for (let b = 0; b < 8; b++) Q[i * 3 + j][a * 8 + b] += (G[a][i] * G[b][j]) / 8;
-  }
-  return Q;
-}
-
 export function runBuckling(inp: BucklingInput): BucklingResult {
   const L = inp.levels[0];
   const { nEl, elNodes, h } = L;
   const nDof = L.nNodes * 3;
   const fixed = L.fixed;
+  const prof = inp.prof;
+  const timed = <A extends unknown[]>(k: string, f: (...a: A) => void) =>
+    prof ? (...a: A) => { const t0 = performance.now(); f(...a); prof[k] = (prof[k] ?? 0) + performance.now() - t0; } : f;
   // element-centre stresses of the case (xx, yy, zz, xy, yz, zx)
   const sig = new Float64Array(nEl * 6);
   const ue = new Float64Array(24);
@@ -74,47 +62,27 @@ export function runBuckling(inp: BucklingInput): BucklingResult {
       sig[e * 6 + r] = f * v;
     }
   }
-  const Q = gradientProducts();
-  // Q_ij + Q_ji for the symmetric shear terms
-  const Qs = [Q[0], Q[4], Q[8], Q[1].map((v, k) => v + Q[3][k]), Q[5].map((v, k) => v + Q[7][k]), Q[2].map((v, k) => v + Q[6][k])];
-  const M = new Float64Array(64);
-  const xe = new Float64Array(24);
+  // −K_σ x by elements (nlkernels.ts): stress × (−h · fill weight) per element
+  const sw = new Float64Array(nEl * 6);
+  for (let e = 0; e < nEl; e++) {
+    const w = -h * inp.elGeom[e];
+    for (let c = 0; c < 6; c++) sw[e * 6 + c] = sig[e * 6 + c] * w;
+  }
+  const bk: BKArrays = { en: elNodes, sw, x: new Float64Array(0), y: new Float64Array(0) };
+  const ctx = bkContext(bk);
   /** y = −K_σ x */
-  const negKs = (x: Float64Array, y: Float64Array) => {
+  const negKs = timed('negKs', (x: Float64Array, y: Float64Array) => {
+    bk.x = x; bk.y = y;
     y.fill(0);
-    for (let e = 0; e < nEl; e++) {
-      const w = -h * inp.elGeom[e];
-      if (w === 0) continue;
-      const o = e * 6;
-      M.fill(0);
-      for (let c = 0; c < 6; c++) {
-        const s = sig[o + c] * w;
-        if (s === 0) continue;
-        const q = Qs[c];
-        for (let k = 0; k < 64; k++) M[k] += s * q[k];
-      }
-      for (let a = 0; a < 8; a++) {
-        const n3 = elNodes[e * 8 + a] * 3;
-        xe[a * 3] = x[n3]; xe[a * 3 + 1] = x[n3 + 1]; xe[a * 3 + 2] = x[n3 + 2];
-      }
-      for (let a = 0; a < 8; a++) {
-        let y0 = 0, y1 = 0, y2 = 0;
-        for (let b = 0; b < 8; b++) {
-          const m = M[a * 8 + b];
-          y0 += m * xe[b * 3]; y1 += m * xe[b * 3 + 1]; y2 += m * xe[b * 3 + 2];
-        }
-        const n3 = elNodes[e * 8 + a] * 3;
-        y[n3] += y0; y[n3 + 1] += y1; y[n3 + 2] += y2;
-      }
-    }
+    ctx.run(OP_NEGKS, 0, nEl);
     for (let i = 0; i < nDof; i++) if (fixed[i]) y[i] = 0;
-  };
-  const Kx = (x: Float64Array, y: Float64Array) => matvec(L, x, y);
+  });
+  const Kx = timed('Kx', (x: Float64Array, y: Float64Array) => matvec(L, x, y));
   const vc = vcyclePreconditioner(inp.levels);
-  const T = (r: Float64Array, z: Float64Array) => {
+  const T = timed('T', (r: Float64Array, z: Float64Array) => {
     vc(r, z);
     for (let i = 0; i < nDof; i++) if (fixed[i]) z[i] = 0;
-  };
+  });
   const dot = (a: Float64Array, b: Float64Array) => {
     let s = 0;
     for (let i = 0; i < a.length; i++) s += a[i] * b[i];

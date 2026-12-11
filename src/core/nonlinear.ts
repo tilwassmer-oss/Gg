@@ -20,9 +20,10 @@
  * load is bracketed within 2 %.
  */
 import { vcyclePreconditioner, type Level } from './fem';
-import { NODE_SIGNS, type Hex8 } from './hex8';
+import type { Hex8 } from './hex8';
 import type { FlowCurve } from './materials';
 import type { Vec3 } from './mesh';
+import { CACHE_HS, CACHE_PL, EP_SLOT, nlContext, OP_COND_GATHER, OP_COND_SCATTER, OP_EVAL, OP_EVAL_OUT, OP_TANGENT, type NLArrays, type NLParams } from './nlkernels';
 import { layerEq, layerStress, vonMises6 } from './tensor';
 
 export interface NLMaterial {
@@ -68,6 +69,8 @@ export interface NLInput {
   /** relative residual of an equilibrium (default 5e-4) */
   tol?: number;
   progress?: (factor: number, step: number) => void;
+  /** optional profile: accumulated milliseconds per part of the solver (for measurements) */
+  prof?: Record<string, number>;
 }
 
 export type NLFailure = 'fracture' | 'strength' | 'layer' | 'collapse' | 'none' | 'ownWeight';
@@ -124,58 +127,8 @@ export function runNonlinear(inp: NLInput): NLResult {
   const elMat = inp.elMat;
   const fixed = L.fixed;
   const geometric = inp.geometric, plastic = inp.plastic;
-
-  // unit-cube gradients at the Gauss points (factor 2 = dξ/dx for edge 1), Gauss point g sits next to corner g
-  const gq = 1 / Math.sqrt(3);
-  const GR = new Float64Array(8 * 24);
-  const GM = new Float64Array(8 * 3);
-  for (let g = 0; g < 8; g++) {
-    const [xi, eta, zeta] = NODE_SIGNS[g].map((v) => v * gq);
-    for (let a = 0; a < 8; a++) {
-      const [p, q, r] = NODE_SIGNS[a];
-      GR[g * 24 + a * 3] = (p * (1 + q * eta) * (1 + r * zeta)) / 4;
-      GR[g * 24 + a * 3 + 1] = ((1 + p * xi) * q * (1 + r * zeta)) / 4;
-      GR[g * 24 + a * 3 + 2] = ((1 + p * xi) * (1 + q * eta) * r) / 4;
-    }
-    GM[g * 3] = -4 * xi; GM[g * 3 + 1] = -4 * eta; GM[g * 3 + 2] = -4 * zeta;
-  }
-  // extrapolation Gauss points -> corners (as for the linear stresses)
-  const s3 = Math.sqrt(3);
-  const EX = new Float64Array(64);
-  for (let k = 0; k < 8; k++)
-    for (let g = 0; g < 8; g++) {
-      const [a, b, c] = NODE_SIGNS[k], [p, q, r] = NODE_SIGNS[g];
-      EX[k * 8 + g] = ((1 + p * a * s3) * (1 + q * b * s3) * (1 + r * c * s3)) / 8;
-    }
-  const R = hex.R, KaaInv = hex.KaaInv;
-  // full (uncondensed) unit element matrix [Kuu Kuα; Kαu Kαα] (33×33, E = 1, h = 1) for elastic small-strain elements
-  const K33 = new Float64Array(33 * 33);
-  {
-    const lam1 = nu / ((1 + nu) * (1 - 2 * nu)), mu1 = 1 / (2 * (1 + nu));
-    const B = new Float64Array(6 * 33);
-    for (let g = 0; g < 8; g++) {
-      B.fill(0);
-      const put = (col: number, gx: number, gy: number, gz: number) => {
-        B[col] = gx; B[33 * 3 + col] = gy; B[33 * 5 + col] = gz;
-        B[33 + col + 1] = gy; B[33 * 3 + col + 1] = gx; B[33 * 4 + col + 1] = gz;
-        B[66 + col + 2] = gz; B[33 * 4 + col + 2] = gy; B[33 * 5 + col + 2] = gx;
-      };
-      for (let a = 0; a < 8; a++) put(a * 3, GR[g * 24 + a * 3], GR[g * 24 + a * 3 + 1], GR[g * 24 + a * 3 + 2]);
-      put(24, GM[g * 3], 0, 0); put(27, 0, GM[g * 3 + 1], 0); put(30, 0, 0, GM[g * 3 + 2]);
-      for (let i = 0; i < 33; i++) {
-        const tr = B[i] + B[33 + i] + B[66 + i];
-        const Db = [
-          lam1 * tr + 2 * mu1 * B[i], lam1 * tr + 2 * mu1 * B[33 + i], lam1 * tr + 2 * mu1 * B[66 + i],
-          mu1 * B[99 + i], mu1 * B[132 + i], mu1 * B[165 + i],
-        ];
-        for (let j = 0; j < 33; j++) {
-          let v = 0;
-          for (let r = 0; r < 6; r++) v += B[r * 33 + j] * Db[r];
-          K33[j * 33 + i] += v / 8;
-        }
-      }
-    }
-  }
+  const prof = inp.prof;
+  const tick = (k: string, t0: number) => { if (prof) prof[k] = (prof[k] ?? 0) + performance.now() - t0; };
 
   // material constants
   const nm = inp.mats.length;
@@ -193,162 +146,41 @@ export function runNonlinear(inp: NLInput): NLResult {
     elFill[e] = inp.elE ? w / inp.elE[e] : w;
   }
 
-  // plastic state of the elements that ever yielded (slots): committed and trial, 8 Gauss points × (6 strain + peeq)
-  const slotOf = new Int32Array(nEl).fill(-1);
-  let nSlots = 0, cap = 256;
-  let epC = new Float64Array(cap * 56), epT = new Float64Array(cap * 56);
-  const alloc = (e: number) => {
-    if (nSlots === cap) {
-      cap *= 2;
-      const c2 = new Float64Array(cap * 56); c2.set(epC); epC = c2;
-      const t2 = new Float64Array(cap * 56); t2.set(epT); epT = t2;
-    }
-    epC.fill(0, nSlots * 56, nSlots * 56 + 56);
-    epT.fill(0, nSlots * 56, nSlots * 56 + 56);
-    slotOf[e] = nSlots;
-    return nSlots++;
-  };
+  // CG work vectors
+  const xU = new Float64Array(nDof), xA = new Float64Array(nA);
+  const cRU = new Float64Array(nDof), cRA = new Float64Array(nA);
+  const zU = new Float64Array(nDof), zA = new Float64Array(nA);
+  const pU = new Float64Array(nDof), pA = new Float64Array(nA);
+  const qU = new Float64Array(nDof), qA = new Float64Array(nA);
+  const tU = new Float64Array(nDof);
 
-  // state: x = [u (nDof), α (nA)]
-  const u = new Float64Array(nDof);
-  const alpha = new Float64Array(nA);
-  const fu = new Float64Array(nDof); // nodal internal forces (incl. penalty springs)
-  const fa = new Float64Array(nA); // incompatible-mode forces r_α
-  const accS = new Float64Array(nN * 6), accP = new Float64Array(nN * 6), accW = new Float64Array(nN);
-  /** 1 = some Gauss point of the element is plastic in the current state (set by evaluate) */
-  const elPlastic = new Uint8Array(nEl);
-  const x33 = new Float64Array(33);
-
-  const ue = new Float64Array(24), al = new Float64Array(9), fe = new Float64Array(24), ra = new Float64Array(9);
-  const ve = new Float64Array(24), we = new Float64Array(9);
-  const gpS = new Float64Array(48), gpP = new Float64Array(8);
-  // Gauss point scratch: H (9, row-major ∂u_i/∂X_J), S (6), unit flow direction n (6), θ, θ̄, peeq
-  const W = new Float64Array(26);
-
-  const gatherElement = (e: number, x: Float64Array, xa: Float64Array, outU: Float64Array, outA: Float64Array) => {
-    const o8 = e * 8;
-    for (let a = 0; a < 8; a++) {
-      const n3 = en[o8 + a] * 3;
-      outU[a * 3] = x[n3]; outU[a * 3 + 1] = x[n3 + 1]; outU[a * 3 + 2] = x[n3 + 2];
-    }
-    for (let k = 0; k < 9; k++) outA[k] = xa[e * 9 + k];
+  // arrays of the element loops (nlkernels.ts); the plastic state is kept for the elements that ever yielded (slots)
+  let cap = 256;
+  const A: NLArrays = {
+    en, elFill, elMat, elGeom: inp.elGeom, nodeMat: inp.nodeMat ?? null,
+    slotOf: new Int32Array(nEl).fill(-1), slotCtl: Int32Array.of(0, cap),
+    epC: new Float64Array(cap * EP_SLOT), epT: new Float64Array(cap * EP_SLOT), cPl: new Float64Array(cap * CACHE_PL),
+    cHS: geometric ? new Float32Array(nEl * CACHE_HS) : null,
+    u: new Float64Array(nDof), alpha: new Float64Array(nA), fu: new Float64Array(nDof), fa: new Float64Array(nA),
+    elPlastic: new Uint8Array(nEl),
+    accS: new Float64Array(nN * 6), accP: new Float64Array(nN * 6), accW: new Float64Array(nN),
+    v: pU, w: pA, yu: qU, ya: qA,
+    rA: cRA, tU, zu: zU, zA,
   };
-  /** gradient of (nodal values v, modes w) at Gauss point g into out[o..o+8], divided by h */
-  const gradAt = (g: number, v: Float64Array, w: Float64Array, out: Float64Array, o: number) => {
-    const gr = g * 24;
-    let h00 = 0, h01 = 0, h02 = 0, h10 = 0, h11 = 0, h12 = 0, h20 = 0, h21 = 0, h22 = 0;
-    for (let a = 0; a < 8; a++) {
-      const gx = GR[gr + a * 3], gy = GR[gr + a * 3 + 1], gz = GR[gr + a * 3 + 2];
-      const vx = v[a * 3], vy = v[a * 3 + 1], vz = v[a * 3 + 2];
-      h00 += vx * gx; h01 += vx * gy; h02 += vx * gz;
-      h10 += vy * gx; h11 += vy * gy; h12 += vy * gz;
-      h20 += vz * gx; h21 += vz * gy; h22 += vz * gz;
-    }
-    const m0 = GM[g * 3], m1 = GM[g * 3 + 1], m2 = GM[g * 3 + 2];
-    h00 += w[0] * m0; h10 += w[1] * m0; h20 += w[2] * m0;
-    h01 += w[3] * m1; h11 += w[4] * m1; h21 += w[5] * m1;
-    h02 += w[6] * m2; h12 += w[7] * m2; h22 += w[8] * m2;
-    const ih = 1 / h;
-    out[o] = h00 * ih; out[o + 1] = h01 * ih; out[o + 2] = h02 * ih;
-    out[o + 3] = h10 * ih; out[o + 4] = h11 * ih; out[o + 5] = h12 * ih;
-    out[o + 6] = h20 * ih; out[o + 7] = h21 * ih; out[o + 8] = h22 * ih;
+  const params: NLParams = { h, nu, geometric, plastic, mE, mG, mK, mY, mU, mEU, mH, R: hex.R, KaaInv: hex.KaaInv };
+  const ctx = nlContext(A, params);
+  const loop = (op: number) => ctx.run(op, 0, nEl);
+  const { u, alpha, fu, fa, accS, accP, accW } = A;
+  /** more slots were handed out than there is room for: grow (the evaluation is then repeated) */
+  const growSlots = () => {
+    const need = A.slotCtl[0];
+    while (cap < need) cap *= 2;
+    const grow = (a: Float64Array, per: number) => { const b = new Float64Array(cap * per); b.set(a); return b; };
+    A.epC = grow(A.epC, EP_SLOT); A.epT = grow(A.epT, EP_SLOT); A.cPl = grow(A.cPl, CACHE_PL);
+    A.slotCtl[1] = cap;
   };
-  /** add c·P·∇N (P row-major 3×3 at P[o..]) to the element forces */
-  const scatterGp = (g: number, c: number, P: Float64Array, o: number, f: Float64Array, r: Float64Array) => {
-    const gr = g * 24;
-    const P00 = P[o], P01 = P[o + 1], P02 = P[o + 2], P10 = P[o + 3], P11 = P[o + 4], P12 = P[o + 5], P20 = P[o + 6], P21 = P[o + 7], P22 = P[o + 8];
-    for (let a = 0; a < 8; a++) {
-      const gx = GR[gr + a * 3], gy = GR[gr + a * 3 + 1], gz = GR[gr + a * 3 + 2];
-      f[a * 3] += c * (P00 * gx + P01 * gy + P02 * gz);
-      f[a * 3 + 1] += c * (P10 * gx + P11 * gy + P12 * gz);
-      f[a * 3 + 2] += c * (P20 * gx + P21 * gy + P22 * gz);
-    }
-    const m0 = GM[g * 3], m1 = GM[g * 3 + 1], m2 = GM[g * 3 + 2];
-    r[0] += c * P00 * m0; r[1] += c * P10 * m0; r[2] += c * P20 * m0;
-    r[3] += c * P01 * m1; r[4] += c * P11 * m1; r[5] += c * P21 * m1;
-    r[6] += c * P02 * m2; r[7] += c * P12 * m2; r[8] += c * P22 * m2;
-  };
-
-  /**
-   * Stress at a Gauss point from W[0..8] = H: S into W[9..14], plastic flow direction / tangent factors into
-   * W[15..22] (θ̄ = 0 when elastic), new peeq into W[23]. With `slot` ≥ 0 the committed plastic strain is used;
-   * `write` stores the trial state (and allocates a slot for a newly yielding element), returns the slot.
-   */
-  const material = (e: number, g: number, mi: number, slot: number, write: boolean): number => {
-    const h00 = W[0], h01 = W[1], h02 = W[2], h10 = W[3], h11 = W[4], h12 = W[5], h20 = W[6], h21 = W[7], h22 = W[8];
-    let e0 = h00, e1 = h11, e2 = h22;
-    let e3 = 0.5 * (h01 + h10), e4 = 0.5 * (h12 + h21), e5 = 0.5 * (h20 + h02);
-    if (geometric) {
-      e0 += 0.5 * (h00 * h00 + h10 * h10 + h20 * h20);
-      e1 += 0.5 * (h01 * h01 + h11 * h11 + h21 * h21);
-      e2 += 0.5 * (h02 * h02 + h12 * h12 + h22 * h22);
-      e3 += 0.5 * (h00 * h01 + h10 * h11 + h20 * h21);
-      e4 += 0.5 * (h01 * h02 + h11 * h12 + h21 * h22);
-      e5 += 0.5 * (h02 * h00 + h12 * h10 + h22 * h20);
-    }
-    let pe = 0;
-    const co = slot >= 0 ? slot * 56 + g * 7 : -1;
-    if (co >= 0) {
-      e0 -= epC[co]; e1 -= epC[co + 1]; e2 -= epC[co + 2]; e3 -= epC[co + 3]; e4 -= epC[co + 4]; e5 -= epC[co + 5];
-      pe = epC[co + 6];
-    }
-    const G = mG[mi], G2 = 2 * G, G3 = 3 * G;
-    const tr = e0 + e1 + e2, m = tr / 3;
-    const p = mK[mi] * tr;
-    let s0 = G2 * (e0 - m), s1 = G2 * (e1 - m), s2 = G2 * (e2 - m), s3_ = G2 * e3, s4 = G2 * e4, s5 = G2 * e5;
-    W[21] = 1; W[22] = 0; W[23] = pe;
-    if (plastic) {
-      const ss = s0 * s0 + s1 * s1 + s2 * s2 + 2 * (s3_ * s3_ + s4 * s4 + s5 * s5);
-      const q = Math.sqrt(1.5 * ss);
-      const epsU = mEU[mi], Hh = mH[mi];
-      const sy = pe < epsU ? mY[mi] + Hh * pe : mU[mi];
-      const f = q - sy;
-      let dp = 0, Hc = pe < epsU ? Hh : 0;
-      if (f > 1e-9 * sy) {
-        dp = f / (G3 + Hc);
-        if (pe < epsU && pe + dp > epsU) { dp = (q - mU[mi]) / G3; Hc = 0; }
-      }
-      if (dp > 0) {
-        const nrm = 1 / Math.sqrt(ss);
-        W[15] = s0 * nrm; W[16] = s1 * nrm; W[17] = s2 * nrm; W[18] = s3_ * nrm; W[19] = s4 * nrm; W[20] = s5 * nrm;
-        const theta = 1 - (G3 * dp) / q;
-        W[21] = theta;
-        W[22] = 1 / (1 + Hc / G3) - (1 - theta);
-        W[23] = pe + dp;
-        if (write && slot < 0) slot = alloc(e);
-      }
-      if (write && slot >= 0) {
-        const to = slot * 56 + g * 7, cc = to;
-        let a0 = epC[cc], a1 = epC[cc + 1], a2 = epC[cc + 2], a3 = epC[cc + 3], a4 = epC[cc + 4], a5 = epC[cc + 5];
-        if (dp > 0) {
-          const k = (1.5 * dp) / q;
-          a0 += k * s0; a1 += k * s1; a2 += k * s2; a3 += k * s3_; a4 += k * s4; a5 += k * s5;
-        }
-        epT[to] = a0; epT[to + 1] = a1; epT[to + 2] = a2; epT[to + 3] = a3; epT[to + 4] = a4; epT[to + 5] = a5;
-        epT[to + 6] = pe + dp;
-      }
-      if (dp > 0) {
-        const sc = 1 - (G3 * dp) / q;
-        s0 *= sc; s1 *= sc; s2 *= sc; s3_ *= sc; s4 *= sc; s5 *= sc;
-      }
-    }
-    W[9] = s0 + p; W[10] = s1 + p; W[11] = s2 + p; W[12] = s3_; W[13] = s4; W[14] = s5;
-    return slot;
-  };
-
-  const Pg = new Float64Array(9), dH = new Float64Array(9);
-  /** first Piola–Kirchhoff stress P = F S from W into Pg */
-  const firstPK = () => {
-    const S00 = W[9], S11 = W[10], S22 = W[11], S01 = W[12], S12 = W[13], S20 = W[14];
-    Pg[0] = S00; Pg[1] = S01; Pg[2] = S20; Pg[3] = S01; Pg[4] = S11; Pg[5] = S12; Pg[6] = S20; Pg[7] = S12; Pg[8] = S22;
-    if (!geometric) return;
-    for (let i = 0; i < 3; i++) {
-      const a = W[i * 3], b = W[i * 3 + 1], c = W[i * 3 + 2];
-      Pg[i * 3] += a * S00 + b * S01 + c * S20;
-      Pg[i * 3 + 1] += a * S01 + b * S11 + c * S12;
-      Pg[i * 3 + 2] += a * S20 + b * S12 + c * S22;
-    }
-  };
+  /** the Gauss point cache belongs to the current (u, α): false after u or α changed without an evaluation */
+  let cacheOk = false;
 
   const applyPenalty = (x: Float64Array, y: Float64Array) => {
     const { penNode, penS } = L;
@@ -362,167 +194,50 @@ export function runNonlinear(inp: NLInput): NLResult {
   };
 
   /**
-   * Internal forces fu (nodal, with springs) and fa (modes) of the state (u, alpha); writes the trial plastic state.
-   * With `out` the Cauchy stress and peeq are extrapolated to the corners and averaged per node into accS / accP.
+   * Internal forces fu (nodal, with springs) and fa (modes) of the state (u, alpha); writes the trial plastic state
+   * and the Gauss point cache. With `out` the Cauchy stress and peeq are extrapolated to the corners and averaged per
+   * node into accS / accP.
    */
   function evaluate(out: boolean): void {
-    fu.fill(0);
-    if (out) { accS.fill(0); accP.fill(0); accW.fill(0); }
-    for (let e = 0; e < nEl; e++) {
-      gatherElement(e, u, alpha, ue, al);
-      const mi = elMat ? elMat[e] : 0;
-      const c = (elFill[e] * h * h) / 8;
-      let slot = slotOf[e];
-      fe.fill(0); ra.fill(0);
-      let pl = 0;
-      for (let g = 0; g < 8; g++) {
-        gradAt(g, ue, al, W, 0);
-        slot = material(e, g, mi, slot, true);
-        if (W[22] !== 0) pl = 1;
-        firstPK();
-        scatterGp(g, c, Pg, 0, fe, ra);
-        if (out) {
-          gpP[g] = W[23];
-          const o = g * 6;
-          if (geometric) {
-            // Cauchy stress σ = P Fᵀ / J
-            const F00 = 1 + W[0], F01 = W[1], F02 = W[2], F10 = W[3], F11 = 1 + W[4], F12 = W[5], F20 = W[6], F21 = W[7], F22 = 1 + W[8];
-            const J = F00 * (F11 * F22 - F12 * F21) - F01 * (F10 * F22 - F12 * F20) + F02 * (F10 * F21 - F11 * F20);
-            const iJ = J > 1e-6 ? 1 / J : 1;
-            gpS[o] = (Pg[0] * F00 + Pg[1] * F01 + Pg[2] * F02) * iJ;
-            gpS[o + 1] = (Pg[3] * F10 + Pg[4] * F11 + Pg[5] * F12) * iJ;
-            gpS[o + 2] = (Pg[6] * F20 + Pg[7] * F21 + Pg[8] * F22) * iJ;
-            gpS[o + 3] = (Pg[0] * F10 + Pg[1] * F11 + Pg[2] * F12) * iJ;
-            gpS[o + 4] = (Pg[3] * F20 + Pg[4] * F21 + Pg[5] * F22) * iJ;
-            gpS[o + 5] = (Pg[6] * F00 + Pg[7] * F01 + Pg[8] * F02) * iJ;
-          } else for (let r = 0; r < 6; r++) gpS[o + r] = W[9 + r];
-        }
-      }
-      elPlastic[e] = pl;
-      for (let k = 0; k < 9; k++) fa[e * 9 + k] = ra[k];
-      const o8 = e * 8;
-      for (let a = 0; a < 8; a++) {
-        const n = en[o8 + a], n3 = n * 3;
-        fu[n3] += fe[a * 3]; fu[n3 + 1] += fe[a * 3 + 1]; fu[n3 + 2] += fe[a * 3 + 2];
-        if (!out || (inp.nodeMat && elMat && elMat[e] !== inp.nodeMat[n])) continue;
-        const w = inp.elGeom[e];
-        accW[n] += w;
-        for (let g = 0; g < 8; g++) {
-          const x = w * EX[a * 8 + g];
-          for (let r = 0; r < 6; r++) accS[n * 6 + r] += x * gpS[g * 6 + r];
-          accP[n * 6] += x * gpP[g];
-        }
-      }
+    const t0 = prof ? performance.now() : 0;
+    for (;;) {
+      fu.fill(0);
+      if (out) { accS.fill(0); accP.fill(0); accW.fill(0); }
+      loop(out ? OP_EVAL_OUT : OP_EVAL);
+      if (A.slotCtl[0] <= A.slotCtl[1]) break;
+      growSlots();
     }
     applyPenalty(u, fu);
+    cacheOk = true;
+    tick(out ? 'evaluateOut' : 'evaluate', t0);
   }
 
-  /** Tangent product [yu; ya] = K_t [v; w] at the current state (fixed DOFs: v = 0 assumed, yu = 0). */
-  function tangent(v: Float64Array, w: Float64Array, yu: Float64Array, ya: Float64Array): void {
-    yu.fill(0);
-    for (let e = 0; e < nEl; e++) {
-      gatherElement(e, v, w, ve, we);
-      const mi = elMat ? elMat[e] : 0;
-      if (!geometric && !elPlastic[e]) {
-        // elastic small strain: the linear element matrix
-        const k = elFill[e] * mE[mi] * h;
-        for (let j = 0; j < 24; j++) x33[j] = ve[j];
-        for (let j = 0; j < 9; j++) x33[24 + j] = we[j];
-        for (let i = 0; i < 33; i++) {
-          let t = 0;
-          const row = i * 33;
-          for (let j = 0; j < 33; j++) t += K33[row + j] * x33[j];
-          if (i < 24) fe[i] = k * t; else ya[e * 9 + i - 24] = k * t;
-        }
-        const o8 = e * 8;
-        for (let a = 0; a < 8; a++) {
-          const n3 = en[o8 + a] * 3;
-          yu[n3] += fe[a * 3]; yu[n3 + 1] += fe[a * 3 + 1]; yu[n3 + 2] += fe[a * 3 + 2];
-        }
-        continue;
-      }
-      gatherElement(e, u, alpha, ue, al);
-      const G2 = 2 * mG[mi], Kb = mK[mi];
-      const c = (elFill[e] * h * h) / 8;
-      const slot = slotOf[e];
-      fe.fill(0); ra.fill(0);
-      for (let g = 0; g < 8; g++) {
-        gradAt(g, ue, al, W, 0);
-        material(e, g, mi, slot, false);
-        gradAt(g, ve, we, dH, 0);
-        // δE = sym(Fᵀ δH)
-        let d0 = dH[0], d1 = dH[4], d2 = dH[8];
-        let d3 = 0.5 * (dH[1] + dH[3]), d4 = 0.5 * (dH[5] + dH[7]), d5 = 0.5 * (dH[6] + dH[2]);
-        if (geometric) {
-          // (Hᵀ δH)_IJ = H_kI δH_kJ
-          const t = (I: number, J: number) => W[I] * dH[J] + W[3 + I] * dH[3 + J] + W[6 + I] * dH[6 + J];
-          d0 += t(0, 0); d1 += t(1, 1); d2 += t(2, 2);
-          d3 += 0.5 * (t(0, 1) + t(1, 0)); d4 += 0.5 * (t(1, 2) + t(2, 1)); d5 += 0.5 * (t(2, 0) + t(0, 2));
-        }
-        // δS = K tr I + 2Gθ dev − 2G θ̄ (n:δE) n
-        const tr = d0 + d1 + d2, m = tr / 3, th = W[21], tb = W[22];
-        const kp = Kb * tr, g2t = G2 * th;
-        let S0 = kp + g2t * (d0 - m), S1 = kp + g2t * (d1 - m), S2 = kp + g2t * (d2 - m), S3 = g2t * d3, S4 = g2t * d4, S5 = g2t * d5;
-        if (tb !== 0) {
-          const nd = G2 * tb * (W[15] * d0 + W[16] * d1 + W[17] * d2 + 2 * (W[18] * d3 + W[19] * d4 + W[20] * d5));
-          S0 -= nd * W[15]; S1 -= nd * W[16]; S2 -= nd * W[17]; S3 -= nd * W[18]; S4 -= nd * W[19]; S5 -= nd * W[20];
-        }
-        // δP = δH S + F δS
-        Pg[0] = S0; Pg[1] = S3; Pg[2] = S5; Pg[3] = S3; Pg[4] = S1; Pg[5] = S4; Pg[6] = S5; Pg[7] = S4; Pg[8] = S2;
-        if (geometric) {
-          const T00 = W[9], T11 = W[10], T22 = W[11], T01 = W[12], T12 = W[13], T20 = W[14];
-          for (let i = 0; i < 3; i++) {
-            const a = W[i * 3], b = W[i * 3 + 1], cc = W[i * 3 + 2];
-            const x = dH[i * 3], y = dH[i * 3 + 1], z = dH[i * 3 + 2];
-            Pg[i * 3] += a * S0 + b * S3 + cc * S5 + x * T00 + y * T01 + z * T20;
-            Pg[i * 3 + 1] += a * S3 + b * S1 + cc * S4 + x * T01 + y * T11 + z * T12;
-            Pg[i * 3 + 2] += a * S5 + b * S4 + cc * S2 + x * T20 + y * T12 + z * T22;
-          }
-        }
-        scatterGp(g, c, Pg, 0, fe, ra);
-      }
-      for (let k = 0; k < 9; k++) ya[e * 9 + k] = ra[k];
-      const o8 = e * 8;
-      for (let a = 0; a < 8; a++) {
-        const n3 = en[o8 + a] * 3;
-        yu[n3] += fe[a * 3]; yu[n3 + 1] += fe[a * 3 + 1]; yu[n3 + 2] += fe[a * 3 + 2];
-      }
-    }
-    applyPenalty(v, yu);
-    for (let i = 0; i < nDof; i++) if (fixed[i]) yu[i] = 0;
+  /** Tangent product [qU; qA] = K_t [pU; pA] at the last evaluated state (fixed DOFs: pU = 0 assumed, qU = 0). */
+  function tangent(): void {
+    if (!cacheOk) throw new Error('nonlinear: tangent of a state that was not evaluated');
+    const t0 = prof ? performance.now() : 0;
+    qU.fill(0);
+    loop(OP_TANGENT);
+    applyPenalty(pU, qU);
+    for (let i = 0; i < nDof; i++) if (fixed[i]) qU[i] = 0;
+    tick('tangent', t0);
   }
 
   // preconditioner: block factorisation of the elastic stiffness (exact condensation of α, one V-cycle)
   const vcyc = vcyclePreconditioner(inp.levels);
-  const tU = new Float64Array(nDof);
-  function precondition(ru: Float64Array, rA: Float64Array, zu: Float64Array, zA: Float64Array): void {
-    tU.set(ru);
-    for (let e = 0; e < nEl; e++) {
-      for (let j = 0; j < 24; j++) {
-        let s = 0;
-        for (let k = 0; k < 9; k++) s += R[k * 24 + j] * rA[e * 9 + k];
-        ve[j] = s;
-      }
-      const o8 = e * 8;
-      for (let a = 0; a < 8; a++) {
-        const n3 = en[o8 + a] * 3;
-        tU[n3] += ve[a * 3]; tU[n3 + 1] += ve[a * 3 + 1]; tU[n3 + 2] += ve[a * 3 + 2];
-      }
-    }
+  /** [zU; zA] ≈ K⁻¹ [cRU; cRA] */
+  function precondition(): void {
+    let t0 = prof ? performance.now() : 0;
+    tU.set(cRU);
+    loop(OP_COND_SCATTER);
     for (let i = 0; i < nDof; i++) if (fixed[i]) tU[i] = 0;
-    vcyc(tU, zu);
-    for (let e = 0; e < nEl; e++) {
-      const mi = elMat ? elMat[e] : 0;
-      const kInv = 1 / (elFill[e] * mE[mi] * h);
-      gatherElement(e, zu, rA, ve, we);
-      for (let k = 0; k < 9; k++) {
-        let s = 0;
-        for (let j = 0; j < 24; j++) s += R[k * 24 + j] * ve[j];
-        let t = 0;
-        for (let j = 0; j < 9; j++) t += KaaInv[k * 9 + j] * we[j];
-        zA[e * 9 + k] = s + kInv * t;
-      }
-    }
+    tick('condense', t0);
+    t0 = prof ? performance.now() : 0;
+    vcyc(tU, zU);
+    tick('vcycle', t0);
+    t0 = prof ? performance.now() : 0;
+    loop(OP_COND_GATHER);
+    tick('condense', t0);
   }
 
   const fext = new Float64Array(nDof);
@@ -540,12 +255,6 @@ export function runNonlinear(inp: NLInput): NLResult {
     for (let i = 0; i < nA; i++) rA[i] = -fa[i];
     return Math.sqrt(dot2(rU, rU, rA, rA));
   };
-  // CG work vectors
-  const xU = new Float64Array(nDof), xA = new Float64Array(nA);
-  const cRU = new Float64Array(nDof), cRA = new Float64Array(nA);
-  const zU = new Float64Array(nDof), zA = new Float64Array(nA);
-  const pU = new Float64Array(nDof), pA = new Float64Array(nA);
-  const qU = new Float64Array(nDof), qA = new Float64Array(nA);
   const u0 = new Float64Array(nDof), a0 = new Float64Array(nA);
   let totalIter = 0, cgTotal = 0;
   /** the last tangent solve stopped at MAX_CG without reaching its tolerance */
@@ -553,15 +262,23 @@ export function runNonlinear(inp: NLInput): NLResult {
 
   /** Preconditioned CG for K_t x = r; false on negative curvature (tangent not positive definite). */
   function solveTangent(eta: number): boolean {
+    const t0 = prof ? performance.now() : 0;
+    try {
+      return cgLoop(eta);
+    } finally {
+      tick('solveTangent', t0);
+    }
+  }
+  function cgLoop(eta: number): boolean {
     xU.fill(0); xA.fill(0);
     cRU.set(rU); cRA.set(rA);
     const r0 = Math.sqrt(dot2(cRU, cRU, cRA, cRA));
-    precondition(cRU, cRA, zU, zA);
+    precondition();
     pU.set(zU); pA.set(zA);
     let rz = dot2(cRU, zU, cRA, zA);
     cgCapped = false;
     for (let it = 0; it < MAX_CG; it++) {
-      tangent(pU, pA, qU, qA);
+      tangent();
       cgTotal++;
       const pq = dot2(pU, qU, pA, qA);
       if (!(pq > 0)) return false;
@@ -569,7 +286,7 @@ export function runNonlinear(inp: NLInput): NLResult {
       for (let i = 0; i < nDof; i++) { xU[i] += a * pU[i]; cRU[i] -= a * qU[i]; }
       for (let i = 0; i < nA; i++) { xA[i] += a * pA[i]; cRA[i] -= a * qA[i]; }
       if (Math.sqrt(dot2(cRU, cRU, cRA, cRA)) <= eta * r0) return true;
-      precondition(cRU, cRA, zU, zA);
+      precondition();
       const rzN = dot2(cRU, zU, cRA, zA);
       const b = rzN / rz;
       rz = rzN;
@@ -638,10 +355,18 @@ export function runNonlinear(inp: NLInput): NLResult {
   // committed state
   const uC = new Float64Array(nDof), aC = new Float64Array(nA);
   const uP = new Float64Array(nDof), aP = new Float64Array(nA);
-  const commitPlastic = () => epC.set(epT.subarray(0, nSlots * 56));
+  const commitPlastic = () => A.epC.set(A.epT.subarray(0, Math.min(A.slotCtl[0], cap) * EP_SLOT));
 
   /** nodal fields of the current (equilibrium) state and the failure utilisation */
   const stressOut = () => {
+    const t0 = prof ? performance.now() : 0;
+    try {
+      return stressOutImpl();
+    } finally {
+      tick('stressOut', t0);
+    }
+  };
+  const stressOutImpl = () => {
     evaluate(true);
     for (let n = 0; n < nN; n++) {
       const w = accW[n] > 0 ? 1 / accW[n] : 0;
@@ -719,6 +444,7 @@ export function runNonlinear(inp: NLInput): NLResult {
     if (lam > lamP && !geometric) {
       const r = (target - lam) / (lam - lamP);
       for (let i = 0; i < nDof; i++) u[i] = uC[i] + r * (uC[i] - uP[i]);
+      cacheOk = false;
       for (let i = 0; i < nA; i++) alpha[i] = aC[i] + r * (aC[i] - aP[i]);
     }
     inp.progress?.(target, step);
@@ -727,7 +453,7 @@ export function runNonlinear(inp: NLInput): NLResult {
       // no equilibrium: the step was too large or the load is beyond a limit point; only when even a small step
       // fails it is the limit (plastic collapse / instability)
       cuts++;
-      u.set(uC); alpha.set(aC);
+      u.set(uC); alpha.set(aC); cacheOk = false;
       if (target - lam <= BRACKET * Math.max(lam, 1e-12)) {
         if (target < lamBad) { lamBad = target; badKind = 'collapse'; badUtil = 0; badNode = -1; }
         break;
@@ -739,7 +465,7 @@ export function runNonlinear(inp: NLInput): NLResult {
     if (o.util >= 1) {
       // failure criterion exceeded: bracket the failure load
       if (target < lamBad) { lamBad = target; badKind = o.kind; badUtil = o.util; badNode = o.node; }
-      u.set(uC); alpha.set(aC);
+      u.set(uC); alpha.set(aC); cacheOk = false;
       if (lamBad - lam <= BRACKET * lamBad) break;
       continue;
     }

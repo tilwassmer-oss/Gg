@@ -5,10 +5,12 @@ import { createPool, ParallelError } from './pool';
 export type PublicResult = Omit<AnalysisResult, 'fe'> & {
   /** threads the solver ran on (absent in older results) */
   threads?: number;
+  /** solver profile, ms per part (only when requested, for measurements) */
+  prof?: Record<string, number>;
 };
 
 /** threads: upper limit for the solver threads (default: the CPU cores, at most 8) */
-export type WorkerIn = { type: 'run'; input: AnalysisInput; threads?: number };
+export type WorkerIn = { type: 'run'; input: AnalysisInput; threads?: number; /** return the solver profile */ profile?: boolean };
 export type WorkerOut =
   | { type: 'progress'; stage: string; fraction: number }
   | { type: 'done'; result: PublicResult }
@@ -32,17 +34,18 @@ ctx.onmessage = async (ev: MessageEvent<WorkerIn>) => {
     };
     let res: AnalysisResult;
     let threads = pool?.threads ?? 1;
+    const prof: Record<string, number> | undefined = msg.profile ? {} : undefined;
     try {
-      res = runAnalysis(msg.input, progress, { pool: pool ?? undefined });
+      res = runAnalysis(msg.input, progress, { pool: pool ?? undefined, prof });
     } catch (e) {
       if (!(e instanceof ParallelError)) throw e;
       // a helper got lost: the same again on one thread
       pool?.close();
       threads = 1;
-      res = runAnalysis(msg.input, progress);
+      res = runAnalysis(msg.input, progress, { prof });
     }
     const { fe: _fe, ...rest } = res;
-    const pub: PublicResult = { ...rest, threads };
+    const pub: PublicResult = { ...rest, threads, ...(prof ? { prof } : {}) };
     const d = pub.data;
     const buffers = [d.grid.occ, d.nodes.grid, d.nodes.candidate, d.nodes.sG, d.nodes.uG, d.display.positions, d.display.indices,
       d.display.sG, d.display.uG, ...d.nodes.cases.flatMap((c) => [c.sL, c.uL]), ...d.display.cases.flatMap((c) => [c.sL, c.uL])].map((a) => a.buffer as ArrayBuffer);

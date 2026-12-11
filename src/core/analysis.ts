@@ -404,7 +404,7 @@ function normalize(d: Vec3): Vec3 {
   return [d[0] / l, d[1] / l, d[2] / l];
 }
 
-export function runAnalysis(inp: AnalysisInput, progress: ProgressFn = () => {}, opts: { pool?: MatvecPool; /** solve all right-hand sides together (default true) */ block?: boolean } = {}): AnalysisResult {
+export function runAnalysis(inp: AnalysisInput, progress: ProgressFn = () => {}, opts: { pool?: MatvecPool; /** solve all right-hand sides together (default true) */ block?: boolean; /** optional profile of the non-linear and buckling solvers, ms per part (measurements) */ prof?: Record<string, number> } = {}): AnalysisResult {
   const t0 = performance.now();
   const { mesh, material } = inp;
   const limits = inp.limits ?? DEFAULT_LIMITS;
@@ -881,7 +881,8 @@ export function runAnalysis(inp: AnalysisInput, progress: ProgressFn = () => {},
     const cases = uCases.map((uc) => {
       if (!uc) return null;
       progress('buckling', done++ / loadedCases);
-      const r = runBuckling({ levels, hex, E, elE: matInfo?.elE ?? null, elGeom, u: uc });
+      const r = runBuckling({ levels, hex, E, elE: matInfo?.elE ?? null, elGeom, u: uc, prof: opts.prof });
+      if (opts.prof) opts.prof.bucklingIterations = (opts.prof.bucklingIterations ?? 0) + r.iterations;
       if (!r.mode || !Number.isFinite(r.factor)) return { factor: null, point: null, nodes: new Float32Array(0), display: new Float32Array(0) };
       const nodes = Float32Array.from(r.mode);
       let best = -1, bm = 0;
@@ -924,9 +925,10 @@ export function runAnalysis(inp: AnalysisInput, progress: ProgressFn = () => {},
     const r = runNonlinear({
       levels, hex, nu: material.nu, mats: nlMats, elMat: matInfo?.elMat ?? null, elE: matInfo?.elE ?? null, elGeom,
       nodeMat: matInfo?.nodeMat, E, fG, fL: fCases[ci], plastic: nl.plastic, geometric: nl.geometric, candidate,
-      printDir: b, firstFactor: Math.min(first, nl.upTo ?? Infinity), maxFactor: nl.upTo ?? (nl.plastic ? 25 : 10) * lamS, postNodal: post, tol: 5e-4,
+      printDir: b, firstFactor: Math.min(first, nl.upTo ?? Infinity), maxFactor: nl.upTo ?? (nl.plastic ? 25 : 10) * lamS, postNodal: post, tol: 5e-4, prof: opts.prof,
       progress: (f) => progress('nonlinear', Math.min(0.99, f / Math.max(lamS * (nl.plastic ? 3 : 1.5), 1e-12))),
     });
+    if (opts.prof) opts.prof.cuts = r.cuts;
     const steps = r.steps.map((st) => {
       const out = sampleAtPoints(disp.positions, grid, L0, [
         { data: st.s, comps: 6 }, { data: st.u, comps: 3 }, { data: st.peeq, comps: 1 },
