@@ -648,3 +648,39 @@ td.ck-value { font-variant-numeric: tabular-nums; }
 .rm-density { width: 100%; max-height: 110px; object-fit: contain; image-rendering: pixelated; background: var(--subtle); border-radius: 4px; }
 .rm-topo-spark { height: 46px; margin-top: 6px; }
 .rm-topo-spark .line { stroke: #7c3aed; }
+
+/* step-by-step guide: questions in the middle of the 3D view, click requests at the top */
+.guide { position: absolute; inset: 0; display: flex; justify-content: center; padding: 16px; pointer-events: none; z-index: 5; }
+.guide.ask { align-items: center; background: color-mix(in srgb, var(--bg) 55%, transparent); pointer-events: auto; }
+.guide.pick { align-items: flex-start; }
+.guide-card {
+  pointer-events: auto; width: min(560px, 100%); max-height: 100%; overflow: auto; background: var(--panel); color: var(--text);
+  border: 1px solid var(--line); border-top: 4px solid var(--accent); border-radius: 14px; padding: 16px 20px;
+  box-shadow: 0 12px 40px rgba(0, 0, 0, 0.18); animation: rm-fade 0.25s ease-out;
+}
+.guide.pick .guide-card { width: min(520px, 100%); padding: 12px 16px; }
+.guide-card h3 { margin: 6px 0 10px; font-size: 1.2rem; line-height: 1.3; }
+.guide.pick .guide-card h3 { font-size: 1.05rem; }
+.guide-card p { margin: 6px 0; }
+.guide-phases { display: flex; gap: 4px; flex-wrap: wrap; font-size: 0.72rem; }
+.guide-phases span { padding: 2px 8px; border-radius: 999px; background: var(--bg); color: var(--muted); }
+.guide-phases span.done { color: var(--accent); }
+.guide-phases span.cur { background: var(--accent); color: #fff; font-weight: 600; }
+.guide-choices { display: grid; grid-template-columns: 1fr; gap: 8px; margin: 10px 0 4px; }
+.guide-choices.two { grid-template-columns: 1fr 1fr; }
+.guide-choice {
+  display: flex; align-items: center; gap: 12px; text-align: left; padding: 10px 14px; border-radius: 10px;
+  border: 1px solid var(--line); background: var(--panel); color: var(--text); font-size: 0.95rem;
+}
+.guide-choice:hover { border-color: var(--accent); background: var(--accent-soft); }
+.guide-choice.on { border-color: var(--accent); background: var(--accent-soft); box-shadow: inset 0 0 0 1px var(--accent); }
+.guide-choice svg { flex: none; color: var(--accent); }
+.guide-choice span { display: flex; flex-direction: column; gap: 2px; }
+.guide-choice small { color: var(--muted); font-size: 0.8rem; }
+.guide-other { display: flex; align-items: center; gap: 8px; font-size: 0.9rem; color: var(--muted); }
+.guide-amount { display: flex; align-items: center; gap: 10px; font-size: 1.1rem; }
+.guide-amount input { width: 9em; font-size: 1.2rem; padding: 6px 10px; }
+.guide-amount .swatch { width: 14px; height: 14px; border-radius: 4px; }
+.guide-foot { display: flex; align-items: center; gap: 12px; margin-top: 12px; }
+.guide-foot .primary { margin-left: auto; width: auto; padding: 8px 22px; }
+@media (max-width: 600px) { .guide-choices.two { grid-template-columns: 1fr; } }

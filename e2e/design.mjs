@@ -4,11 +4,13 @@ import { createRequire } from 'node:module';
 import { readFileSync } from 'node:fs';
 const require = createRequire(import.meta.url);
 const { chromium } = require('playwright');
+const { declineGuide } = await import('./noguide.mjs');
 
 const url = process.argv[2] ?? 'http://localhost:4173/';
 const out = process.argv[3] ?? '.';
 const browser = await chromium.launch({ args: ['--use-gl=swiftshader', '--enable-unsafe-swiftshader'] });
 const page = await browser.newPage({ viewport: { width: 1400, height: 900 }, locale: 'de-DE', acceptDownloads: true });
+await declineGuide(page);
 const errors = [];
 page.on('pageerror', (e) => errors.push(String(e)));
 page.on('console', (m) => m.type() === 'error' && errors.push(m.text()));

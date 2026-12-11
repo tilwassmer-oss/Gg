@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState } from 'preact/hooks';
 import type { AnalysisInput, AnalysisPart, Mode, TopologyResult } from '../core/analysis';
 import { binaryStl, type TopoOptions } from '../core/topopt';
 import { DesignPanel } from './DesignPanel';
+import { Guide } from './Guide';
 import { MODE_TARGET } from '../core/analysis';
 import { contactTriangles } from '../core/contact';
 import type { Limits } from '../core/evaluate';
@@ -219,6 +220,8 @@ function makeModel(name: string, mesh: TriMesh): Model {
 
 /** largest voxel count of a topology optimisation (each design iteration is a full solve) */
 const TOPO_MAX_VOXELS = 100_000;
+/** quick choices of the step-by-step guide (the full table stays one click away) */
+const GUIDE_MATERIALS = ['pla', 'petg', 'abs', 'resin', 's235', 'al6061'];
 /** display detail of this device (more triangles on fast machines) */
 const TIER = detailTier();
 
@@ -347,6 +350,8 @@ export function App() {
   const runInput = useRef<AnalysisInput | null>(null);
   const [storedRes, setStored] = useState<StoredResult | null>(null);
   const [screen, setScreen] = useState<'edit' | 'result' | 'design'>('edit');
+  // step-by-step guide, offered after each import (the key restarts it for a new model)
+  const [guide, setGuide] = useState(0);
   // generative design: share of the material to keep, the last design and whether the original part is shown
   const [topoVol, setTopoVol] = useState(0.4);
   const [design, setDesign] = useState<{ res: TopologyResult & { threads?: number }; model: { name: string }; supportsKey: string; loadsKey: string; volume: number } | null>(null);
@@ -771,7 +776,8 @@ export function App() {
         const triangles = tool === 'face' ? floodSelect(model.mesh, model.adj, tri, tolerance) : discRegion(model.mesh, model.adj, tri, point, radius);
         setLoads([...loads, {
           id: nextId++, triangles, seed: tri, shape: tool, center: tool === 'face' ? undefined : point, radius,
-          kind: 'force', kg: 1, dir: 'down', vec: [0, 0, -1], point: null, torqueNm: 1, case: 0, via: 'direct',
+          // clicked faces push perpendicular onto the surface by default (painted regions keep "down")
+          kind: 'force', kg: 1, dir: 'normal', vec: [0, 0, -1], point: null, torqueNm: 1, case: 0, via: 'direct',
         }]);
       } else if (tool !== 'none') {
         let sel: number[];
@@ -804,7 +810,7 @@ export function App() {
   }
 
   /** Build the analysed model from the bodies marked as test object; show the surroundings. */
-  function finalize(list: Body[], name = fileName) {
+  function finalize(list: Body[], name = fileName, offerGuide = true) {
     const test = list.filter((b) => b.role === 'test');
     const env = list.filter((b) => b.role === 'env');
     setAssigning(false);
@@ -823,6 +829,7 @@ export function App() {
     viewer.current?.setMesh(m.mesh);
     viewer.current?.setEnvironment(env.length ? mergeMeshes(env.map((b) => b.mesh)) : null);
     setTool('fixed');
+    if (offerGuide) setGuide((g) => Math.abs(g) + 1);
   }
 
   function loadBodies(list: Body[], name: string) {
@@ -849,7 +856,7 @@ export function App() {
       viewer.current?.setEnvironment(env.length ? mergeMeshes(env.map((x) => x.mesh)) : null);
       return;
     }
-    finalize(bodies.map((x) => (x.id === id ? { ...x, role: 'remove' as Role } : x)));
+    finalize(bodies.map((x) => (x.id === id ? { ...x, role: 'remove' as Role } : x)), fileName, false);
   }
 
   async function openProject(file: File) {
@@ -1021,7 +1028,7 @@ export function App() {
   }
 
   function rescale(f: number) {
-    finalize(bodies.map((b) => ({ ...b, mesh: scaleMesh(b.mesh, f) })));
+    finalize(bodies.map((b) => ({ ...b, mesh: scaleMesh(b.mesh, f) })), fileName, false);
   }
 
   function buildInput(tgt?: number): AnalysisInput | null {
@@ -1619,7 +1626,7 @@ export function App() {
           <div class="suggest" key={c.body.id}>
             <span class="with-ic"><Icon name="link" size={15} />{t('contact.touches', { name: c.body.name })}</span>
             <button class="small" onClick={() => setLoads([...loads, {
-              id: nextId++, triangles: c.tris, seed: c.tris[0], shape: 'face', radius: 0, kind: 'force', kg: 1, dir: 'down',
+              id: nextId++, triangles: c.tris, seed: c.tris[0], shape: 'face', radius: 0, kind: 'force', kg: 1, dir: 'normal',
               vec: [0, 0, -1], point: null, torqueNm: 1, case: 0, via: 'plastic',
             }])}><Icon name="loads" size={15} />{t('contact.asLoad')}</button>
           </div>
@@ -1812,6 +1819,19 @@ export function App() {
               deformFactor={deformScale(size, refDisp, view.deformed && !view.section, advanced && view.trueScale)} maxDisp={(evView ?? ev).maxDisplacement} />
           )}
           {showResult && advanced && view.probeMode && <div class="probe-hint">{t('probe.hint')}</div>}
+          {guide > 0 && model && screen === 'edit' && !running && !assigning && (
+            <Guide key={guide}
+              tool={tool} setTool={setTool} supports={supports.length}
+              loads={loads.map((l, i) => ({ id: l.id, kg: l.kg, dir: l.dir, shape: l.shape, color: LOAD_COLORS[i % LOAD_COLORS.length] }))}
+              updLoad={updLoad} unit={unitK === 'N' ? 'N' : t('bc.kg')} forceFactor={forceFactor}
+              sizeHint={info?.hint ? { hint: info.hint, size: info.size } : null} onRescale={rescale}
+              quickMaterials={GUIDE_MATERIALS.map((id) => materials.find((m) => m.id === id)).filter((m): m is Material => !!m)
+                .map((m) => ({ id: m.id, label: matName(m), sub: t(materialGroups([m])[0].label) }))}
+              matId={matId} onMaterial={setMatId} onMoreMaterials={() => setShowTable(true)}
+              isPrintable={(id) => printable(materials.find((m) => m.id === id) ?? material)}
+              printed={printed} setPrinted={setPrinted} setPrintVec={setPrintVec}
+              advanced={advanced} mode={mode} setMode={setMode} onRun={run} onClose={() => setGuide((g) => -Math.abs(g))} />
+          )}
         </div>
       </main>
       <footer>{t('footer')}</footer>

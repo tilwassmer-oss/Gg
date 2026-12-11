@@ -5,6 +5,13 @@ und wo es zuerst versagt. Läuft komplett im Browser – keine Installation, kei
 
 **Bedienung** in fünf Schritten:
 
+Nach jedem Import bietet BreakPoint einen **Schritt-für-Schritt-Assistenten** an: In der Mitte des 3D-Fensters
+steht immer genau eine Frage (Einheit stimmt? Material? 3D-gedruckt, wie liegt es auf dem Bett? Wie wird es
+gehalten? Wo greift die Last an, wie groß, in welche Richtung? Schnell oder genau?), beantwortet mit großen
+Knöpfen. Aufforderungen zum Klicken ins Modell rutschen nach oben, damit das Modell frei bleibt; eine Last ist ein
+Klick, dann geht es weiter. *Zurück* und *Selbst weitermachen* gibt es in jedem Schritt; alles Eingestellte steht
+danach normal im linken Panel. Code: `src/app/Guide.tsx`.
+
 1. **Modell** laden (STL/STEP/OBJ/3MF, mm). Enthält die Datei mehrere Körper, wird jeder als
    *Testobjekt*, *Umgebung* oder *Entfernen* zugeordnet (Knöpfe oder Klick im 3D-Fenster). Mehrere
    Testobjekte werden zu einem Teil vereinigt und gelten an den Berührflächen als fest verbunden (verklebt). Jedes
@@ -29,6 +36,8 @@ und wo es zuerst versagt. Läuft komplett im Browser – keine Installation, kei
    ein Bolzen auf einer ebenen Fläche wird abgelehnt). Im 3D-Fenster zeigen Symbole die Art: schraffiertes
    Quadrat = fest, Platte mit Rollen = gleitend, gestrichelte Achse = Bolzen.
 4. **Last**: auf eine *Fläche* oder einen *Punkt* (Advanced zusätzlich: *Kreis* mit wählbarem Durchmesser).
+   Angeklickte Lasten wirken standardmäßig *senkrecht auf die Fläche* (drückend); mit Pinsel/Lasso gemalte
+   Bereiche starten mit *nach unten*.
    **Auswahl** für *Fest*, *Gleitend* und Flächenlasten: *Klick* (ganze Fläche bis zur Winkel-Toleranz),
    *Pinsel* (Durchmesser in mm, malt zusammenhängend auf der getroffenen Oberfläche) oder *Lasso*
    (Schlinge im Bild; es zählen nur sichtbare Dreiecke – das Modell wird dafür einmal mit der

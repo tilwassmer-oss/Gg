@@ -4,6 +4,7 @@
 import { createRequire } from 'node:module';
 const require = createRequire(import.meta.url);
 const { chromium } = require('playwright');
+const { declineGuide } = await import('./noguide.mjs');
 const fs = require('node:fs');
 
 const url = process.argv[2] ?? 'http://localhost:4173/';
@@ -19,6 +20,7 @@ const stl = `solid two\n${boxStl([0, 0, 0], [50, 10, 10])}\n${boxStl([50, 0, 0],
 
 const browser = await chromium.launch({ args: ['--use-gl=swiftshader', '--enable-unsafe-swiftshader'] });
 const page = await browser.newPage({ viewport: { width: 1400, height: 860 }, locale: 'de-DE', acceptDownloads: true });
+await declineGuide(page);
 const errors = [];
 page.on('pageerror', (e) => errors.push(String(e)));
 page.on('console', (m) => m.type() === 'error' && errors.push(m.text()));
