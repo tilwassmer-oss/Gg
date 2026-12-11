@@ -131,7 +131,7 @@ export function accuracyNote(band: BandView | null, ev: Evaluation, times: numbe
 }
 
 /** Plain-language summary of a result (shared by the result panel and the saved report). */
-export function describeResult(res: PublicResult, ev: Evaluation, view: ViewState, advanced: boolean, unit: ForceUnit) {
+export function describeResult(res: PublicResult, ev: Evaluation, view: ViewState, _advanced: boolean, unit: ForceUnit) {
   const d = res.data;
   const cases = d.base.cases;
   const sel = view.caseSel;
@@ -139,9 +139,8 @@ export function describeResult(res: PublicResult, ev: Evaluation, view: ViewStat
   // kg/N for pure force cases, otherwise a factor in %
   const inForce = sel !== 'envelope' && caseInfo.hasLoad && caseInfo.totalKg > 0 && caseInfo.torqueNmm === 0;
   const hf = ev.holdsFactor;
-  // how many times the load set now (incl. the what-if factor) the part takes before it may break
-  const lam = advanced ? view.factor : 1;
-  const times = hf !== null && Number.isFinite(hf) && lam > 0 ? hf / lam : ev.safetyFactor;
+  // how many times the load set the part takes before it may break
+  const times = hf !== null && Number.isFinite(hf) ? hf : ev.safetyFactor;
   const load = (() => {
     if (sel === 'envelope') return t('result.loadCases', { n: cases.length });
     const parts: string[] = [];
@@ -149,15 +148,15 @@ export function describeResult(res: PublicResult, ev: Evaluation, view: ViewStat
       caseInfo.totalKg > 0 ? fmtForce(caseInfo.totalKg * l, unit) : '',
       caseInfo.torqueNmm > 0 ? `${fmt((caseInfo.torqueNmm / 1000) * l, 2)} N·m` : '',
     ].filter(Boolean).join(' + ');
-    const now = amount(lam);
+    const now = amount(1);
     if (now) parts.push(now);
     if (d.base.selfWeight) parts.push(t('result.selfWeight'));
     if (!parts.length) return null;
     const v = parts.join(' + ');
-    return Math.abs(lam - 1) > 1e-9 && now ? t('result.loadScaled', { v, c: amount(1) }) : t('result.loadUsed', { v });
+    return t('result.loadUsed', { v });
   })();
   // "breaks" only when even the expected failure load (without reduction) lies below the load
-  const xTimes = ev.expectedFactor !== null && lam > 0 ? ev.expectedFactor / lam : times;
+  const xTimes = ev.expectedFactor ?? times;
   const vkey = ev.failsUnderOwnWeight ? 'own' : ev.rating === 'red' ? (xTimes < 1 ? 'breaks' : 'red') : ev.rating;
   // allowed load (with the material's reduction): what the rating rests on
   const breakAt = hf === null || !Number.isFinite(hf) || ev.failsUnderOwnWeight ? null
@@ -215,7 +214,7 @@ export function ResultPanel(props: {
   const bigDeform = ev.maxDisplacement / (d.grid.h * Math.hypot(d.grid.nx, d.grid.ny, d.grid.nz));
   const sel = view.caseSel;
   const caseInfo = cases[typeof sel === 'number' ? sel : ev.caseIndex];
-  // the slider shows kg/N for pure force cases, otherwise a factor in %
+  // limit loads in kg/N for pure force cases, otherwise as a factor in %
   const inForce = sel !== 'envelope' && caseInfo.hasLoad && caseInfo.totalKg > 0 && caseInfo.torqueNmm === 0;
   const anyLoad = cases.some((c) => c.hasLoad);
   const [tab, setTab] = useState<'values' | 'probes' | 'reactions' | 'details' | null>(null);
@@ -230,10 +229,6 @@ export function ResultPanel(props: {
   // every row on the same (linear) basis: the non-linear result belongs to the computed material only
   const rows = useMemo(() => shown.map((m) => compareMaterials(d, [m], { ...scen, linearOnly: true, printDir: printable(m) ? props.printVec : null })[0]),
     [res, shown.map((m) => m.id).join(), props.materials, view.factor, sel, props.limits, props.printVec]);
-  const hf = ev.holdsFactor;
-  const maxF = Math.max(2, hf !== null && Number.isFinite(hf) ? 2 * hf : 0);
-  const setFactor = (f: number) => props.onView({ ...view, factor: Math.max(0, f) });
-  const total = inForce ? caseInfo.totalKg : 1;
 
   const desc = describeResult(res, ev, view, advanced, unit);
   const { times } = desc;
@@ -340,35 +335,6 @@ export function ResultPanel(props: {
       {d.buckling && anyLoad && <BucklingSection d={d} ev={ev} view={view} onView={props.onView} unit={unit} material={props.material} advanced={advanced} />}
 
       {d.nonlinear && <NonlinearSection d={d} view={view} onView={props.onView} unit={unit} material={props.material} printVec={props.printVec} advanced={advanced} />}
-
-      {advanced && anyLoad && (
-        <section class="whatif">
-          <h3>{t('whatif.title')} <Info text={t('whatif.help')} /></h3>
-          <div class="row">
-            <input class="kg-slider" type="range" min={0} max={maxF} step={maxF / 400} value={Math.min(view.factor, maxF)}
-              aria-label={t('whatif.title')} onInput={(e) => setFactor(+(e.target as HTMLInputElement).value)} />
-          </div>
-          <div class="row">
-            {inForce ? (
-              <>
-                <input class="kg-input" type="number" min={0} step={0.1}
-                  value={+(view.factor * total * (unit === 'N' ? G_N_PER_KG : 1)).toFixed(3)}
-                  onChange={(e) => setFactor((+(e.target as HTMLInputElement).value || 0) / (unit === 'N' ? G_N_PER_KG : 1) / total)} />
-                <span>{unit === 'N' ? 'N' : t('bc.kg')}</span>
-              </>
-            ) : (
-              <>
-                <input class="kg-input" type="number" min={0} step={5} value={+(view.factor * 100).toFixed(1)}
-                  onChange={(e) => setFactor((+(e.target as HTMLInputElement).value || 0) / 100)} />
-                <span>%</span>
-              </>
-            )}
-            {Math.abs(view.factor - 1) > 1e-9 && (
-              <button class="small with-ic" onClick={() => setFactor(1)}><Icon name="reset" size={14} />{inForce ? fmtForce(total, unit) : '100 %'}</button>
-            )}
-          </div>
-        </section>
-      )}
 
       {advanced && (
         <div class="tabs" role="tablist">

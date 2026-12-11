@@ -54,7 +54,7 @@ danach normal im linken Panel. Code: `src/app/Guide.tsx`.
 
 Der **Ergebnis-Screen** spricht Laiensprache: „Hält – mit genug Reserve“ / „Hält – aber knapp“ /
 „Zu wenig Reserve“ / „Bricht wahrscheinlich“, dazu „verträgt etwa das x-Fache“ (bezogen auf die oben
-angezeigte, gerechnete Last bzw. die Was-wäre-wenn-Last), *Bruchgefahr ab ca.
+angezeigte, gerechnete Last), *Bruchgefahr ab ca.
 X kg* und *Empfohlen bis ca. Y kg* (die Hälfte). Die Schwachstelle ist eine ruhige rote
 Zielmarke (Kreis mit Strichen, konstante Bildschirmgröße), die das Ergebnis nicht verdeckt. Weiter:
 
@@ -62,7 +62,7 @@ Zielmarke (Kreis mit Strichen, konstante Bildschirmgröße), die das Ergebnis ni
   **Auslastung** (Spannung / zulässige Spannung in %, feste Skala 0–100 %, rot erst ab 100 %) /
   **Zug/Druck / Verformung**. Die Verformung wird überhöht gezeigt; die Angabe „× N überhöht · max. X mm“
   und der Schalter 1:1 nur in Advanced. Die Überhöhung bezieht sich auf die gerechnete Last, damit
-  die Form beim Was-wäre-wenn-Regler nicht hin- und herspringt, sondern linear mitwächst. Halterungen und
+  die Form über die Laststufen einer nichtlinearen Rechnung linear mitwächst. Halterungen und
   Lastpfeile sind im Ergebnis standardmäßig aus (ein gemeinsamer Schalter blendet sie ein).
   Nicht bewertete Stellen (Ränder fester Einspannungen, Punktlasten) sind **grau**.
 - **Schnittebene** X/Y/Z – solange ein Schnitt aktiv ist, wird das Teil unverformt gezeigt
@@ -137,7 +137,8 @@ aktiv“ zeigt sie an (*anzeigen* / *zurücksetzen*). Daneben: Lasteinheit **kg 
 - Auflösung per Regler von *Am schnellsten* (20 k Würfel) bis *Am genauesten* (600 k), Standard 100 k
 - Kreislast mit wählbarem Durchmesser
 - Mehrere **Lastfälle** (LF 1, LF 2, …) und die Hüllkurve *Ungünstigster*
-- **Was wäre wenn:** Last-Regler – Ampel, Werte und Farben ändern sich live, ohne neu zu rechnen
+- Den früheren *Was-wäre-wenn*-Lastregler gibt es nicht mehr: Für eine andere Last neu rechnen (der lineare
+  Teil skaliert intern weiter, z. B. für Grenzlast und Materialvergleich)
 - **Druckrichtung** (beliebig, über den Druck-Schalter) + **Schichthaftung**: Normal- und Schubspannung in der
   Schichtfuge werden gegen σ_zul × Schichtfaktor geprüft (PLA 0,6, PETG 0,7, ABS/ASA 0,5; in der
   Materialtabelle änderbar). Ändern ohne Neurechnung.

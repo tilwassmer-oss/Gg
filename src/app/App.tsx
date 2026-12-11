@@ -509,8 +509,7 @@ export function App() {
     return () => { bandWorker.current?.terminate(); bandWorker.current = null; };
   }, [storedRes]);
 
-  // exaggeration from the displacement at load factor 1: fixed while the what-if slider moves (otherwise the rounded
-  // factor jumps and the shape wobbles); the shown deformation then grows linearly with the load
+  // exaggeration from the displacement at load factor 1 (non-linear steps keep it, so the shape grows with the load)
   const refDisp = useMemo(
     () => (viewData ? evaluateScenario(viewData, { ...viewScenario, factor: 1 }).maxDisplacement : 0),
     [viewData, view.caseSel, material, limits, printed, printVec],
