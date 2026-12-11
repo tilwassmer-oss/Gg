@@ -76,6 +76,8 @@ export interface NLParams {
   mU: Float64Array;
   mEU: Float64Array;
   mH: Float64Array;
+  /** compressive / tensile yield ratio r of the paraboloid criterion (1: von Mises), see tensor.equivalentStress */
+  mR: Float64Array;
   /** incompatible modes of hex8.ts */
   R: Float64Array;
   KaaInv: Float64Array;
@@ -197,7 +199,7 @@ const k33Cache = new Map<number, Float64Array>();
 /** The element loops of the non-linear solver for one thread. */
 export function nlContext(A: NLArrays, P: NLParams): LoopContext {
   const { GR, GM, EX } = tables();
-  const { h, geometric, plastic, mE, mG, mK, mY, mU, mEU, mH } = P;
+  const { h, geometric, plastic, mE, mG, mK, mY, mU, mEU, mH, mR } = P;
   const en = A.en, elFill = A.elFill, elMat = A.elMat;
   let K33 = k33Cache.get(P.nu);
   if (!K33) { K33 = unitK33(P.nu); k33Cache.set(P.nu, K33); }
@@ -303,27 +305,99 @@ export function nlContext(A: NLArrays, P: NLParams): LoopContext {
     }
     const G = mG[mi], G2 = 2 * G, G3 = 3 * G;
     const tr = e0 + e1 + e2, m = tr / 3;
-    const p = mK[mi] * tr;
+    let p = mK[mi] * tr;
     let s0 = G2 * (e0 - m), s1 = G2 * (e1 - m), s2 = G2 * (e2 - m), s3_ = G2 * e3, s4 = G2 * e4, s5 = G2 * e5;
     W[21] = 1; W[22] = 0; W[23] = pe;
     if (plastic) {
       const ss = s0 * s0 + s1 * s1 + s2 * s2 + 2 * (s3_ * s3_ + s4 * s4 + s5 * s5);
       const q = Math.sqrt(1.5 * ss);
-      const epsU = mEU[mi], Hh = mH[mi];
-      const sy = pe < epsU ? mY[mi] + Hh * pe : mU[mi];
-      const f = q - sy;
-      let dp = 0, Hc = pe < epsU ? Hh : 0;
-      if (f > 1e-9 * sy) {
-        dp = f / (G3 + Hc);
-        if (pe < epsU && pe + dp > epsU) { dp = (q - mU[mi]) / G3; Hc = 0; }
+      const epsU = mEU[mi], Hh = mH[mi], rr = mR ? mR[mi] : 1;
+      const syAt = (x: number) => (x < epsU ? mY[mi] + Hh * x : mU[mi]);
+      const sy0 = syAt(pe);
+      // plastic strain increment (tensor components), deviator scale, new peeq
+      let d0 = 0, d1 = 0, d2 = 0, d3 = 0, d4 = 0, d5 = 0, sc = 1, peN = pe, plast = false;
+      if (rr === 1) {
+        // J2 (von Mises), radial return: q − 3G Δp = σy(pe + Δp)
+        if (q - sy0 > 1e-9 * sy0) {
+          let dp: number, Hc: number;
+          if (pe < epsU) {
+            Hc = Hh; dp = (q - sy0) / (G3 + Hh);
+            // across the kink at epsU: continue on the flat part
+            if (pe + dp > epsU) { dp = (q - mU[mi]) / G3; Hc = 0; }
+          } else { Hc = 0; dp = (q - sy0) / G3; }
+          if (pe + dp >= epsU) Hc = 0;
+          if (dp > 0) {
+            plast = true;
+            const nrm = 1 / Math.sqrt(ss);
+            W[15] = s0 * nrm; W[16] = s1 * nrm; W[17] = s2 * nrm; W[18] = s3_ * nrm; W[19] = s4 * nrm; W[20] = s5 * nrm;
+            sc = 1 - (G3 * dp) / q;
+            W[21] = sc;
+            W[22] = 1 / (1 + Hc / G3) - (1 - sc);
+            const k = (1.5 * dp) / q;
+            d0 = k * s0; d1 = k * s1; d2 = k * s2; d3 = k * s3_; d4 = k * s4; d5 = k * s5;
+            peN = pe + dp;
+          }
+        }
+      } else {
+        // pressure-dependent yield (Raghava paraboloid, r = σc/σt; review: plastics are stronger in compression)
+        //   F = q² + 3 (r − 1) σy p − r σy² = 0,  associated flow  Δεp = Δλ (3 s + (r − 1) σy I)
+        // (plastic Poisson ratio (2 − r)/(1 + r), 0.30 for r = 1.3; Raghava et al. 1973), peeq work-conjugate:
+        //   σy Δpe = σ:Δεp, which in uniaxial tension is the axial plastic strain. The return is closed in s and p:
+        //   s = s_tr / D, D = 1 + 6GΔλ,  p = p_tr − 3K (r − 1) σy Δλ; consistent tangent symmetric (Simo–Hughes).
+        const rm = rr - 1, Kb = mK[mi], q2 = q * q;
+        const Fy = (sy: number, pp: number, qq2: number) => qq2 + 3 * rm * sy * pp - rr * sy * sy;
+        if (Fy(sy0, p, q2) > 1e-9 * sy0 * sy0) {
+          plast = true;
+          let sy = sy0, dl = 0, D = 1;
+          for (let outer = 0; outer < 30; outer++) {
+            // Δλ at fixed σy: g(Δλ) = q²/D² + 3 (r − 1) σy (p − 3K (r − 1) σy Δλ) − r σy², convex and decreasing
+            const a = 3 * rm * sy, b = 3 * Kb * rm * sy;
+            dl = 0;
+            for (let it = 0; it < 40; it++) {
+              D = 1 + 6 * G * dl;
+              const gq = q2 / (D * D) + a * (p - b * dl) - rr * sy * sy;
+              const dg = (-12 * G * q2) / (D * D * D) - a * b;
+              const step = -gq / dg;
+              dl = Math.max(0, dl + step);
+              if (Math.abs(step) <= 1e-13 * (1 + dl) || Math.abs(gq) <= 1e-12 * sy * sy) break;
+            }
+            D = 1 + 6 * G * dl;
+            const qn = q / D, pn = p - 3 * Kb * rm * sy * dl;
+            const dpe = (dl * (2 * qn * qn + 3 * rm * sy * pn)) / sy;
+            const target = syAt(pe + dpe);
+            if (Math.abs(target - sy) <= 1e-10 * sy) break;
+            // relaxed fixed point, exact for r = 1 on a linear piece
+            const Hl = pe + dpe < epsU ? Hh : 0;
+            sy += (target - sy) / (1 + Hl / G3);
+          }
+          D = 1 + 6 * G * dl;
+          const qn = q / D, pn = p - 3 * Kb * rm * sy * dl;
+          const w = 2 * qn * qn + 3 * rm * sy * pn;
+          const dpe = (dl * w) / sy;
+          peN = pe + dpe;
+          sc = 1 / D;
+          const v = rm * sy;
+          d0 = dl * (3 * s0 * sc + v); d1 = dl * (3 * s1 * sc + v); d2 = dl * (3 * s2 * sc + v);
+          d3 = dl * 3 * s3_ * sc; d4 = dl * 3 * s4 * sc; d5 = dl * 3 * s5 * sc;
+          p = pn;
+          // tangent 2G̃ P_dev + K I⊗I − c m⊗m, G̃ = G/D, m = Ĉ:n/|Ĉ:n|, c = |Ĉ:n|² / (n:Ĉ:n + K_h)
+          const Gt = G / D, cs = 6 * Gt * sc, cv = 3 * Kb * v;
+          const v0 = cs * s0 + cv, v1 = cs * s1 + cv, v2 = cs * s2 + cv, v3 = cs * s3_, v4 = cs * s4, v5 = cs * s5;
+          const vv = v0 * v0 + v1 * v1 + v2 * v2 + 2 * (v3 * v3 + v4 * v4 + v5 * v5);
+          const nCn = 12 * Gt * qn * qn + 9 * Kb * v * v;
+          // hardening: K0 = −∂F/∂σy · H · w/σy, with the factor that makes the tangent exact for r = 1
+          const Hl = peN < epsU ? Hh : 0;
+          const K0 = (2 * rr * sy - 3 * rm * pn) * Hl * (w / sy);
+          const den1 = 3 * G * Gt + Hl * (Gt - G);
+          const c = (vv * den1) / Math.max(1e-30 * vv, nCn * den1 + K0 * 3 * G * Gt);
+          const nrm = vv > 0 ? 1 / Math.sqrt(vv) : 0;
+          W[15] = v0 * nrm; W[16] = v1 * nrm; W[17] = v2 * nrm; W[18] = v3 * nrm; W[19] = v4 * nrm; W[20] = v5 * nrm;
+          W[21] = sc;
+          W[22] = c / G2 || 1e-300;
+        }
       }
-      if (dp > 0) {
-        const nrm = 1 / Math.sqrt(ss);
-        W[15] = s0 * nrm; W[16] = s1 * nrm; W[17] = s2 * nrm; W[18] = s3_ * nrm; W[19] = s4 * nrm; W[20] = s5 * nrm;
-        const theta = 1 - (G3 * dp) / q;
-        W[21] = theta;
-        W[22] = 1 / (1 + Hc / G3) - (1 - theta);
-        W[23] = pe + dp;
+      if (plast) {
+        W[23] = peN;
         if (slot < 0) {
           slot = alloc(e);
           // the earlier Gauss points of the element were elastic: plain tangent there
@@ -332,21 +406,14 @@ export function nlContext(A: NLArrays, P: NLParams): LoopContext {
       }
       if (slot >= 0 && slot < cap) {
         const to = slot * EP_SLOT + g * 7;
-        let a0 = epC[to], a1 = epC[to + 1], a2 = epC[to + 2], a3 = epC[to + 3], a4 = epC[to + 4], a5 = epC[to + 5];
-        if (dp > 0) {
-          const k = (1.5 * dp) / q;
-          a0 += k * s0; a1 += k * s1; a2 += k * s2; a3 += k * s3_; a4 += k * s4; a5 += k * s5;
-        }
-        epT[to] = a0; epT[to + 1] = a1; epT[to + 2] = a2; epT[to + 3] = a3; epT[to + 4] = a4; epT[to + 5] = a5;
-        epT[to + 6] = pe + dp;
+        epT[to] = epC[to] + d0; epT[to + 1] = epC[to + 1] + d1; epT[to + 2] = epC[to + 2] + d2;
+        epT[to + 3] = epC[to + 3] + d3; epT[to + 4] = epC[to + 4] + d4; epT[to + 5] = epC[to + 5] + d5;
+        epT[to + 6] = peN;
         const cp = A.cPl, o = slot * CACHE_PL + g * 8;
-        if (dp > 0) for (let r = 0; r < 6; r++) cp[o + r] = W[15 + r];
+        if (plast) for (let r = 0; r < 6; r++) cp[o + r] = W[15 + r];
         cp[o + 6] = W[21]; cp[o + 7] = W[22];
       }
-      if (dp > 0) {
-        const sc = 1 - (G3 * dp) / q;
-        s0 *= sc; s1 *= sc; s2 *= sc; s3_ *= sc; s4 *= sc; s5 *= sc;
-      }
+      if (plast) { s0 *= sc; s1 *= sc; s2 *= sc; s3_ *= sc; s4 *= sc; s5 *= sc; }
     }
     W[9] = s0 + p; W[10] = s1 + p; W[11] = s2 + p; W[12] = s3_; W[13] = s4; W[14] = s5;
     return slot;

@@ -75,9 +75,11 @@ it('extra levels: coarse results get one finer and one coarser level, fine resul
 
 it('real case: the sharp inner corner of the example bracket is recognised as singular', () => {
   const m = fromSoup(exampleBracket());
+  // von Mises (r = 1): the inner corner is on the compression side, which a pressure-dependent criterion discounts
+  const vm = { ...DEFAULT_MATERIALS[0], compression: 1 };
   const tip = facesWithNormal(m, 0, 1).filter((t) => m.positions[m.indices[t * 3] * 3] > 59);
   const levels = [1.13, 0.8, 0.57].map((h) => {
-    const r = runAnalysis({ mesh: m, material: DEFAULT_MATERIALS[0], voxelSize: h, selfWeight: false, fixed: facesWithNormal(m, 0, -1), loads: [{ triangles: tip, kg: 5 }] });
+    const r = runAnalysis({ mesh: m, material: vm, voxelSize: h, selfWeight: false, fixed: facesWithNormal(m, 0, -1), loads: [{ triangles: tip, kg: 5 }] });
     // the peak sits at the inner corner (x = 6, z = 34)
     expect(Math.hypot(r.weakPoint![0] - 6, r.weakPoint![2] - 34)).toBeLessThan(3);
     return { h, value: r.maxStress };

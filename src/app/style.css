@@ -622,3 +622,17 @@ table.compare.parts td:last-child { text-align: right; font-weight: 600; }
 .rm-nlgrid .rm-newton { font-family: ui-monospace, Menlo, Consolas, monospace; }
 .rm-nlgrid .rm-newton-l { grid-column: 1 / 3; }
 .rm-nlgrid .rm-newton { grid-column: 3 / 5; }
+
+/* checks at a glance (linear / buckling / non-linear side by side) */
+.limit-ic.allow { background: var(--accent-soft); color: var(--accent); }
+table.checks-table { width: 100%; font-size: 0.85rem; border-collapse: collapse; }
+table.checks-table th { text-align: left; color: var(--muted); font-weight: 600; font-size: 0.78rem; padding: 3px 4px; }
+table.checks-table th:last-child, table.checks-table td.ck-value { text-align: right; white-space: nowrap; }
+table.checks-table td { padding: 6px 4px; border-top: 1px solid var(--line); vertical-align: top; }
+table.checks-table td small { display: block; margin: 2px 0 0; font-size: 0.74rem; }
+table.checks-table tr.gov { background: var(--accent-soft); }
+table.checks-table tr.gov td.ck-value { font-weight: 700; }
+.ck-label { font-weight: 600; }
+.ck-badge { margin-left: 6px; font-size: 0.68rem; font-weight: 700; text-transform: uppercase; letter-spacing: 0.03em;
+  padding: 1px 6px; border-radius: 8px; background: var(--accent); color: #fff; vertical-align: 1px; }
+td.ck-value { font-variant-numeric: tabular-nums; }

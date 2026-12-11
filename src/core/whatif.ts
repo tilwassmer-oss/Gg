@@ -12,9 +12,9 @@
  * the scaling factors for E and density stay 1.
  */
 import { rate, type Limits, type Rating } from './evaluate';
-import { allowableStress, layerAllowable, printable, type Material } from './materials';
+import { allowableStress, compressionRatio, layerAllowable, printable, type Material } from './materials';
 import type { Vec3 } from './mesh';
-import { LAYER_SHEAR_WEIGHT, layerEq, layerStress, vonMises6 } from './tensor';
+import { equivalentStress, LAYER_SHEAR_WEIGHT, layerEq, layerStress, vonMises6 } from './tensor';
 
 /**
  * 4: optional materials per body (`base.parts`, `nodes.part`, `display.part`); 5: optional local refinement
@@ -132,10 +132,31 @@ export interface NonlinearData {
   iterations: number;
   cgIterations: number;
   seconds: number;
-  /** main material of the analysis (the failure load holds for it only) */
-  material: { id: string; E: number; strength: number };
+  /** main material of the analysis (the failure load holds for it only); density … compression absent in older results */
+  material: { id: string; E: number; strength: number; density?: number; elongation?: number; compression?: number };
   /** flow curve per material (main material first) */
-  flow: { yield: number; ultimate: number; epsU: number; epsF: number }[];
+  flow: { yield: number; ultimate: number; epsU: number; epsF: number; ratio?: number }[];
+  /** build direction of the layer check of the run (absent in older results: not compared) */
+  printDir?: Vec3 | null;
+}
+
+/**
+ * Whether the non-linear result applies to a scenario: same main material (as far as it enters the run) and same
+ * layer check. Otherwise it belongs to another material and only the linear analysis can be rescaled.
+ */
+export function nonlinearApplies(d: ResultData, material: Material, printDir: Vec3 | null | undefined): boolean {
+  const nl = d.nonlinear;
+  if (!nl) return false;
+  const m = nl.material;
+  const same = (a: number | undefined, b: number | undefined) => a === undefined || b === undefined || Math.abs(a - b) <= 1e-9 * Math.max(1, Math.abs(a));
+  if (m.id !== material.id || !same(m.E, material.E) || !same(m.strength, material.strength)) return false;
+  if (!same(m.density, material.density) || !same(m.elongation, material.elongation) || !same(m.compression, compressionRatio(material))) return false;
+  if (nl.printDir !== undefined) {
+    const a = nl.printDir, b = printDir ?? null;
+    if (!a !== !b) return false;
+    if (a && b && a[0] * b[0] + a[1] * b[1] + a[2] * b[2] < 0.999) return false;
+  }
+  return true;
 }
 
 /** linear buckling analysis per load case (see buckling.ts) */
@@ -233,6 +254,8 @@ export interface Scenario {
   kg?: number;
   /** build direction (unit vector) to check layer adhesion; null = isotropic */
   printDir?: Vec3 | null;
+  /** ignore a non-linear result (material comparison: all rows on the same, linear basis) */
+  linearOnly?: boolean;
 }
 
 export type Stiffness = { kind: 'force'; NPerMm: number } | { kind: 'torque'; NmPerDeg: number } | null;
@@ -248,7 +271,18 @@ export interface Evaluation {
   maxLayerStress: number | null;
   safetyFactor: number;
   /** criterion that limits the safety factor */
-  governing: 'vm' | 'layer' | 'buckling';
+  governing: 'vm' | 'layer' | 'buckling' | 'nonlinear';
+  /**
+   * what the failure load and the rating rest on: the linear analysis (stress limit, + buckling) or, when it was
+   * computed for this case and material, the non-linear analysis (+ buckling)
+   */
+  basis: 'linear' | 'nonlinear';
+  /** failure load factor of the linear strength check alone, with reduction (for the overview of the checks) */
+  linearHoldsFactor: number | null;
+  /** expected failure load factor without the reduction (holdsFactor / reduction): what a test should show on average */
+  expectedFactor: number | null;
+  /** the same as total force load, kg (null without force load) */
+  expectedKg: number | null;
   rating: Rating;
   /** total force load at failure (SF = 1), kg; null if the case has no force load */
   holdsKg: number | null;
@@ -368,10 +402,12 @@ function evaluateCase(d: ResultData, sc: Scenario, ci: number): Evaluation {
   // per material: allowable stress and layer allowable (bodies that cannot be printed get no layer check)
   const mats = partMaterials(d, sc.material);
   const allowOf = mats.map(allowableStress);
+  // compressive / tensile strength ratio per material (plastics: pressure-dependent criterion, metals: von Mises)
+  const ratioOf = mats.map(compressionRatio);
   const layerOf = mats.map((m, i) => (b && (i === 0 || printable(m)) ? layerAllowable(m) : null));
   const sets = evaluationNodes(d, ci);
   const s = new Float64Array(6), s0 = new Float64Array(6), s1 = new Float64Array(6), u = new Float64Array(3);
-  let maxStress = 0, maxLayer = 0, maxUtil = 0, weak: Vec3 | null = null, governing: 'vm' | 'layer' | 'buckling' = 'vm';
+  let maxStress = 0, maxLayer = 0, maxUtil = 0, weak: Vec3 | null = null, governing: Evaluation['governing'] = 'vm';
   let maxDisplacement = 0;
   for (const { use, sG, uG, uL, sL, part, pos } of sets) {
     for (let n = 0; n < use.length; n++) {
@@ -386,7 +422,7 @@ function evaluateCase(d: ResultData, sc: Scenario, ci: number): Evaluation {
       if (vm > maxStress) maxStress = vm;
       const pm = part ? part[n] : 0;
       const la = layerOf[pm];
-      let util = vm / allowOf[pm], gov: 'vm' | 'layer' = 'vm';
+      let util = equivalentStress(s, 0, ratioOf[pm]) / allowOf[pm], gov: 'vm' | 'layer' = 'vm';
       if (b && la) {
         const { sn, tau } = layerStress(s, 0, b);
         const le = layerEq(sn, tau);
@@ -407,8 +443,11 @@ function evaluateCase(d: ResultData, sc: Scenario, ci: number): Evaluation {
         const al = allowOf[pm] * target, ll = layerOf[pm] ? layerOf[pm]! * target : null;
         const a2 = al * al;
         for (let k = 0; k < 6; k++) { s0[k] = f.rhoScale * sG[n * 6 + k]; s1[k] = sL[n * 6 + k]; }
-        // von Mises: A μ² + B μ + C = allow²
-        const vmA = quad(s1, s1), vmB = 2 * quad(s0, s1), vmC = quad(s0, s0) - a2;
+        // σv² + (r − 1) σa I1 − r σa² = 0 (von Mises for r = 1, tensor.equivalentStress) with σ = σ0 + μ σ1:
+        // quadratic in μ, A μ² + B μ + C = 0
+        const rr = ratioOf[pm], k1 = (rr - 1) * al;
+        const vmA = quad(s1, s1), vmB = 2 * quad(s0, s1) + k1 * (s1[0] + s1[1] + s1[2]);
+        const vmC = quad(s0, s0) + k1 * (s0[0] + s0[1] + s0[2]) - rr * a2;
         let mu = firstRoot(vmA, vmB, vmC, 0, Infinity);
         if (b && ll) mu = Math.min(mu, layerFailureFactor(s0, s1, b, ll));
         if (mu < best) best = mu;
@@ -416,12 +455,14 @@ function evaluateCase(d: ResultData, sc: Scenario, ci: number): Evaluation {
     return best;
   };
   let holdsFactor: number | null = null;
+  let linearHoldsFactor: number | null = null;
   let recommendedFactor: number | null = null;
   let failsUnderOwnWeight = false;
   if (info.hasLoad) {
     const best = loadFactorAt(1);
     recommendedFactor = sc.limits.green > 0 ? loadFactorAt(1 / sc.limits.green) : best;
     holdsFactor = best;
+    linearHoldsFactor = best;
     failsUnderOwnWeight = best === 0 && f.rhoScale > 0;
   } else if (maxUtil >= 1 && f.rhoScale > 0) {
     failsUnderOwnWeight = true;
@@ -442,6 +483,30 @@ function evaluateCase(d: ResultData, sc: Scenario, ci: number): Evaluation {
     }
   }
 
+  // the non-linear analysis of this case and material replaces the linear strength check (it is the same check
+  // without the linear assumptions); the buckling limit stays, the non-linear run follows the ideal geometry and
+  // misses a bifurcation without imperfection
+  const nl = d.nonlinear;
+  let basis: Evaluation['basis'] = 'linear';
+  if (!sc.linearOnly && nl && nl.caseIndex === ci && info.hasLoad && nonlinearApplies(d, sc.material, b) && f.eScale === 1) {
+    if (nl.failure === 'ownWeight') {
+      basis = 'nonlinear'; governing = 'nonlinear'; weak = nl.failPoint ?? weak;
+      holdsFactor = 0; recommendedFactor = 0; failsUnderOwnWeight = true; safetyFactor = 0;
+    } else if (nl.failFactor !== null && nl.failure !== 'none') {
+      basis = 'nonlinear';
+      let holds = nl.failFactor * sc.material.reduction, gov: Evaluation['governing'] = 'nonlinear', wp = nl.failPoint ?? weak;
+      if (bucklingFactor) {
+        const allowB = bucklingFactor * sc.material.reduction;
+        if (allowB < holds) { holds = allowB; gov = 'buckling'; wp = bk?.point ?? wp; }
+      }
+      holdsFactor = holds;
+      recommendedFactor = sc.limits.green > 0 ? holds / sc.limits.green : holds;
+      failsUnderOwnWeight = false;
+      safetyFactor = f.lambda > 0 ? holds / f.lambda : Infinity;
+      governing = gov; weak = wp;
+    }
+  }
+
   let stiffness: Stiffness = null;
   if (info.hasLoad && info.compliance > 0 && info.parallel !== false && !info.pointLoad) {
     const C = info.compliance * f.eScale; // compliance scales with 1/E (eScale = E0/E)
@@ -458,6 +523,10 @@ function evaluateCase(d: ResultData, sc: Scenario, ci: number): Evaluation {
     maxLayerStress: b ? maxLayer : null,
     safetyFactor,
     governing,
+    basis,
+    linearHoldsFactor,
+    expectedFactor: holdsFactor === null ? null : sc.material.reduction > 0 ? holdsFactor / sc.material.reduction : Infinity,
+    expectedKg: holdsFactor !== null && info.totalKg > 0 && sc.material.reduction > 0 ? (holdsFactor / sc.material.reduction) * info.totalKg : null,
     rating: rate(safetyFactor, sc.limits),
     holdsKg: holdsFactor !== null && info.totalKg > 0 ? holdsFactor * info.totalKg : null,
     holdsFactor,
@@ -611,7 +680,7 @@ export function nonlinearStepData(d: ResultData, k: number): ResultData {
   const z = zeros(d);
   const c0 = d.base.cases[nl.caseIndex];
   const info: CaseInfo = { ...c0, totalKg: c0.totalKg * st.factor, forceN: c0.forceN * st.factor, torqueNmm: c0.torqueNmm * st.factor, hasLoad: true, compliance: 0 };
-  const { refine: _r, buckling: _b, ...rest } = d;
+  const { refine: _r, buckling: _b, nonlinear: _n, ...rest } = d;
   return {
     ...rest,
     base: { ...d.base, selfWeight: false, cases: d.base.cases.map(() => info) },
@@ -640,40 +709,3 @@ export function bucklingModeData(d: ResultData, ci: number): ResultData | null {
   };
 }
 
-/**
- * The evaluation of a case with the failure load of the non-linear analysis: the load factor at failure times the
- * reduction of the material gives the "holds" values (like the linear evaluation, which applies the reduction to the
- * strength); the safety factor follows from the load. Stresses and displacements stay those of the linear result.
- */
-export function withNonlinear(d: ResultData, ev: Evaluation, sc: Scenario): Evaluation {
-  const nl = d.nonlinear;
-  if (!nl || ev.caseIndex !== nl.caseIndex || sc.caseIndex === 'envelope') return ev;
-  const m = sc.material;
-  if (m.id !== nl.material.id || m.E !== nl.material.E || m.strength !== nl.material.strength) return ev;
-  const info = d.base.cases[nl.caseIndex];
-  if (nl.failure === 'ownWeight') {
-    return { ...ev, safetyFactor: 0, rating: 'red', holdsFactor: 0, holdsKg: info.totalKg > 0 ? 0 : null, recommendedFactor: 0, recommendedKg: info.totalKg > 0 ? 0 : null, failsUnderOwnWeight: true };
-  }
-  if (nl.failFactor === null) return ev;
-  let holds = nl.failFactor * sc.material.reduction;
-  // without large deformations the non-linear run cannot buckle: the linear buckling load still limits it
-  let buckles = false;
-  if (!nl.geometric && ev.bucklingFactor) {
-    const b = ev.bucklingFactor * sc.material.reduction;
-    if (b < holds) { holds = b; buckles = true; }
-  }
-  const lam = ev.factor;
-  const safetyFactor = lam > 0 ? holds / lam : Infinity;
-  const rec = sc.limits.green > 0 ? holds / sc.limits.green : holds;
-  return {
-    ...ev,
-    safetyFactor,
-    rating: rate(safetyFactor, sc.limits),
-    holdsFactor: holds,
-    holdsKg: info.totalKg > 0 ? holds * info.totalKg : null,
-    recommendedFactor: rec,
-    recommendedKg: info.totalKg > 0 ? rec * info.totalKg : null,
-    weakPoint: buckles ? ev.weakPoint : nl.failPoint ?? ev.weakPoint,
-    governing: buckles ? 'buckling' : ev.governing === 'buckling' ? 'vm' : ev.governing,
-  };
-}

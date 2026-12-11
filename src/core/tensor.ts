@@ -7,6 +7,19 @@ export function vonMises6(s: ArrayLike<number>, o = 0): number {
   return v > 0 ? Math.sqrt(v) : 0;
 }
 
+/**
+ * Equivalent stress of the pressure-dependent paraboloid criterion for polymers (Raghava, Caddell & Yeh 1973):
+ * σv² + (r − 1) σt I1 − r σt² = 0 with r = σc / σt; solved for σt:
+ * σeq = ((r − 1) I1 + √((r − 1)² I1² + 4 r σv²)) / (2 r). Equal to σ in uniaxial tension, to σ / r in uniaxial
+ * compression and to von Mises for r = 1. Homogeneous of degree 1 in σ (load factors scale it linearly).
+ */
+export function equivalentStress(s: ArrayLike<number>, o = 0, r = 1): number {
+  const vm = vonMises6(s, o);
+  if (r === 1) return vm;
+  const i1 = (r - 1) * (s[o] + s[o + 1] + s[o + 2]);
+  return (i1 + Math.sqrt(i1 * i1 + 4 * r * vm * vm)) / (2 * r);
+}
+
 /** Principal values (descending) of a symmetric 3x3 tensor, analytic (trigonometric) method. */
 export function principal3(s: ArrayLike<number>, o = 0): [number, number, number] {
   const a = s[o], b = s[o + 1], c = s[o + 2], d = s[o + 3], e = s[o + 4], f = s[o + 5];

@@ -4,7 +4,7 @@ import type { Limits } from '../core/evaluate';
 import type { Material } from '../core/materials';
 import { G_N_PER_KG, printable } from '../core/materials';
 import type { Vec3 } from '../core/mesh';
-import { compareMaterials, factors, reactionsFor, type CaseSel, type Evaluation, type Stiffness } from '../core/whatif';
+import { compareMaterials, factors, nonlinearApplies, reactionsFor, type CaseSel, type Evaluation, type Stiffness } from '../core/whatif';
 import { fmt, help, t, type Key } from '../i18n';
 import type { Band } from '../core/convergence';
 import type { PublicResult } from '../worker/analysis.worker';
@@ -51,6 +51,8 @@ export interface BandView {
   /** band of the utilisation 1/SF and of the max displacement, once all levels are done */
   util: Band | null;
   disp: Band | null;
+  /** the levels are compared without the local refinement (it was possible at some voxel sizes only) */
+  plain?: boolean;
 }
 
 /** The lower edge of the band must be this much below the result before it is shown (grid scatter). */
@@ -109,7 +111,8 @@ function SaveMenu(props: { onSave: (kind: SaveKind) => void }) {
 /** Accuracy line from the convergence band (result panel and report); null while there is nothing to say. */
 export function accuracyNote(band: BandView | null, ev: Evaluation, times: number, advanced: boolean):
   { kind: 'running' | 'singular' | 'band' | 'stable'; text: string } | null {
-  if (!band || band.status === 'error' || ev.failsUnderOwnWeight || !Number.isFinite(ev.safetyFactor)) return null;
+  // the band belongs to the linear stress check; a rating on the non-linear failure load is not covered by it
+  if (!band || band.status === 'error' || ev.failsUnderOwnWeight || !Number.isFinite(ev.safetyFactor) || ev.basis === 'nonlinear') return null;
   if (band.status === 'running') return { kind: 'running', text: t('band.running') };
   const ub = band.util;
   if (!ub) return null;
@@ -153,16 +156,26 @@ export function describeResult(res: PublicResult, ev: Evaluation, view: ViewStat
     const v = parts.join(' + ');
     return Math.abs(lam - 1) > 1e-9 && now ? t('result.loadScaled', { v, c: amount(1) }) : t('result.loadUsed', { v });
   })();
-  const vkey = ev.failsUnderOwnWeight ? 'own' : ev.rating === 'red' ? (times < 1 ? 'breaks' : 'red') : ev.rating;
+  // "breaks" only when even the expected failure load (without reduction) lies below the load
+  const xTimes = ev.expectedFactor !== null && lam > 0 ? ev.expectedFactor / lam : times;
+  const vkey = ev.failsUnderOwnWeight ? 'own' : ev.rating === 'red' ? (xTimes < 1 ? 'breaks' : 'red') : ev.rating;
+  // allowed load (with the material's reduction): what the rating rests on
   const breakAt = hf === null || !Number.isFinite(hf) || ev.failsUnderOwnWeight ? null
-    : ev.holdsKg !== null && inForce ? t('result.breakAt', { v: fmtForce(ev.holdsKg, unit) }) : t('result.breakAtPct', { v: fmt(hf * 100, 0) });
+    : ev.holdsKg !== null && inForce ? t('result.allowedAt', { v: fmtForce(ev.holdsKg, unit) }) : t('result.allowedAtPct', { v: fmt(hf * 100, 0) });
+  // expected failure load (without reduction) and what it comes from
+  const xf = ev.expectedFactor;
+  const basisKey: Key = ev.governing === 'buckling' ? 'result.basis.buckling' : ev.basis === 'nonlinear' ? 'result.basis.nonlinear' : 'result.basis.linear';
+  const expected = xf === null || !Number.isFinite(xf) || ev.failsUnderOwnWeight ? null
+    : t(ev.expectedKg !== null && inForce ? 'result.expected' : 'result.expectedPct', {
+      v: ev.expectedKg !== null && inForce ? fmtForce(ev.expectedKg, unit) : fmt(xf * 100, 0), b: t(basisKey),
+    });
   const rf = ev.recommendedFactor;
   const rec = rf === null || !Number.isFinite(rf) || hf === null || !Number.isFinite(hf) || ev.failsUnderOwnWeight ? null
     : ev.recommendedKg !== null && inForce ? t('result.recForce', { v: fmtForce(ev.recommendedKg, unit) }) : t('result.recFactor', { v: fmt(rf * 100, 0) });
   return {
-    load, times, vkey, inForce, breakAt, rec,
+    load, times, vkey, inForce, breakAt, rec, expected,
     title: t(`verdict.${vkey}` as Key),
-    text: t(`verdict.${vkey}Text` as Key, { f: fmt(times, times < 10 ? 1 : 0), p: fmt(times * 100, 0) }),
+    text: t(`verdict.${vkey}Text` as Key, { f: fmt(times, times < 10 ? 1 : 0), p: fmt((vkey === 'breaks' ? xTimes : times) * 100, 0) }),
   };
 }
 
@@ -214,7 +227,8 @@ export function ResultPanel(props: {
   const parts = d.base.parts ?? [];
   const shown = parts.length ? [] : comparedMaterials(props.materials, props.material, allCategories);
   // the print direction (layer check) only applies to plastics
-  const rows = useMemo(() => shown.map((m) => compareMaterials(d, [m], { ...scen, printDir: printable(m) ? props.printVec : null })[0]),
+  // every row on the same (linear) basis: the non-linear result belongs to the computed material only
+  const rows = useMemo(() => shown.map((m) => compareMaterials(d, [m], { ...scen, linearOnly: true, printDir: printable(m) ? props.printVec : null })[0]),
     [res, shown.map((m) => m.id).join(), props.materials, view.factor, sel, props.limits, props.printVec]);
   const hf = ev.holdsFactor;
   const maxF = Math.max(2, hf !== null && Number.isFinite(hf) ? 2 * hf : 0);
@@ -292,7 +306,12 @@ export function ResultPanel(props: {
         </p>
         {breakText() && (
           <div class="limits">
-            <div class="limit-row"><span class="limit-ic break"><Icon name="warn" size={14} /></span><span>{breakText()}</span><Info text={help('result.breakHelp', !advanced)} /></div>
+            {desc.expected && (
+              <div class="limit-row"><span class="limit-ic break"><Icon name="warn" size={14} /></span><span>{desc.expected}</span>
+                <Info text={help('result.expectedHelp', !advanced)} /></div>
+            )}
+            <div class="limit-row"><span class="limit-ic allow"><Icon name="range" size={14} /></span><span>{breakText()}</span>
+              <Info text={help('result.allowedHelp', !advanced, { r: fmt(props.material.reduction, 2) })} /></div>
             {recText() && (
               <div class="limit-row"><span class="limit-ic ok"><Icon name="check" size={14} /></span><span>{recText()}</span>
                 <Info text={half ? help('result.recHelpHalf', !advanced) : help('result.recHelp', !advanced, { g: fmt(props.limits.green, 1) })} /></div>
@@ -303,6 +322,7 @@ export function ResultPanel(props: {
         {sel === 'envelope' && <p class="muted">{t('cases.governing', { n: cases[ev.caseIndex].name })}</p>}
         {ev.governing === 'layer' && <p class="warn">{t('layer.governs')}</p>}
         {ev.governing === 'buckling' && <p class="warn">{t('bk.governs')}</p>}
+        {ev.basis === 'nonlinear' && ev.governing !== 'buckling' && <p class="muted small">{t('result.nlBasis')}</p>}
         {res.warnings.map((w) => w === 'unmapped' ? (
           <p class="warn">
             {t('warn.unmapped', { pct: fmt((res.unmapped?.share ?? 0) * 100, 1), h: fmt(res.voxelSize / 2, 2) })}{' '}
@@ -315,9 +335,11 @@ export function ResultPanel(props: {
         <p class="hint"><span class="ring" /> {t('result.weak')}</p>
       </section>
 
+      {anyLoad && (d.buckling || d.nonlinear) && <ChecksSection d={d} ev={ev} unit={unit} material={props.material} printVec={props.printVec} advanced={advanced} />}
+
       {d.buckling && anyLoad && <BucklingSection d={d} ev={ev} view={view} onView={props.onView} unit={unit} material={props.material} advanced={advanced} />}
 
-      {d.nonlinear && <NonlinearSection d={d} view={view} onView={props.onView} unit={unit} material={props.material} advanced={advanced} />}
+      {d.nonlinear && <NonlinearSection d={d} view={view} onView={props.onView} unit={unit} material={props.material} printVec={props.printVec} advanced={advanced} />}
 
       {advanced && anyLoad && (
         <section class="whatif">
@@ -415,7 +437,8 @@ export function ResultPanel(props: {
         </section>
       ) : (
       <section>
-        <h3>{t('compare.title')} <Info text={help('compare.help', !advanced)} /></h3>
+        <h3>{d.nonlinear ? t('compare.titleLinear') : t('compare.title')} <Info text={help('compare.help', !advanced)} /></h3>
+        {d.nonlinear && <p class="muted small">{t('compare.nlNote', { m: matName(props.material) })}</p>}
         <table class="compare">
           <thead>
             <tr><th>{t('material.name')}</th><th>{advanced ? t('compare.sf') : t('compare.reserve')}</th><th>{t('compare.holds')}</th><th>{t('compare.disp')}</th></tr>
@@ -452,6 +475,60 @@ export function ResultPanel(props: {
   );
 }
 
+/**
+ * All computed checks of the shown case side by side, each with its failure load without reduction and what it means;
+ * the one the rating rests on is marked. Shown when buckling or the non-linear analysis were computed.
+ */
+function ChecksSection(props: { d: PublicResult['data']; ev: Evaluation; unit: ForceUnit; material: Material; printVec: Vec3 | null; advanced: boolean }) {
+  const { d, ev } = props;
+  const info = d.base.cases[ev.caseIndex];
+  if (!info?.hasLoad) return null;
+  const inForce = info.totalKg > 0 && info.torqueNmm === 0;
+  const amount = (f: number) => (!Number.isFinite(f) ? '∞' : inForce ? fmtForce(f * info.totalKg, props.unit) : `${fmt(f * 100, 0)} %`);
+  const red = props.material.reduction;
+  const rows: { key: string; label: string; value: string; note: string; governs: boolean }[] = [];
+  const lin = ev.linearHoldsFactor;
+  if (lin !== null) {
+    rows.push({
+      key: 'lin', label: t('checks.linear'), value: red > 0 ? amount(lin / red) : '–', note: t('checks.linearNote'),
+      governs: ev.basis === 'linear' && ev.governing !== 'buckling',
+    });
+  }
+  if (d.buckling && ev.bucklingFactor !== undefined) {
+    const f = ev.bucklingFactor;
+    rows.push({ key: 'bk', label: t('checks.buckling'), value: f === null ? '–' : amount(f), note: f === null ? t('checks.bucklingNone') : t('checks.bucklingNote'), governs: ev.governing === 'buckling' });
+  }
+  const nl = d.nonlinear;
+  if (nl && nl.caseIndex === ev.caseIndex) {
+    const applies = nonlinearApplies(d, props.material, props.printVec);
+    const last = nl.curve[nl.curve.length - 1];
+    const value = !applies ? '–' : nl.failure === 'ownWeight' ? amount(0) : nl.failure === 'none' || nl.failFactor === null ? `> ${amount(last?.factor ?? 0)}` : amount(nl.failFactor);
+    rows.push({
+      key: 'nl', label: t(nl.plastic ? 'checks.nl' : 'checks.nlGeo'), value,
+      note: applies ? t(`checks.nl.${nl.failure}` as Key) : t('checks.nlOther'),
+      governs: ev.basis === 'nonlinear' && ev.governing !== 'buckling',
+    });
+  }
+  if (rows.length < 2) return null;
+  return (
+    <section class="checks">
+      <h3>{t('checks.title')} <Info text={help('checks.help', !props.advanced)} /></h3>
+      <table class="checks-table">
+        <thead><tr><th>{t('checks.col.check')}</th><th>{t('checks.col.fails')}</th></tr></thead>
+        <tbody>
+          {rows.map((r) => (
+            <tr key={r.key} class={r.governs ? 'gov' : ''}>
+              <td><span class="ck-label">{r.label}{r.governs && <span class="ck-badge">{t('checks.governs')}</span>}</span><small class="muted">{r.note}</small></td>
+              <td class="ck-value">{r.value}</td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
+      <p class="muted small">{t('checks.foot', { r: fmt(red, 2) })}</p>
+    </section>
+  );
+}
+
 /** Non-linear analysis: failure load, load–deflection curve and the load step shown in the 3D view. */
 function BucklingSection(props: {
   d: PublicResult['data']; ev: Evaluation; view: ViewState; onView: (v: ViewState) => void; unit: ForceUnit; material: Material; advanced: boolean;
@@ -468,8 +545,6 @@ function BucklingSection(props: {
       {f === null ? <p class="muted">{t('bk.none')}</p> : (
         <>
           <p>{t('bk.critical', { v: amount(f) })}</p>
-          <p class="muted small">{t('bk.allowed', { r: fmt(props.material.reduction, 2), v: amount(f * props.material.reduction) })}</p>
-          {Number.isFinite(ev.factor) && ev.factor > 0 && <p class="muted small">{t('bk.ratio', { v: fmt(f / ev.factor, f / ev.factor < 10 ? 1 : 0) })}</p>}
           <label class="check"><input type="checkbox" checked={view.bkMode}
             onChange={(e) => props.onView({ ...view, bkMode: (e.target as HTMLInputElement).checked, nlStep: null })} /> {t('bk.showMode')}</label>
           {view.bkMode && <p class="muted small">{t('bk.modeNote')}</p>}
@@ -480,14 +555,14 @@ function BucklingSection(props: {
 }
 
 function NonlinearSection(props: {
-  d: PublicResult['data']; view: ViewState; onView: (v: ViewState) => void; unit: ForceUnit; material: Material; advanced: boolean;
+  d: PublicResult['data']; view: ViewState; onView: (v: ViewState) => void; unit: ForceUnit; material: Material; printVec: Vec3 | null; advanced: boolean;
 }) {
   const { d, view } = props;
   const nl = d.nonlinear!;
   const info = d.base.cases[nl.caseIndex];
   const inForce = info.totalKg > 0 && info.torqueNmm === 0;
   const amount = (f: number) => (inForce ? fmtForce(f * info.totalKg, props.unit) : `${fmt(f * 100, 0)} %`);
-  const same = props.material.id === nl.material.id && props.material.strength === nl.material.strength && props.material.E === nl.material.E;
+  const same = nonlinearApplies(d, props.material, props.printVec);
   const last = nl.curve[nl.curve.length - 1];
   const failText = nl.failure === 'ownWeight' ? t('nl.own')
     : nl.failFactor === null || nl.failure === 'none' ? t('nl.none', { v: amount(last?.factor ?? 0) })
@@ -511,10 +586,7 @@ function NonlinearSection(props: {
       <p class={`nl-fail ${nl.failure}`}><Icon name={nl.failure === 'none' ? 'check' : 'warn'} size={14} />{failText}
         {nl.failure === 'collapse' && <Info text={t('nl.collapseHelp')} />}</p>
       {nl.bracket && nl.failFactor !== null && <p class="muted small">{t('nl.bracket', { lo: amount(nl.bracket[0]), hi: amount(nl.bracket[1]) })} <Info text={t('nl.bracketHelp')} /></p>}
-      {nl.failFactor !== null && nl.failure !== 'ownWeight' && same && (
-        <p class="muted small">{t('nl.allowed', { r: fmt(props.material.reduction, 2), v: amount(nl.failFactor * props.material.reduction) })}</p>
-      )}
-      {Number.isFinite(nl.linearFactor) && <p class="muted small">{t('nl.linear', { v: amount(nl.linearFactor) })}</p>}
+      {!same && <p class="warn">{t('nl.otherMaterial')}</p>}
       {nl.plastic && last && <p class="muted small">{t('nl.maxPeeq', { v: fmt(last.maxPeeq * 100, 2) })}</p>}
       {pts.length > 1 && (
         <svg class="nl-curve" viewBox={`0 0 ${W} ${H}`} role="img" aria-label={t('nl.curve')}>
@@ -555,6 +627,7 @@ function ConvTable({ band }: { band: BandView }) {
         <div class="progress"><div class="bar"><div style={{ width: `${Math.round(band.fraction * 100)}%` }} /></div></div>
       )}
       {band.status === 'error' && <p class="muted">{t('conv.error')}</p>}
+      {band.plain && <p class="muted small">{t('conv.plain')}</p>}
       <table class="compare conv">
         <thead><tr><th>{t('conv.mesh')}</th><th>h</th><th>{t('result.maxStress')}</th><th>{t('result.sf')}</th><th>{t('result.disp')}</th></tr></thead>
         <tbody>

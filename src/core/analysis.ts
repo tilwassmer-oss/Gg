@@ -11,7 +11,7 @@ import { distributeLoad, loadIsActive, loadMagnitude, type LoadInput } from './l
 import { beddingModulus, mapSupport, PENALTY_ALPHA, rigidRank, type SupportInput } from './supports';
 import { buildHex8, type Hex8 } from './hex8';
 import { vonMises6 } from './tensor';
-import { DEFAULT_LAYER_FACTOR, densityToTonPerMm3, flowCurve, G_MM_S2, printable, type Material } from './materials';
+import { compressionRatio, DEFAULT_LAYER_FACTOR, densityToTonPerMm3, flowCurve, G_MM_S2, printable, type Material } from './materials';
 import { runBuckling } from './buckling';
 import { stampForces } from './stamp';
 import { runNonlinear, type NLMaterial } from './nonlinear';
@@ -980,7 +980,9 @@ export function runAnalysis(inp: AnalysisInput, progress: ProgressFn = () => {},
       linearFactor: lamS,
       curve: r.curve, steps, iterations: r.iterations, cgIterations: r.cgIterations, seconds: (performance.now() - t1) / 1000,
       bracket: r.bracket,
-      flow: nlMats.map((m) => m.curve), material: { id: material.id, E: material.E, strength: material.strength },
+      flow: nlMats.map((m) => m.curve),
+      material: { id: material.id, E: material.E, strength: material.strength, density: material.density, elongation: material.elongation, compression: compressionRatio(material) },
+      printDir: b,
     };
     data.base.seconds = (performance.now() - t0) / 1000;
   }

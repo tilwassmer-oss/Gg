@@ -1,7 +1,7 @@
 /** Fields, colours, deformed shape, section planes and probes of a result for the current scenario. */
 import type { Limits } from '../core/evaluate';
 import type { Vec3 } from '../core/mesh';
-import { layerEquivalent, principal3, vonMises6 } from '../core/tensor';
+import { equivalentStress, layerEquivalent, principal3, vonMises6 } from '../core/tensor';
 import { dispAt, evaluationNodes, stressAt, type Factors, type RefineData, type ResultData } from '../core/whatif';
 
 export type Field =
@@ -32,6 +32,8 @@ export interface FieldContext {
   allowable: number;
   layerAllowable: number | null;
   printDir: Vec3 | null;
+  /** compressive / tensile strength ratio (absent: 1, von Mises) */
+  compression?: number;
   /** contexts of the bodies with their own material (part index i + 1), review D2.4 */
   parts?: FieldContext[];
 }
@@ -72,9 +74,9 @@ export function fieldValue(field: Field, s: Float64Array, u: Float64Array, c: Fi
   }
 }
 
-/** Stress / allowable stress, the larger of von Mises and the layer criterion (1 = at the allowable). */
+/** Stress / allowable stress, the larger of the strength criterion (tensor.equivalentStress) and the layer criterion (1 = at the allowable). */
 export function utilization(s: Float64Array, c: FieldContext): number {
-  let util = vonMises6(s) / c.allowable;
+  let util = equivalentStress(s, 0, c.compression ?? 1) / c.allowable;
   if (c.printDir && c.layerAllowable) util = Math.max(util, layerEquivalent(s, 0, c.printDir) / c.layerAllowable);
   return util;
 }

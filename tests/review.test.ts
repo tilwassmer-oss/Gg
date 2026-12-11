@@ -4,7 +4,7 @@
  */
 import { describe, expect, it } from 'vitest';
 import { runAnalysis } from '../src/core/analysis';
-import { DEFAULT_MATERIALS, G_N_PER_KG } from '../src/core/materials';
+import { compressionRatio, DEFAULT_MATERIALS, G_N_PER_KG } from '../src/core/materials';
 import { boxMesh, floodSelectHole, selectTriangles, triangleAdjacency } from '../src/core/mesh';
 import { fitPinAxis } from '../src/core/supports';
 import { DEFAULT_LIMITS } from '../src/core/evaluate';
@@ -197,8 +197,8 @@ describe('layer adhesion under shear, with self weight', () => {
     const iso = evaluateScenario(r.data, { material: mat, limits: DEFAULT_LIMITS });
     const ev = evaluateScenario(r.data, { material: mat, limits: DEFAULT_LIMITS, printDir: [1, 0, 0] });
     expect(ev.governing).toBe('layer');
-    // torsion: von Mises = √3 τ, layer = √3 τ ⇒ ratio of the safety factors = layer factor
-    expect(relErr(ev.safetyFactor / iso.safetyFactor, mat.layer!)).toBeLessThan(0.05);
+    // torsion (no mean stress): σeq = √3 τ / √r (Raghava), layer = √3 τ ⇒ ratio of the safety factors = layer / √r
+    expect(relErr(ev.safetyFactor / iso.safetyFactor, mat.layer! / Math.sqrt(compressionRatio(mat)))).toBeLessThan(0.05);
   });
 
   it('limit and recommended load factors are consistent with the safety factor (incl. self weight)', () => {

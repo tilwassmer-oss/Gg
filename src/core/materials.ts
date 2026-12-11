@@ -38,6 +38,11 @@ export interface Material {
   ultimate?: number;
   /** non-linear analysis: elongation at break A, % (absent: default material with the same id, else 5 %) */
   elongation?: number;
+  /**
+   * ratio of compressive to tensile strength σc / σt (≥ 1) of the pressure-dependent yield criterion
+   * (tensor.equivalentStress). Absent: default material with the same id, else PLASTIC_COMPRESSION for plastics, 1 for metals.
+   */
+  compression?: number;
 }
 
 export const DEFAULT_LAYER_FACTOR = 0.6;
@@ -105,6 +110,23 @@ export interface FlowCurve {
   epsU: number;
   /** equivalent plastic strain at fracture (elongation at break minus the elastic part) */
   epsF: number;
+  /** compressive / tensile strength ratio of the yield criterion (1: von Mises) */
+  ratio: number;
+}
+
+/**
+ * σc / σt of plastics without own value. Glassy polymers yield about 1.2–1.4 times higher in compression than in
+ * tension (Raghava, Caddell & Yeh 1973; Kinloch & Young, Fracture Behaviour of Polymers); printed parts lose
+ * more of their tensile strength to pores and weak bonds than of their compressive strength, so the lower end of
+ * the range is a conservative default.
+ */
+export const PLASTIC_COMPRESSION = 1.3;
+
+/** compressive / tensile strength ratio of a material (1 for metals: von Mises) */
+export function compressionRatio(m: Material): number {
+  const d = DEFAULT_MATERIALS.find((x) => x.id === m.id);
+  const r = m.compression ?? d?.compression ?? (m.category === 'metal' ? 1 : PLASTIC_COMPRESSION);
+  return Number.isFinite(r) ? Math.max(1, r) : 1;
 }
 
 export function flowCurve(m: Material): FlowCurve {
@@ -113,11 +135,25 @@ export function flowCurve(m: Material): FlowCurve {
   if (m.category === 'metal') {
     const ultimate = Math.max(m.strength, m.ultimate ?? d?.ultimate ?? 1.25 * m.strength);
     const epsF = Math.max(0.002, A - ultimate / m.E);
-    return { yield: m.strength, ultimate, epsU: Math.max(0.001, Math.min(epsF, A / 2)), epsF };
+    return { yield: m.strength, ultimate, epsU: Math.max(0.001, Math.min(epsF, A / 2)), epsF, ratio: compressionRatio(m) };
   }
   const ultimate = m.strength;
   const epsF = Math.max(0.002, A - ultimate / m.E);
-  return { yield: 0.8 * ultimate, ultimate, epsU: Math.min(0.015, epsF), epsF };
+  return { yield: 0.8 * ultimate, ultimate, epsU: Math.min(0.015, epsF), epsF, ratio: compressionRatio(m) };
+}
+
+/**
+ * Fracture strain relative to uniaxial tension as a function of the stress triaxiality η = σm / σvm (ductile
+ * fracture locus). Void growth (Rice & Tracey 1969) makes the strain to fracture fall exponentially with η:
+ * εf(η) = εf(⅓) · exp(−1.5 (η − ⅓)) for η ≥ 0. In the compression-shear range −⅓ < η < 0 the strain to fracture
+ * rises steeply and without bound towards η = −⅓ (Bao & Wierzbicki 2004/2005: εf ∝ (1 + 3η)^−0.46, continuous at
+ * η = 0); at and below η = −⅓ no ductile fracture occurs (cut-off), the material only flows. Calibrated at
+ * uniaxial tension (η = ⅓), where the elongation at break is measured, the factor is 1 there.
+ */
+export function fractureStrainFactor(eta: number): number {
+  if (!(eta > -1 / 3)) return Infinity;
+  if (eta >= 0) return Math.exp(-1.5 * (eta - 1 / 3));
+  return Math.exp(0.5) * Math.pow(1 + 3 * eta, -0.46);
 }
 
 export function allowableStress(m: Material): number {

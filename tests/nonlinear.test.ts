@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { runAnalysis } from '../src/core/analysis';
 import { DEFAULT_LIMITS } from '../src/core/evaluate';
 import { DEFAULT_MATERIALS, flowCurve, type Material } from '../src/core/materials';
-import { evaluateScenario, nonlinearStepData, scaleResult, withNonlinear } from '../src/core/whatif';
+import { evaluateScenario, nonlinearStepData, scaleResult } from '../src/core/whatif';
 import { beam, facesWithNormal, relErr } from './helpers';
 
 const S235 = DEFAULT_MATERIALS.find((m) => m.id === 's235')!;
@@ -94,24 +94,29 @@ describe('non-linear analysis', () => {
     const sc = { material: S235, limits: DEFAULT_LIMITS, caseIndex: 0, factor: 1 };
 
     it('uses the failure load of the non-linear run', () => {
-      const ev = withNonlinear(r.data, evaluateScenario(r.data, sc), sc);
+      const ev = evaluateScenario(r.data, sc);
+      expect(ev.basis).toBe('nonlinear');
+      expect(ev.expectedFactor).toBeCloseTo(nl.failFactor!, 9);
       expect(ev.holdsFactor).toBeCloseTo(nl.failFactor! * S235.reduction, 9);
       expect(ev.safetyFactor).toBeCloseTo(nl.failFactor! * S235.reduction, 9);
       expect(ev.holdsKg).toBeCloseTo(nl.failFactor! * S235.reduction * 100, 6);
-      const ev2 = withNonlinear(r.data, evaluateScenario(r.data, { ...sc, factor: 2 }), { ...sc, factor: 2 });
+      const ev2 = evaluateScenario(r.data, { ...sc, factor: 2 });
       expect(ev2.safetyFactor).toBeCloseTo(ev.safetyFactor / 2, 9);
     });
 
     it('falls back to the linear evaluation for another material', () => {
       const other = { ...sc, material: DEFAULT_MATERIALS.find((x) => x.id === 's355')! };
-      const lin = evaluateScenario(r.data, other);
-      expect(withNonlinear(r.data, lin, other)).toBe(lin);
+      expect(evaluateScenario(r.data, other).basis).toBe('linear');
+      // the material comparison stays linear for every row, the computed material included
+      const lin = evaluateScenario(r.data, { ...sc, linearOnly: true });
+      expect(lin.basis).toBe('linear');
+      expect(lin.holdsFactor).toBeCloseTo(lin.linearHoldsFactor!, 12);
     });
 
     it('scaling the load keeps the failure load in kg', () => {
       const s = scaleResult(r.data, [2]);
       expect(s.nonlinear!.failFactor).toBeCloseTo(nl.failFactor! / 2, 12);
-      const ev = withNonlinear(s, evaluateScenario(s, sc), sc);
+      const ev = evaluateScenario(s, sc);
       expect(ev.holdsKg).toBeCloseTo(nl.failFactor! * S235.reduction * 100, 6);
     });
 

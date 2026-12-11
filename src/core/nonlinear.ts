@@ -3,8 +3,15 @@
  *
  * Element: the voxel hex8 with incompatible modes of hex8.ts, in a Total Lagrangian formulation. At every Gauss point
  *   H = ∂u/∂X (nodes + incompatible modes),  F = I + H,  E = ½(H + Hᵀ + HᵀH)  (small strain: F = I, E = ½(H + Hᵀ))
- *   S = D : (E − Ep)  with J2 (von Mises) plasticity, isotropic piecewise-linear hardening (materials.flowCurve),
- *   radial return; internal forces f_a = Σ w·F·S·∇N_a.
+ *   S = D : (E − Ep)  with isotropic piecewise-linear hardening (materials.flowCurve) and a pressure-dependent yield
+ *   surface (Raghava paraboloid, r = σ_compression/σ_tension; r = 1: J2/von Mises, radial return). Associated flow
+ *   (plastic Poisson ratio (2 − r)/(1 + r)), closed-form return in deviator and pressure with a scalar Newton, and
+ *   a symmetric consistent tangent, so the global Newton keeps converging quadratically (a non-associated,
+ *   deviatoric flow has an unsymmetric tangent that CG cannot use: linear convergence, failed steps).
+ *   Equivalent plastic strain work-conjugate (σ_y Δε_p = σ:Δε^p, the axial plastic strain in uniaxial tension).
+ *   Internal forces f_a = Σ w·F·S·∇N_a.
+ * Ductile fracture: damage D = Σ Δε_p / (ε_f · f(η)) per node, η = triaxiality, f = materials.fractureStrainFactor
+ *   (Rice–Tracey, rising without bound towards the Bao–Wierzbicki cut-off η = −1/3); D ≥ 1 is fracture. Uniaxial tension (η = 1/3): ε_p = ε_f.
  * The additive split of the Green–Lagrange strain is the usual "large rotation, moderate strain" model; it is exact
  * for the small strains up to which printed plastics and metals are used.
  *
@@ -21,10 +28,10 @@
  */
 import { vcyclePreconditioner, type Level, type MatvecPool } from './fem';
 import type { Hex8 } from './hex8';
-import type { FlowCurve } from './materials';
+import { fractureStrainFactor, type FlowCurve } from './materials';
 import type { Vec3 } from './mesh';
 import { CACHE_HS, CACHE_PL, EP_SLOT, nlContext, OP_COND_GATHER, OP_COND_SCATTER, OP_EVAL, OP_EVAL_OUT, OP_TANGENT, type NLArrays, type NLParams } from './nlkernels';
-import { layerEq, layerStress, vonMises6 } from './tensor';
+import { equivalentStress, layerEq, layerStress, vonMises6 } from './tensor';
 
 export interface NLMaterial {
   /** Young's modulus, MPa */
@@ -143,11 +150,12 @@ export function runNonlinear(inp: NLInput): NLResult {
   // material constants
   const nm = inp.mats.length;
   const mE = new Float64Array(nm), mG = new Float64Array(nm), mK = new Float64Array(nm);
-  const mY = new Float64Array(nm), mU = new Float64Array(nm), mEU = new Float64Array(nm), mH = new Float64Array(nm);
+  const mY = new Float64Array(nm), mU = new Float64Array(nm), mEU = new Float64Array(nm), mH = new Float64Array(nm), mR = new Float64Array(nm);
   inp.mats.forEach((m, i) => {
     mE[i] = m.E; mG[i] = m.E / (2 * (1 + nu)); mK[i] = m.E / (3 * (1 - 2 * nu));
     mY[i] = Math.min(m.curve.yield, m.curve.ultimate); mU[i] = m.curve.ultimate; mEU[i] = Math.max(1e-6, m.curve.epsU);
     mH[i] = (mU[i] - mY[i]) / mEU[i];
+    mR[i] = Math.max(1, m.curve.ratio ?? 1);
   });
   // fill weight of every element: stiffness weight / E ratio
   const elFill = new Float64Array(nEl);
@@ -179,7 +187,7 @@ export function runNonlinear(inp: NLInput): NLResult {
     v: pU, w: pA, yu: qU, ya: qA,
     rA: cRA, tU, zu: zU, zA,
   };
-  const params: NLParams = { h, nu, geometric, plastic, mE, mG, mK, mY, mU, mEU, mH, R: hex.R, KaaInv: hex.KaaInv };
+  const params: NLParams = { h, nu, geometric, plastic, mE, mG, mK, mY, mU, mEU, mH, mR, R: hex.R, KaaInv: hex.KaaInv };
   const runner = pool?.loops!(L, { kind: 'nl', arrays: A, params }) ?? null;
   const ctx = runner ? null : nlContext(A, params);
   const loop = (op: number) => (runner ? runner.run(op) : ctx!.run(op, 0, nEl));
@@ -392,6 +400,9 @@ export function runNonlinear(inp: NLInput): NLResult {
     const pq = inp.postNodal(accP);
     const peeq = new Float64Array(nN);
     for (let n = 0; n < nN; n++) peeq[n] = Math.max(0, pq[n * 6]);
+    // ductile damage: plastic strain increments since the last equilibrium weighted with the fracture strain of the
+    // current stress state (compression does not tear the material), summed over the load history
+    const dmg = new Float64Array(nN);
     let util = 0, node = -1, disp = 0, maxS = 0, maxP = 0, kind: NLFailure = 'none';
     const b = inp.printDir;
     for (let n = 0; n < nN; n++) {
@@ -403,7 +414,14 @@ export function runNonlinear(inp: NLInput): NLResult {
       if (vm > maxS) maxS = vm;
       if (peeq[n] > maxP) maxP = peeq[n];
       let ut: number, k: NLFailure;
-      if (plastic) { ut = peeq[n] / Math.max(1e-9, mat.curve.epsF); k = 'fracture'; } else { ut = vm / mat.strength; k = 'strength'; }
+      if (plastic) {
+        const o6 = n * 6;
+        const eta = vm > 1e-9 ? (s[o6] + s[o6 + 1] + s[o6 + 2]) / (3 * vm) : 0;
+        const inc = Math.max(0, peeq[n] - peeqC[n]);
+        dmg[n] = dmgC[n] + inc / (Math.max(1e-9, mat.curve.epsF) * fractureStrainFactor(eta));
+        ut = dmg[n];
+        k = 'fracture';
+      } else { ut = equivalentStress(s, n * 6, mat.curve.ratio ?? 1) / mat.strength; k = 'strength'; }
       if (b && mat.layer) {
         const { sn, tau } = layerStress(s, n * 6, b);
         const ul = layerEq(sn, tau) / mat.layer;
@@ -411,8 +429,11 @@ export function runNonlinear(inp: NLInput): NLResult {
       }
       if (ut > util) { util = ut; node = n; kind = k; }
     }
-    return { s, peeq, util, node, kind, disp, maxS, maxP };
+    return { s, peeq, dmg, util, node, kind, disp, maxS, maxP };
   };
+  /** damage and nodal plastic strain of the last equilibrium */
+  const dmgC = new Float64Array(nN), peeqC = new Float64Array(nN);
+  const commitDamage = (o: { peeq: Float64Array; dmg: Float64Array }) => { dmgC.set(o.dmg); peeqC.set(o.peeq); };
 
   const curve: NLPoint[] = [];
   const steps: NLStep[] = [];
@@ -446,6 +467,7 @@ export function runNonlinear(inp: NLInput): NLResult {
       return done();
     }
     commitPlastic();
+    commitDamage(o);
     curve.push({ factor: 0, disp: o.disp, maxStress: o.maxS, maxPeeq: o.maxP, util: o.util, iterations: r.iterations });
   } else curve.push({ factor: 0, disp: 0, maxStress: 0, maxPeeq: 0, util: 0, iterations: 0 });
   uC.set(u); aC.set(alpha); uP.set(u); aP.set(alpha);
@@ -492,6 +514,7 @@ export function runNonlinear(inp: NLInput): NLResult {
     uP.set(uC); aP.set(aC); lamP = lam;
     uC.set(u); aC.set(alpha);
     commitPlastic();
+    commitDamage(o);
     lam = target;
     curve.push({ factor: lam, disp: o.disp, maxStress: o.maxS, maxPeeq: o.maxP, util: o.util, iterations: r.iterations });
     store(lam, o);

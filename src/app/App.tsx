@@ -5,13 +5,13 @@ import { contactTriangles } from '../core/contact';
 import type { Limits } from '../core/evaluate';
 import type { PrintStructure } from '../core/fill';
 import { torqueAxis, type LoadInput, type LoadKind } from '../core/loads';
-import { allowableStress, DEFAULT_LAYER_FACTOR, DEFAULT_MATERIALS, G_N_PER_KG, isFdm, layerAllowable, printable, withCategory, type Material } from '../core/materials';
+import { allowableStress, compressionRatio, DEFAULT_LAYER_FACTOR, DEFAULT_MATERIALS, G_N_PER_KG, isFdm, layerAllowable, printable, withCategory, type Material } from '../core/materials';
 import {
   checkMesh, floodSelect, floodSelectHole, fromSoup, meshBBox, meshVolume, mergeMeshes, refineMesh, scaleHint, scaleMesh,
   subMesh, triangleAdjacency, triangleComponents, triangleNormal, type TriMesh, type Vec3,
 } from '../core/mesh';
 import { BED_PRESETS, type BedKey, type SupportType } from '../core/supports';
-import { bucklingModeData, evaluateScenario, factors, loadScaling, nonlinearStepData, READABLE_RESULT_VERSIONS, scaleResult, withNonlinear, type ScalableLoad } from '../core/whatif';
+import { bucklingModeData, evaluateScenario, factors, loadScaling, nonlinearStepData, READABLE_RESULT_VERSIONS, scaleResult, type ScalableLoad } from '../core/whatif';
 import { fmt, getLang, onLangChange, setLang, t, help, type Key } from '../i18n';
 import { Viewer, type ArrowSpec, type Marking } from '../viewer/viewer';
 import type { PublicResult, WorkerIn, WorkerOut } from '../worker/analysis.worker';
@@ -414,12 +414,11 @@ export function App() {
   }, [advanced]);
 
   const scenario = { material, limits, caseIndex: view.caseSel, factor: advanced ? view.factor : 1, printDir: layerVec };
-  // with a non-linear analysis the rating uses its failure load (withNonlinear); the linear values stay for comparison
-  const evLin = useMemo(
+  // with a non-linear analysis of this case and material the rating uses its failure load (Evaluation.basis)
+  const ev = useMemo(
     () => (result ? evaluateScenario(result.data, scenario) : null),
     [result, view.factor, view.caseSel, material, limits, printed, printVec, advanced],
   );
-  const ev = useMemo(() => (result && evLin ? withNonlinear(result.data, evLin, scenario) : null), [evLin]);
   // a load step of the non-linear analysis is shown: the views use its fields (factor 1, its case)
   const nlRes = result?.data.nonlinear;
   const stepShown = !!nlRes && view.nlStep !== null && nlRes.steps.length > 0;
@@ -443,17 +442,20 @@ export function App() {
   // convergence band: the extra levels evaluated for the same scenario (and the same load scaling) as the result
   const bandView = useMemo((): BandView | null => {
     if (!band || band.key !== storedRes || !result || !ev) return null;
-    // a level refined at the weak point and one that is not (box blocked at another voxel size) are not comparable
-    if (band.levels.some((r) => !!r.data.refine !== !!result.data.refine)) return null;
-    const evs = band.levels.map((r) => evaluateScenario(lambda ? scaleResult(r.data, lambda) : r.data, scenario));
+    // a level refined at the weak point and one that is not (box blocked at another voxel size, e.g. the weak point
+    // next to a load) are not comparable: then all levels are compared without the refinement
+    const mixed = band.levels.some((r) => !!r.data.refine !== !!result.data.refine);
+    const plain = (d: typeof result.data) => (mixed && d.refine ? { ...d, refine: undefined } : d);
+    const evs = band.levels.map((r) => evaluateScenario(plain(lambda ? scaleResult(r.data, lambda) : r.data), scenario));
     const levels = [
-      { voxels: result.voxels, h: result.voxelSize, ev, main: true },
+      // the result is already scaled to the current loads
+      { voxels: result.voxels, h: result.voxelSize, ev: mixed ? evaluateScenario(plain(result.data), scenario) : ev, main: true },
       ...band.levels.map((r, i) => ({ voxels: r.voxels, h: r.voxelSize, ev: evs[i], main: false })),
     ].sort((a, b) => b.h - a.h);
     const main = levels.findIndex((l) => l.main);
     const done = band.status === 'done' && levels.length >= 3;
     return {
-      status: band.status, fraction: 0, levels,
+      status: band.status, fraction: 0, levels, plain: mixed,
       // utilisation 1/SF: proportional to the stress, also with the layer criterion
       util: done ? convergenceBand(levels.map((l) => ({ h: l.h, value: 1 / l.ev.safetyFactor })), main) : null,
       disp: done ? convergenceBand(levels.map((l) => ({ h: l.h, value: l.ev.maxDisplacement })), main) : null,
@@ -494,9 +496,9 @@ export function App() {
   );
   const fieldContext: FieldContext | null = ev
     ? {
-      E: material.E, nu: material.nu, allowable: ev.allowable, layerAllowable: ev.layerAllowable, printDir: layerVec,
+      E: material.E, nu: material.nu, allowable: ev.allowable, layerAllowable: ev.layerAllowable, printDir: layerVec, compression: compressionRatio(material),
       parts: result?.data.base.parts?.map((p) => ({
-        E: p.material.E, nu: p.material.nu, allowable: allowableStress(p.material), printDir: layerVec,
+        E: p.material.E, nu: p.material.nu, allowable: allowableStress(p.material), printDir: layerVec, compression: compressionRatio(p.material),
         layerAllowable: layerVec && printable(p.material) ? layerAllowable(p.material) : null,
       })),
     }
@@ -971,7 +973,7 @@ export function App() {
     }
     const html = reportHtml({
       name: model.name, dims: info?.dims ?? [], material: [matName(material), ...(result.data.base.parts ?? []).map((p) => `${p.name}: ${matName(p.material)}`)].join(' · '), print: printText, load: desc.load,
-      rating: ev.rating, title: desc.title, text: desc.text, breakAt: desc.breakAt, rec: desc.rec,
+      rating: ev.rating, title: desc.title, text: desc.text, expected: desc.expected, breakAt: desc.breakAt, rec: desc.rec,
       accuracy: ((n) => (n && n.kind !== 'running' ? n.text : null))(accuracyNote(bandShown, ev, desc.times, advanced)),
       warnings: result.warnings.filter((w) => w !== 'unmapped').map((w) => t(`warn.${w}` as Key)),
       values: resultValues(),
@@ -1774,7 +1776,14 @@ function MaterialTable(props: {
     { key: 'strength', label: 'material.strength', step: 1 },
     { key: 'reduction', label: 'material.reduction', step: 0.05 },
     { key: 'layer', label: 'material.layer', step: 0.05 },
+    { key: 'elongation', label: 'material.elongation', step: 0.5 },
+    { key: 'compression', label: 'material.compression', step: 0.05 },
   ];
+  // shown value: optional fields fall back to what the analysis uses
+  const shown = (m: Material, k: keyof Material): number =>
+    k === 'layer' ? m.layer ?? DEFAULT_LAYER_FACTOR
+      : k === 'elongation' ? m.elongation ?? DEFAULT_MATERIALS.find((d) => d.id === m.id)?.elongation ?? 5
+        : k === 'compression' ? compressionRatio(m) : (m[k] as number);
   const update = (id: string, key: keyof Material, value: number) => {
     const next = props.materials.map((m) => (m.id === id ? { ...m, [key]: value } : m));
     if (next.every(validMaterial)) props.onChange(next);
@@ -1802,7 +1811,7 @@ function MaterialTable(props: {
                       {fields.map((f) => (
                         <td>
                           {f.key === 'layer' && m.category !== 'plastic' ? <span class="muted">–</span> : (
-                            <input type="number" step={f.step} value={(m[f.key] as number | undefined) ?? DEFAULT_LAYER_FACTOR}
+                            <input type="number" step={f.step} value={shown(m, f.key)}
                               onChange={(e) => update(m.id, f.key, +(e.target as HTMLInputElement).value)} />
                           )}
                         </td>
@@ -1828,7 +1837,7 @@ function MaterialTable(props: {
         ))}
         {props.advanced && (
           <>
-            <p class="help">{t('material.strength')} <Info text={t('material.strengthHelp')} /> · {t('material.reduction')} <Info text={t('material.reductionHelp')} /></p>
+            <p class="help">{t('material.strength')} <Info text={t('material.strengthHelp')} /> · {t('material.reduction')} <Info text={t('material.reductionHelp')} /> · {t('material.elongation')} <Info text={t('material.elongationHelp')} /> · {t('material.compression')} <Info text={t('material.compressionHelp')} /></p>
             <h3>{t('limits.title')} <Info text={t('limits.help')} /></h3>
             <div class="row">
               <label>{t('limits.green')} <input type="number" step={0.1} min={0.1} value={props.limits.green}

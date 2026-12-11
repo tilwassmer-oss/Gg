@@ -17,6 +17,8 @@ export interface ReportInput {
   rating: 'green' | 'yellow' | 'red';
   title: string;
   text: string;
+  /** expected failure (characteristic, without reduction) */
+  expected?: string | null;
   breakAt: string | null;
   rec: string | null;
   accuracy: string | null;
@@ -56,7 +58,7 @@ export function reportHtml(r: ReportInput, lang: string): string {
 <h1>${L('report.title')}: ${esc(r.name)}</h1>
 <p class="sub">${L('report.date')}: ${esc(r.date.toLocaleString(lang))}</p>
 <div class="verdict"><strong>${esc(r.title)}</strong><p>${esc(r.text)}</p>
-${r.breakAt ? `<p>${esc(r.breakAt)}</p>` : ''}${r.rec ? `<p>${esc(r.rec)}</p>` : ''}${r.accuracy ? `<p>${esc(r.accuracy)}</p>` : ''}</div>
+${r.expected ? `<p>${esc(r.expected)}</p>` : ''}${r.breakAt ? `<p>${esc(r.breakAt)}</p>` : ''}${r.rec ? `<p>${esc(r.rec)}</p>` : ''}${r.accuracy ? `<p>${esc(r.accuracy)}</p>` : ''}</div>
 ${r.warnings.map((w) => `<p class="warn">${esc(w)}</p>`).join('\n')}
 <h2>${L('report.view')}: ${esc(r.view)}</h2>
 <img src="${r.image}" alt="">

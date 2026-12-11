@@ -30,6 +30,8 @@ function save(key: string, v: unknown) {
 export function validMaterial(m: Omit<Material, 'category'> & { category?: string; process?: string }): boolean {
   return !!m && typeof m.id === 'string' && m.E > 0 && m.nu >= 0 && m.nu < 0.5 && m.density > 0 && m.strength > 0 &&
     m.reduction > 0 && m.reduction <= 1 && (m.layer === undefined || (m.layer > 0 && m.layer <= 1)) &&
+    (m.elongation === undefined || (m.elongation > 0 && m.elongation <= 200)) &&
+    (m.compression === undefined || (m.compression >= 1 && m.compression <= 5)) &&
     (m.category === undefined || (MATERIAL_CATEGORIES as readonly string[]).includes(m.category)) &&
     (m.process === undefined || m.process === 'fdm' || m.process === 'resin');
 }

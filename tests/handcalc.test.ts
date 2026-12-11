@@ -7,7 +7,8 @@ import { runAnalysis, type AnalysisResult, type Mode } from '../src/core/analysi
 import { DEFAULT_MATERIALS, densityToTonPerMm3, G_MM_S2, G_N_PER_KG } from '../src/core/materials';
 import { beam, facesWithNormal, meanOver, relErr } from './helpers';
 
-const mat = { ...DEFAULT_MATERIALS[0] }; // PLA, E = 3500 MPa, nu = 0.35
+// PLA, E = 3500 MPa, nu = 0.35; von Mises (r = 1): the references below are von Mises / beam theory
+const mat = { ...DEFAULT_MATERIALS[0], compression: 1 };
 const E = mat.E;
 const Gmod = E / (2 * (1 + mat.nu));
 const KAPPA = 5 / 6;
