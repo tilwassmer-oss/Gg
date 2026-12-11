@@ -1,5 +1,5 @@
 /// <reference lib="webworker" />
-import { AnalysisError, runAnalysis, type AnalysisInput, type AnalysisResult } from '../core/analysis';
+import { AnalysisError, runAnalysis, type AnalysisInput, type AnalysisResult, type ProgressInfo } from '../core/analysis';
 import { createPool, ParallelError } from './pool';
 
 export type PublicResult = Omit<AnalysisResult, 'fe'> & {
@@ -12,7 +12,8 @@ export type PublicResult = Omit<AnalysisResult, 'fe'> & {
 /** threads: upper limit for the solver threads (default: the CPU cores, at most 8) */
 export type WorkerIn = { type: 'run'; input: AnalysisInput; threads?: number; /** return the solver profile */ profile?: boolean };
 export type WorkerOut =
-  | { type: 'progress'; stage: string; fraction: number }
+  /** info: all live figures so far (merged), see ProgressInfo; threads: solver threads */
+  | { type: 'progress'; stage: string; fraction: number; info?: ProgressInfo & { threads?: number } }
   | { type: 'done'; result: PublicResult }
   | { type: 'error'; code: string; message: string };
 
@@ -25,12 +26,16 @@ ctx.onmessage = async (ev: MessageEvent<WorkerIn>) => {
   // the pool is started before the (synchronous) analysis: helpers need this thread's event loop to start
   const pool = await createPool(Math.min(cores, msg.threads ?? cores));
   try {
-    let last = 0;
-    const progress = (stage: string, fraction: number) => {
+    let last = 0, lastStage = '';
+    let info: ProgressInfo & { threads?: number } = { threads: pool?.threads ?? 1 };
+    const progress = (stage: string, fraction: number, more?: ProgressInfo) => {
+      if (more) info = { ...info, ...more };
       const now = performance.now();
-      if (now - last < 80 && fraction < 1) return;
+      // throttled, but a new stage is always shown; the merged info loses nothing in between
+      if (now - last < 80 && fraction < 1 && stage === lastStage) return;
       last = now;
-      ctx.postMessage({ type: 'progress', stage, fraction } satisfies WorkerOut);
+      lastStage = stage;
+      ctx.postMessage({ type: 'progress', stage, fraction, info } satisfies WorkerOut);
     };
     let res: AnalysisResult;
     let threads = pool?.threads ?? 1;
@@ -43,6 +48,7 @@ ctx.onmessage = async (ev: MessageEvent<WorkerIn>) => {
       // a helper got lost: the same again on one thread
       pool?.close();
       threads = 1;
+      info = { ...info, threads: 1 };
       res = runAnalysis(msg.input, progress, { prof });
     }
     const { fe: _fe, ...rest } = res;

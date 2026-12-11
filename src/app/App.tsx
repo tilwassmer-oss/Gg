@@ -20,6 +20,7 @@ import { importFile } from './importers';
 import { matDesc, matName } from './materialText';
 import { analysisPrint, DEFAULT_FILL, layerDirection, legacyFillEnabled, presetOf, PRINT_PRESETS, samePrint, type PrintPreset } from './printSetup';
 import { Info } from './Info';
+import { RunningModal, type RunState } from './RunningModal';
 import { regionCentroidNormal, SUPPORT_COLORS, supportGlyph } from './glyphs';
 import { combine, commit, discRegion, emptyHistory, fillHoles, meshEps, redo, undo, type SelectMode, type SelHistory } from './selection';
 import { Icon, StepIcon, type IconName } from './icons';
@@ -334,7 +335,8 @@ export function App() {
   const [printVec, setPrintVec] = useState<Vec3>([0, 0, 1]);
   const [fill, setFill] = useState<PrintStructure>(DEFAULT_FILL);
   const [fillEnabled, setFillEnabled] = useState(false);
-  const [running, setRunning] = useState<{ stage: string; fraction: number } | null>(null);
+  const [running, setRunning] = useState<RunState | null>(null);
+  const runInput = useRef<AnalysisInput | null>(null);
   const [storedRes, setStored] = useState<StoredResult | null>(null);
   const [screen, setScreen] = useState<'edit' | 'result'>('edit');
   const [view, setView] = useState<ViewState>(() => initialView());
@@ -475,7 +477,7 @@ export function App() {
       if (i >= hs.length) { setBand({ key, status: 'done', levels: [...levels] }); setBandFraction(1); bandWorker.current = null; return; }
       bandWorker.current = startWorker(
         { ...input, voxelSize: hs[i], nonlinear: null, buckling: false },
-        (stage, f) => setBandFraction((i + (stage === 'post' ? 1 : stage.startsWith('solve') ? 0.2 + 0.7 * f : 0.1)) / hs.length),
+        ({ stage, fraction: f }) => setBandFraction((i + (stage === 'post' ? 1 : stage.startsWith('solve') ? 0.2 + 0.7 * f : 0.1)) / hs.length),
         (res) => { levels.push(res); setBand({ key, status: 'running', levels: [...levels] }); next(i + 1); },
         () => { bandWorker.current = null; setBand({ key, status: 'error', levels: [...levels] }); },
       );
@@ -1033,14 +1035,14 @@ export function App() {
 
   function startWorker(
     input: AnalysisInput,
-    onProgress: (stage: string, fraction: number) => void,
+    onProgress: (p: RunState) => void,
     onDone: (r: PublicResult) => void,
     onError: (msg: string) => void,
   ): Worker {
     const w = new Worker(new URL('../worker/analysis.worker.ts', import.meta.url), { type: 'module' });
     w.onmessage = (e: MessageEvent<WorkerOut>) => {
       const msg = e.data;
-      if (msg.type === 'progress') onProgress(msg.stage, msg.fraction);
+      if (msg.type === 'progress') onProgress({ stage: msg.stage, fraction: msg.fraction, info: msg.info });
       else {
         w.terminate();
         if (msg.type === 'done') {
@@ -1080,10 +1082,11 @@ export function App() {
     bandWorker.current?.terminate();
     bandWorker.current = null;
     setBand(null);
+    runInput.current = input;
     setRunning({ stage: 'voxelize', fraction: 0 });
     worker.current = startWorker(
       input,
-      (stage, fraction) => setRunning({ stage, fraction }),
+      setRunning,
       (res) => {
         worker.current = null;
         setRunning(null);
@@ -1731,6 +1734,7 @@ export function App() {
           onClose={() => setShowTable(false)}
         />
       )}
+      {running && <RunningModal run={running} input={runInput.current} unit={unitK} onCancel={cancel} />}
     </div>
   );
 }

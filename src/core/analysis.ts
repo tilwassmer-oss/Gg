@@ -93,7 +93,35 @@ export const SMOOTH_PASSES = 1;
 export const EXCLUDE_FAST_VOXELS = 2;
 
 export type Stage = 'voxelize' | 'setup' | 'solveLoad' | 'solveWeight' | 'post' | 'buckling' | 'nonlinear';
-export type ProgressFn = (stage: Stage, fraction: number) => void;
+/** live figures for the progress display (all optional; a later message only carries what changed) */
+export interface ProgressInfo {
+  /** solid voxels / voxel edge, mm */
+  voxels?: number;
+  voxelSize?: number;
+  /** unknowns of the finite-element system and multigrid levels */
+  dofs?: number;
+  levels?: number;
+  /** current CG iteration and relative residual of the linear solve */
+  cgIt?: number;
+  residual?: number;
+  /** buckling: case being solved (from 1) of n */
+  bkCase?: number;
+  bkCases?: number;
+  /** non-linear: load step, factor tried, last equilibrium (factor, utilisation, max displacement mm), step cuts */
+  nlStep?: number;
+  nlTarget?: number;
+  nlFactor?: number;
+  nlUtil?: number;
+  nlDisp?: number;
+  nlCuts?: number;
+  /** Newton iteration in the current step and its relative residual, the tolerance */
+  nlNewton?: number;
+  nlResidual?: number;
+  nlTol?: number;
+  /** total load of the increased case, kg (factor × this = load) */
+  nlKg?: number;
+}
+export type ProgressFn = (stage: Stage, fraction: number, info?: ProgressInfo) => void;
 
 export type WarningCode = 'floatingRemoved' | 'thinWalls' | 'notConverged' | 'loadOnRemoved' | 'unmapped' | 'nuMixed';
 
@@ -427,7 +455,7 @@ export function runAnalysis(inp: AnalysisInput, progress: ProgressFn = () => {},
   const nSolid0 = countSolid(grid);
   if (nSolid0 === 0) throw new AnalysisError('empty');
 
-  progress('setup', 0);
+  progress('setup', 0, { voxels: nSolid0, voxelSize: h });
   if (inp.fractions === false) { delete grid.frac; delete grid.ends; }
   grid.weight = cellWeights(grid, grid.occ, inp.print ?? null).stiff;
   // a pin needs a (partial) cylindrical hole wall; on a flat face it would have no meaningful axis
@@ -660,13 +688,14 @@ export function runAnalysis(inp: AnalysisInput, progress: ProgressFn = () => {},
     }
   }
   const levels = buildHierarchy(L0, hex.K, E, opts.pool);
+  progress('setup', 1, { voxels: L0.nEl, dofs: nDof, levels: levels.length });
 
   const logTol = Math.log(tol);
   let iterations = 0;
   const solve = (f: Float64Array, stage: Stage) => {
     const r = solvePCG(levels, f, {
       tol,
-      onIteration: (_it, rel) => progress(stage, Math.min(1, Math.log(Math.max(rel, tol)) / logTol)),
+      onIteration: (it, rel) => progress(stage, Math.min(1, Math.log(Math.max(rel, tol)) / logTol), { cgIt: it, residual: rel }),
     });
     iterations += r.iterations;
     if (!r.converged) warnings.push('notConverged');
@@ -684,7 +713,7 @@ export function runAnalysis(inp: AnalysisInput, progress: ProgressFn = () => {},
   if (opts.block !== false && rhs.length > 1) {
     const rs = solveBlockPCG(levels, rhs, {
       tol,
-      onIteration: (_it, rel) => progress('solveLoad', Math.min(1, Math.log(Math.max(rel, tol)) / logTol)),
+      onIteration: (it, rel) => progress('solveLoad', Math.min(1, Math.log(Math.max(rel, tol)) / logTol), { cgIt: it, residual: rel }),
     });
     iterations += Math.max(...rs.map((r) => r.iterations));
     if (rs.some((r) => !r.converged)) warnings.push('notConverged');
@@ -880,7 +909,7 @@ export function runAnalysis(inp: AnalysisInput, progress: ProgressFn = () => {},
     let done = 0;
     const cases = uCases.map((uc) => {
       if (!uc) return null;
-      progress('buckling', done++ / loadedCases);
+      progress('buckling', done / loadedCases, { bkCase: ++done, bkCases: loadedCases });
       const r = runBuckling({ levels, hex, E, elE: matInfo?.elE ?? null, elGeom, u: uc, prof: opts.prof, pool: opts.pool });
       if (opts.prof) opts.prof.bucklingIterations = (opts.prof.bucklingIterations ?? 0) + r.iterations;
       if (!r.mode || !Number.isFinite(r.factor)) return { factor: null, point: null, nodes: new Float32Array(0), display: new Float32Array(0) };
@@ -922,13 +951,19 @@ export function runAnalysis(inp: AnalysisInput, progress: ProgressFn = () => {},
       extrapolateToSurface(L0, grid, occ, sn);
       return sn;
     };
+    const NL_TOL = 5e-4;
+    let nlFrac = 0;
     const r = runNonlinear({
       levels, hex, nu: material.nu, mats: nlMats, elMat: matInfo?.elMat ?? null, elE: matInfo?.elE ?? null, elGeom,
       nodeMat: matInfo?.nodeMat, E, fG, fL: fCases[ci], plastic: nl.plastic, geometric: nl.geometric, candidate,
-      printDir: b, firstFactor: Math.min(first, nl.upTo ?? Infinity), maxFactor: nl.upTo ?? (nl.plastic ? 25 : 10) * lamS, postNodal: post, tol: 5e-4, prof: opts.prof, pool: opts.pool,
+      printDir: b, firstFactor: Math.min(first, nl.upTo ?? Infinity), maxFactor: nl.upTo ?? (nl.plastic ? 25 : 10) * lamS, postNodal: post, tol: NL_TOL, prof: opts.prof, pool: opts.pool,
       // review P4b: in fast mode the failure load is bracketed to 5 % (accurate: 2 %), shown as an interval
       bracket: inp.mode === 'fast' ? 0.05 : undefined,
-      progress: (f) => progress('nonlinear', Math.min(0.99, f / Math.max(lamS * (nl.plastic ? 3 : 1.5), 1e-12))),
+      progress: (f, step, last, cuts) => progress('nonlinear', nlFrac = Math.min(0.99, f / Math.max(lamS * (nl.plastic ? 3 : 1.5), 1e-12)), {
+        nlStep: step + 1, nlTarget: f, nlFactor: last?.factor, nlUtil: last?.util, nlDisp: last?.disp, nlCuts: cuts, nlKg: caseInfo[ci].totalKg,
+        nlNewton: 0, nlTol: NL_TOL,
+      }),
+      onNewton: (it, rel) => progress('nonlinear', nlFrac, { nlNewton: it, nlResidual: rel }),
     });
     if (opts.prof) opts.prof.cuts = r.cuts;
     const steps = r.steps.map((st) => {

@@ -70,7 +70,10 @@ export interface NLInput {
   tol?: number;
   /** relative width to which the failure load is bracketed (default BRACKET = 2 %; review P4b: 5 % in fast mode) */
   bracket?: number;
-  progress?: (factor: number, step: number) => void;
+  /** at the start of each load step: factor tried, step, last equilibrium point, step cuts so far */
+  progress?: (factor: number, step: number, last?: NLPoint, cuts?: number) => void;
+  /** every Newton iteration: iteration in the step and relative residual ‖R‖/‖F‖ (progress display) */
+  onNewton?: (it: number, rel: number) => void;
   /** optional profile: accumulated milliseconds per part of the solver (for measurements) */
   prof?: Record<string, number>;
   /** threads for the element loops (review P1); without it everything runs on this thread */
@@ -321,6 +324,7 @@ export function runNonlinear(inp: NLInput): NLResult {
     let bestRn = rn, bestIt = 0, capped = 0;
     for (let it = 1; it <= MAX_NEWTON; it++) {
       totalIter++;
+      inp.onNewton?.(it, rn / fref);
       if (!Number.isFinite(rn)) return { converged: false, iterations: it };
       if (rn < 0.5 * bestRn) { bestRn = rn; bestIt = it; }
       else if (it - bestIt > STALL || capped >= 2) return { converged: false, iterations: it };
@@ -462,7 +466,7 @@ export function runNonlinear(inp: NLInput): NLResult {
       cacheOk = false;
       for (let i = 0; i < nA; i++) alpha[i] = aC[i] + r * (aC[i] - aP[i]);
     }
-    inp.progress?.(target, step);
+    inp.progress?.(target, step, curve[curve.length - 1], cuts);
     const r = equilibrate(target);
     if (!r.converged) {
       // no equilibrium: the step was too large or the load is beyond a limit point; only when even a small step
