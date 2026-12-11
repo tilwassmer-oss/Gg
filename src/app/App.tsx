@@ -1043,8 +1043,11 @@ export function App() {
       if (msg.type === 'progress') onProgress(msg.stage, msg.fraction);
       else {
         w.terminate();
-        if (msg.type === 'done') onDone(msg.result);
-        else onError(msg.code === 'generic' ? t('error.generic', { msg: msg.message }) : t(`error.${msg.code}` as Key));
+        if (msg.type === 'done') {
+          // review P7: show whether the solver could use several threads (needs a cross-origin isolated page)
+          console.info(`BreakPoint: solver threads ${msg.result.threads ?? 1}, crossOriginIsolated ${globalThis.crossOriginIsolated === true}`);
+          onDone(msg.result);
+        } else onError(msg.code === 'generic' ? t('error.generic', { msg: msg.message }) : t(`error.${msg.code}` as Key));
       }
     };
     w.onerror = (e) => {

@@ -8,13 +8,14 @@
     <script>
       // Cross-origin isolation for the multi-threaded solver: where the server does not send COOP/COEP (GitHub Pages),
       // a tiny service worker adds them; the page is reloaded once. Without it the solver runs on one thread.
+      // A hard reload (Ctrl+Shift+R) bypasses the service worker: then it is reloaded once more (review P7). The time
+      // of the last attempt keeps a page that the service worker cannot isolate from reloading in a loop.
       if (!window.crossOriginIsolated && window.isSecureContext && 'serviceWorker' in navigator) {
-        navigator.serviceWorker.register('./coi-sw.js').then((reg) => {
-          if (navigator.serviceWorker.controller || sessionStorage.getItem('coi-reload')) return;
-          sessionStorage.setItem('coi-reload', '1');
-          const reload = () => location.reload();
-          if (reg.active) reload();
-          else navigator.serviceWorker.addEventListener('controllerchange', reload);
+        navigator.serviceWorker.register('./coi-sw.js').then(() => navigator.serviceWorker.ready).then(() => {
+          const last = Number(sessionStorage.getItem('coi-reload')) || 0;
+          if (navigator.serviceWorker.controller || Math.abs(Date.now() - last) < 10000) return;
+          sessionStorage.setItem('coi-reload', String(Date.now()));
+          location.reload();
         }).catch(() => {});
       }
     </script>
