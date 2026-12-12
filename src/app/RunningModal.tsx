@@ -41,7 +41,7 @@ function humanTime(s: number): string {
  * Large centred window while an analysis runs: steps, live figures of the solver (model size, CG convergence,
  * load stepping) and a small log, so the wait is visibly busy.
  */
-export function RunningModal(props: { run: RunState; input: AnalysisInput | null; topo?: TopoOptions | null; unit: ForceUnit; onCancel: () => void }) {
+export function RunningModal(props: { run: RunState; input: AnalysisInput | null; topo?: TopoOptions | null; unit: ForceUnit; onCancel: () => void; note?: string | null }) {
   const { run, input } = props;
   const info = run.info ?? {};
   const step = stepOf(run.stage);
@@ -159,7 +159,7 @@ export function RunningModal(props: { run: RunState; input: AnalysisInput | null
           </div>
           <div class="rm-title">
             <h2 id="run-modal-title">{t('wait.title')}</h2>
-            <p class="muted">{t('wait.subtitle')}</p>
+            <p class="muted" data-run-note={props.note ? '' : undefined}>{props.note ?? t('wait.subtitle')}</p>
           </div>
           <div class="rm-clock" title={t('wait.elapsed')}>{clock(elapsed)}</div>
         </div>

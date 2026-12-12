@@ -13,9 +13,14 @@ import type { Vec3 } from '../core/mesh';
 import type { BedKey, SupportType } from '../core/supports';
 import type { PublicResult } from '../worker/analysis.worker';
 import { migrateDesignSetup, type DesignSetup } from '../core/gd/setup';
+import type { TopologyResult } from '../core/analysis';
+import type { VariantParams } from '../core/gd/study';
 
-/** 2: generative design set-up (`designSetup`); files of version 1 open with the default set-up (mode A) */
-export const PROJECT_VERSION = 2;
+/**
+ * 2: generative design set-up (`designSetup`); files of version 1 open with the default set-up (mode A).
+ * 3: variant study (`study`); older files open without one.
+ */
+export const PROJECT_VERSION = 3;
 export const PROJECT_EXT = '.breakpoint';
 const FORMATS = ['breakpoint', 'printcheck'];
 
@@ -55,7 +60,60 @@ export interface ProjectData {
   };
   /** generative design set-up (absent before version 2: default, mode A with the automatic keep zone) */
   designSetup?: DesignSetup;
+  /** variant study (from version 3) */
+  study?: ProjectVariant[];
   result: PublicResult | null;
+}
+
+/** a study variant as saved: the card and the densities to rebuild its shape from (8-bit, the surface is not stored) */
+export interface StoredVariant {
+  res: Omit<TopologyResult, 'surface' | 'rho' | 'passive'> & { rhoQ: Uint8Array };
+  volume: number;
+  sfTarget: number;
+}
+export interface ProjectVariant {
+  params: VariantParams;
+  materialName: string;
+  state: 'queued' | 'done' | 'failed';
+  thumb?: string;
+  massG?: number;
+  stiff?: number;
+  sf?: number | null;
+  iterations?: number;
+  seconds?: number;
+  stored?: StoredVariant;
+}
+
+const num = (x: unknown): x is number => typeof x === 'number' && Number.isFinite(x);
+
+/** checks a study read from a file; unusable variants are left out, unusable densities dropped */
+export function migrateStudy(raw: unknown): ProjectVariant[] | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  const out: ProjectVariant[] = [];
+  for (const v of raw as Record<string, unknown>[]) {
+    const p = v?.params as Record<string, unknown> | undefined;
+    if (!p || (p.mode !== 'stiff' && p.mode !== 'light') || !num(p.value) || !(p.rMin === null || num(p.rMin)) || typeof p.material !== 'string') continue;
+    const state = v.state === 'done' || v.state === 'failed' ? v.state : 'queued';
+    const st = v.stored as Record<string, unknown> | undefined;
+    const r = st?.res as Record<string, unknown> | undefined;
+    const g = r?.grid as Record<string, unknown> | undefined;
+    const okStored = !!r && r.elCell instanceof Int32Array && r.tags instanceof Uint8Array && r.rhoQ instanceof Uint8Array
+      && r.tags.length === r.elCell.length && r.rhoQ.length === r.elCell.length && !!g && num(g.nx) && num(g.ny) && num(g.nz) && num(g.h)
+      && Array.isArray(g.origin) && num(r.voxelSize) && num(st?.volume) && num(st?.sfTarget);
+    out.push({
+      params: { mode: p.mode, value: p.value, rMin: p.rMin as number | null, material: p.material },
+      materialName: String(v.materialName ?? ''),
+      state: state === 'done' && !okStored ? 'failed' : state,
+      thumb: typeof v.thumb === 'string' && v.thumb.startsWith('data:image/png') ? v.thumb : undefined,
+      massG: num(v.massG) ? v.massG : undefined,
+      stiff: num(v.stiff) ? v.stiff : undefined,
+      sf: num(v.sf) ? v.sf : null,
+      iterations: num(v.iterations) ? v.iterations : undefined,
+      seconds: num(v.seconds) ? v.seconds : undefined,
+      ...(okStored ? { stored: st as unknown as StoredVariant } : {}),
+    });
+  }
+  return out.length ? out : undefined;
 }
 
 type TA = Float64Array | Float32Array | Int32Array | Uint32Array | Uint8Array | Uint16Array | Int16Array;
@@ -192,6 +250,7 @@ export async function decodeProject(bytes: Uint8Array): Promise<ProjectData> {
     loads: (doc.loads ?? []).map((l) => ({ ...l, triangles: Array.from(l.triangles) })),
     settings: doc.settings,
     designSetup: migrateDesignSetup(doc.designSetup),
+    study: migrateStudy(doc.study),
     result: doc.result ?? null,
   };
 }

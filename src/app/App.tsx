@@ -7,6 +7,14 @@ import { toolCursor } from './cursors';
 import { DesignSetupPanel, type Gizmo } from './DesignSetupPanel';
 import { defaultDesignSetup, designSpaceMesh, type DesignSetup } from '../core/gd/setup';
 import { make3mf } from '../core/gd/threemf';
+import { dequantize, paretoFront, quantize, studyCount, studyVariants, type StudyParams } from '../core/gd/study';
+import { designSurface } from '../core/topopt';
+import { exactDesign } from '../core/gd/geometry';
+import { TAG_KEEP } from '../core/gd/pipeline';
+import { loadManifold } from '../worker/manifold';
+import { voxelSurface } from '../core/topopt';
+import { renderThumbnail } from '../viewer/thumbnail';
+import { StudyPanel, StudySetup, type StudyCard } from './StudyPanel';
 import { transferRegion } from '../core/transfer';
 import { Guide } from './Guide';
 import { MODE_TARGET } from '../core/analysis';
@@ -34,7 +42,7 @@ import { RunningModal, type RunState } from './RunningModal';
 import { regionCentroidNormal, SUPPORT_COLORS, supportGlyph } from './glyphs';
 import { combine, commit, discRegion, emptyHistory, fillHoles, meshEps, redo, undo, type SelectMode, type SelHistory } from './selection';
 import { Icon, StepIcon, type IconName } from './icons';
-import { decodeProject, download, encodeProject, isProjectFile, PROJECT_EXT, ProjectError, type ProjectData } from './project';
+import { decodeProject, download, encodeProject, isProjectFile, PROJECT_EXT, ProjectError, type ProjectData, type ProjectVariant, type StoredVariant } from './project';
 import { accuracyNote, describeResult, initialView, ResultPanel, ViewBar, type BandView, type ForceUnit, type SaveKind, type ViewState } from './ResultScreen';
 import { reportHtml, valuesCsv, type ReportValue } from './report';
 import { bandLevels, convergenceBand } from '../core/convergence';
@@ -235,6 +243,15 @@ function makeModel(name: string, mesh: TriMesh): Model {
 const TOPO_MAX_VOXELS = 100_000;
 /** mode B (least material for a safety factor) solves twice per iteration: a smaller grid */
 const TOPO_LIGHT_MAX_VOXELS = 60_000;
+/** above this file size (MB) saving a study offers to keep only the Pareto variants */
+const STUDY_SAVE_MB = 50;
+
+/** one variant of a study: its card and, once computed (or rebuilt from a project), the run behind it */
+interface StudyVariant extends StudyCard {
+  run?: DesignRun;
+  /** from a project: densities to rebuild the shape from */
+  stored?: StoredVariant;
+}
 
 /** the last optimisation: its result, what it was run with and the automatic strength check of its shape */
 interface DesignRun {
@@ -386,7 +403,7 @@ export function App() {
   const [running, setRunning] = useState<RunState | null>(null);
   const runInput = useRef<AnalysisInput | null>(null);
   const [storedRes, setStored] = useState<StoredResult | null>(null);
-  const [screen, setScreen] = useState<'edit' | 'result' | 'design'>('edit');
+  const [screen, setScreen] = useState<'edit' | 'result' | 'design' | 'study'>('edit');
   // step-by-step guide, offered after each import (the key restarts it for a new model)
   const [guide, setGuide] = useState(0);
   // generative design: share of the material to keep, the last design and whether the original part is shown
@@ -405,11 +422,27 @@ export function App() {
   const [design, setDesign] = useState<DesignRun | null>(null);
   /** strength check of the optimised shape, run right after each optimisation */
   const checkWorker = useRef<Worker | null>(null);
+  /** resolves a check that is cut off (cancel, new run) */
+  const checkStop = useRef<(() => void) | null>(null);
+  // variant study (phase 5): parameter lists, the variants, the one shown, whether the open design came from it
+  const [studyOn, setStudyOn] = useState(false);
+  const [studyParams, setStudyParams] = useState<StudyParams>({ mode: 'stiff', values: [0.25, 0.35], rMins: [null], materials: [] });
+  const [study, setStudy] = useState<{ variants: StudyVariant[]; model: { name: string } } | null>(null);
+  const [studySel, setStudySel] = useState(-1);
+  const [fromStudy, setFromStudy] = useState(false);
+  const [studyNote, setStudyNote] = useState<string | null>(null);
+  const studyAbort = useRef(false);
+  /** rejects the running optimisation promise when it is cancelled */
+  const topoStop = useRef<(() => void) | null>(null);
+  /** study read from a project, applied when its model is shown */
+  const pendingStudy = useRef<{ variants: StudyVariant[] } | null>(null);
   const [showPart, setShowPart] = useState(true);
   const runTopo = useRef<TopoOptions | null>(null);
   useEffect(() => {
-    viewer.current?.setDesign(screen === 'design' && design ? design.res.surface : null, showPart);
-  }, [screen, design, showPart, model, dark]);
+    const shown = screen === 'design' && design ? design.res.surface
+      : screen === 'study' && study && studySel >= 0 ? study.variants[studySel]?.run?.res.surface ?? null : null;
+    viewer.current?.setDesign(shown, showPart);
+  }, [screen, design, showPart, model, dark, study, studySel]);
   // design set-up over the model (edit screen, generative design section visible)
   useEffect(() => {
     const v = viewer.current;
@@ -438,7 +471,16 @@ export function App() {
     pendingSetup.current = null;
     setDsetup((x) => next ?? { ...defaultDesignSetup(x.volume), mode: x.mode, sfTarget: x.sfTarget, rMin: x.rMin, symmetry: x.symmetry });
     setShapeSel(-1);
+    // a project brings its study; the study stays while one of its shapes is checked as a model and after going back
+    const ps = pendingStudy.current;
+    pendingStudy.current = null;
+    const checking = !!origin && model !== origin.model;
+    setStudy((prev) => (ps && model ? { variants: ps.variants, model } : prev && (checking || prev.model === model) ? prev : null));
   }, [model]);
+  // the study varies the share of material (A) or the safety factor (B), as the chosen goal
+  useEffect(() => {
+    setStudyParams((x) => (x.mode === dsetup.mode ? x : { ...x, mode: dsetup.mode, values: dsetup.mode === 'stiff' ? [0.25, 0.35] : [1.5, 2] }));
+  }, [dsetup.mode]);
   const [view, setView] = useState<ViewState>(() => initialView());
   const [probes, setProbes] = useState<Probe[]>([]);
   const [band, setBand] = useState<BandRun | null>(null);
@@ -969,6 +1011,7 @@ export function App() {
     const p = await decodeProject(new Uint8Array(await file.arrayBuffer()));
     const m = makeModel(p.name, p.mesh);
     pendingSetup.current = p.designSetup ?? defaultDesignSetup();
+    pendingStudy.current = p.study ? { variants: p.study.map((v) => ({ ...v })) } : null;
     const sups: Support[] = p.supports.map((x) => ({ id: nextId++, type: x.type, triangles: x.triangles, axes: x.axes ?? ALL_AXES, bed: x.bed && x.bed in BED_PRESETS ? x.bed : 'rigid' }));
     const nTri = p.mesh.indices.length / 3;
     const lds: LoadRegion[] = p.loads.map((l) => ({
@@ -1072,7 +1115,26 @@ export function App() {
       designSetup: dsetup,
       result: withResult ? result : null,
     };
-    download(await encodeProject(p), baseName(model.name) + PROJECT_EXT);
+    const st = study && study.model === model ? study.variants : null;
+    if (!st) { download(await encodeProject(p), baseName(model.name) + PROJECT_EXT); return; }
+    const save = (only?: boolean[]) => st.flatMap((v, i): ProjectVariant[] => {
+      if (only && !only[i]) return [];
+      const { run, stored, ...card } = v;
+      let sv = stored;
+      if (run) {
+        const { surface: _s, rho, passive: _p, threads: _t, ...rest } = run.res;
+        sv = { res: { ...rest, rhoQ: quantize(rho) }, volume: run.volume, sfTarget: run.sfTarget };
+      }
+      return [{ ...card, state: card.state === 'running' ? 'queued' : card.state, ...(sv ? { stored: sv } : {}) }];
+    });
+    let bytes = await encodeProject({ ...p, study: save() });
+    if (bytes.length > STUDY_SAVE_MB * 1e6) {
+      const front = paretoFront(st.map((v) => ({ mass: v.state === 'done' ? v.massG ?? Infinity : Infinity, sf: v.state === 'done' ? v.sf ?? null : null })));
+      if (front.some((f, i) => !f && st[i].state === 'done') && window.confirm(t('study.bigSave', { mb: fmt(bytes.length / 1e6, 0) }))) {
+        bytes = await encodeProject({ ...p, study: save(front) });
+      }
+    }
+    download(bytes, baseName(model.name) + PROJECT_EXT);
   }
 
   /** key values of the shown result (report and CSV) */
@@ -1139,7 +1201,7 @@ export function App() {
     finalize(bodies.map((b) => ({ ...b, mesh: scaleMesh(b.mesh, f) })), fileName, false);
   }
 
-  function buildInput(tgt?: number, over?: { mesh: TriMesh; supports: Support[]; loads: LoadRegion[]; h: number }): AnalysisInput | null {
+  function buildInput(tgt?: number, over?: { mesh: TriMesh; supports: Support[]; loads: LoadRegion[]; h?: number; material?: Material }): AnalysisInput | null {
     if (!model) return null;
     const mesh = over?.mesh ?? model.mesh;
     const sups = over?.supports ?? supports;
@@ -1147,11 +1209,11 @@ export function App() {
     const used = Math.max(0, ...lds.map((l) => l.case)) + 1;
     return {
       mesh,
-      material,
+      material: over?.material ?? material,
       mode,
       targetVoxels: tgt ?? target,
       // an optimised shape has thin members: it is checked with half the voxel size of its optimisation
-      ...(over ? { voxelSize: over.h } : origin && model !== origin.model && tgt === undefined ? { voxelSize: origin.h } : {}),
+      ...(over?.h ? { voxelSize: over.h } : !over && origin && model !== origin.model && tgt === undefined ? { voxelSize: origin.h } : {}),
       supports: sups.map((x) => ({ type: x.type, triangles: x.triangles, axes: x.type === 'fixed' ? x.axes : undefined, bed: BED_PRESETS[advanced ? x.bed : DEFAULT_BED] })),
       loads: lds.map((l): LoadInput => ({
         triangles: l.triangles, kg: l.kg, dir: dirVector(mesh, l), kind: l.shape === 'face' ? l.kind : 'force',
@@ -1163,7 +1225,7 @@ export function App() {
       caseNames: caseNames.slice(0, Math.max(used, 1)),
       selfWeight,
       limits,
-      print,
+      print: over?.material ? analysisPrint({ material: over.material, printed, fillEnabled, fill }) : print,
       ...(parts.length && !over ? { parts } : {}),
       refine,
       display: RESULT_DETAIL[TIER],
@@ -1237,51 +1299,170 @@ export function App() {
     }
   }
 
-  /** generative design: topology optimisation with the current supports and loads */
-  function optimize(setupOver?: DesignSetup) {
-    const checked = checkedInput(true);
-    if (!checked || !model) return;
-    const ds = setupOver ?? dsetup;
-    const light = ds.mode === 'light';
+  /** analysis input and options of an optimisation with the set-up ds (the resolution is capped) */
+  function topoJob(base: AnalysisInput, ds: DesignSetup) {
     // the optimisation runs 150–300 solves: the resolution is capped (mode B solves twice per iteration)
-    const cap = light ? TOPO_LIGHT_MAX_VOXELS : TOPO_MAX_VOXELS;
-    const input: AnalysisInput = { ...checked, voxelSize: undefined, targetVoxels: Math.min(checked.targetVoxels ?? 25_000, cap), nonlinear: null, buckling: false, refine: false };
+    const cap = ds.mode === 'light' ? TOPO_LIGHT_MAX_VOXELS : TOPO_MAX_VOXELS;
+    const input: AnalysisInput = { ...base, voxelSize: undefined, targetVoxels: Math.min(base.targetVoxels ?? 25_000, cap), nonlinear: null, buckling: false, refine: false };
     // fast mode: fewer design iterations (the projection still sharpens up to the end)
     const topo: TopoOptions = { volume: ds.volume, maxIter: mode === 'fast' ? 150 : 300, setup: ds, mode: ds.mode, sfTarget: ds.sfTarget };
-    checkWorker.current?.terminate();
-    checkWorker.current = null;
-    if (tool === 'keep') setTool('none');
-    bandWorker.current?.terminate();
-    bandWorker.current = null;
+    return { input, topo };
+  }
+
+  /** one optimisation in a worker, shown in the running window; rejects with the message 'cancel' when cancelled */
+  function topoRun(input: AnalysisInput, topo: TopoOptions): Promise<TopologyResult & { threads?: number }> {
     runInput.current = input;
     runTopo.current = topo;
     setRunning({ stage: 'voxelize', fraction: 0 });
-    const w = new Worker(new URL('../worker/analysis.worker.ts', import.meta.url), { type: 'module' });
-    worker.current = w;
+    return new Promise((resolve, reject) => {
+      const w = new Worker(new URL('../worker/analysis.worker.ts', import.meta.url), { type: 'module' });
+      worker.current = w;
+      const end = () => {
+        w.terminate();
+        if (worker.current === w) worker.current = null;
+        topoStop.current = null;
+      };
+      topoStop.current = () => { end(); reject(new Error('cancel')); };
+      w.onmessage = (e: MessageEvent<WorkerOut>) => {
+        const msg = e.data;
+        if (msg.type === 'progress') { setRunning({ stage: msg.stage, fraction: msg.fraction, info: msg.info }); return; }
+        end();
+        if (msg.type === 'topoDone') resolve(msg.result);
+        else if (msg.type === 'error') reject(new Error(msg.code === 'generic' ? t('error.generic', { msg: msg.message }) : t(`error.${msg.code}` as Key)));
+      };
+      w.onerror = (e) => { end(); reject(new Error(t('error.generic', { msg: e.message }))); };
+      w.postMessage({ type: 'topo', input, topo, threads: THREADS } satisfies WorkerIn);
+    });
+  }
+
+  function stopBackground() {
+    checkStop.current?.();
+    if (tool === 'keep') setTool('none');
+    bandWorker.current?.terminate();
+    bandWorker.current = null;
+  }
+
+  /** generative design: topology optimisation with the current supports and loads */
+  async function optimize(setupOver?: DesignSetup) {
+    const checked = checkedInput(true);
+    if (!checked || !model) return;
+    const ds = setupOver ?? dsetup;
+    const { input, topo } = topoJob(checked, ds);
+    stopBackground();
     const snap = { model, supportsKey: JSON.stringify(supports), loadsKey: JSON.stringify(loads), volume: ds.volume, mode: ds.mode, sfTarget: ds.sfTarget };
     const bc = { mesh: model.mesh, supports, loads };
-    w.onmessage = (e: MessageEvent<WorkerOut>) => {
-      const msg = e.data;
-      if (msg.type === 'progress') { setRunning({ stage: msg.stage, fraction: msg.fraction, info: msg.info }); return; }
-      w.terminate();
-      worker.current = null;
-      runTopo.current = null;
+    try {
+      const res = await topoRun(input, topo);
       setRunning(null);
-      if (msg.type === 'topoDone') {
-        setDesign({ res: msg.result, ...snap, check: { state: 'running' } });
-        checkDesign(msg.result, bc);
-        setShowPart(true);
-        setScreen('design');
-      } else if (msg.type === 'error') setRunError(msg.code === 'generic' ? t('error.generic', { msg: msg.message }) : t(`error.${msg.code}` as Key));
-    };
-    w.onerror = (e) => {
-      w.terminate();
-      worker.current = null;
       runTopo.current = null;
+      setDesign({ res, ...snap, check: { state: 'running' } });
+      checkDesign(res, bc);
+      setShowPart(true);
+      setFromStudy(false);
+      setScreen('design');
+    } catch (e) {
       setRunning(null);
-      setRunError(t('error.generic', { msg: e.message }));
+      runTopo.current = null;
+      if ((e as Error).message !== 'cancel') setRunError((e as Error).message);
+    }
+  }
+
+  /** variant study: the queued variants one after the other, each optimised and checked; finished ones stay */
+  async function runStudy(resume = false) {
+    const checked = checkedInput(true);
+    if (!checked || !model) return;
+    stopBackground();
+    const mats = studyParams.materials.length ? studyParams.materials : [material.id];
+    let st = resume && study && study.model === model ? study : {
+      model,
+      variants: studyVariants({ ...studyParams, mode: dsetup.mode, materials: mats }).map((p): StudyVariant => {
+        const m = materials.find((x) => x.id === p.material) ?? material;
+        return { params: p, materialName: matName(m), state: 'queued' };
+      }),
     };
-    w.postMessage({ type: 'topo', input, topo, threads: THREADS } satisfies WorkerIn);
+    const put = (i: number, patch: Partial<StudyVariant>) => {
+      st = { ...st, variants: st.variants.map((v, j) => (j === i ? { ...v, ...patch } : v)) };
+      setStudy(st);
+    };
+    setStudy(st);
+    studyAbort.current = false;
+    const bc = { mesh: model.mesh, supports, loads };
+    const keys = { model, supportsKey: JSON.stringify(supports), loadsKey: JSON.stringify(loads) };
+    const todo = st.variants.map((v, i) => (v.state === 'queued' || v.state === 'running' ? i : -1)).filter((i) => i >= 0);
+    for (let k = 0; k < todo.length && !studyAbort.current; k++) {
+      const i = todo[k], p = st.variants[i].params;
+      const mat = materials.find((m) => m.id === p.material) ?? material;
+      const ds: DesignSetup = { ...dsetup, mode: p.mode, rMin: p.rMin ?? dsetup.rMin, ...(p.mode === 'stiff' ? { volume: p.value } : { sfTarget: p.value }) };
+      const base = buildInput(undefined, { ...bc, material: mat });
+      if (!base) break;
+      const { input, topo } = topoJob(base, ds);
+      put(i, { state: 'running' });
+      setStudyNote(t('study.note', { i: k + 1, n: todo.length }));
+      let res: TopologyResult;
+      try {
+        res = await topoRun(input, topo);
+      } catch (e) {
+        if ((e as Error).message === 'cancel') { put(i, { state: 'queued' }); break; }
+        put(i, { state: 'failed' });
+        continue;
+      }
+      setStudyNote(t('study.noteCheck', { i: k + 1, n: todo.length }));
+      const sf = await checkRun(res, bc, mat);
+      const run: DesignRun = { res, ...keys, volume: ds.volume, mode: ds.mode, sfTarget: ds.sfTarget, check: sf == null ? { state: 'error' } : { state: 'done', sf } };
+      put(i, {
+        state: 'done', run, thumb: renderThumbnail(res.surface), massG: (res.domainMassG ?? res.massG) * res.volumeSolid,
+        stiff: res.compliance > 0 ? res.compliance0 / res.compliance : 0, sf: sf ?? null, iterations: res.iterations, seconds: res.seconds,
+      });
+    }
+    setRunning(null);
+    runTopo.current = null;
+    setStudyNote(null);
+    if (st.variants.some((v) => v.state === 'done')) {
+      setStudySel(st.variants.findIndex((v) => v.state === 'done'));
+      setShowPart(true);
+      setScreen('study');
+    }
+  }
+
+  /** a study variant read from a project: its shape rebuilt from the stored densities */
+  async function rebuildVariant(v: StudyVariant): Promise<DesignRun | null> {
+    const sv = v.stored;
+    if (!sv || !model) return null;
+    const rho = dequantize(sv.res.rhoQ);
+    const { grid, elCell, tags } = sv.res;
+    let surface = designSurface(grid, elCell, rho, tags);
+    let geometry: TopologyResult['geometry'] = 'failed';
+    try {
+      const M = await loadManifold();
+      const keepMask = Float32Array.from(tags, (x) => (x === TAG_KEEP ? 1 : 0));
+      const keep = keepMask.some((x) => x > 0) ? voxelSurface(grid, elCell, keepMask, 0.5, 0) : null;
+      const ex = exactDesign(M, surface, model.mesh, keep, { shapes: dsetup.avoid.shapes, bodies: dsetup.avoid.bodies.map((b) => b.mesh) }, grid.h);
+      surface = ex.surface;
+      geometry = ex.status;
+    } catch { /* the iso surface stays */ }
+    const { rhoQ: _q, ...rest } = sv.res;
+    const res: TopologyResult = { ...rest, rho, passive: Uint8Array.from(tags, (x) => (x === TAG_KEEP ? 1 : 0)), surface, geometry };
+    return {
+      res, model, supportsKey: JSON.stringify(supports), loadsKey: JSON.stringify(loads), volume: sv.volume, mode: v.params.mode,
+      sfTarget: sv.sfTarget, check: v.sf == null ? { state: 'error' } : { state: 'done', sf: v.sf },
+    };
+  }
+
+  /** open a study variant like a single optimisation (export, check) */
+  async function openVariant(i: number) {
+    const v = study?.variants[i];
+    if (!study || !v || v.state !== 'done') return;
+    let run = v.run;
+    if (!run) {
+      run = (await rebuildVariant(v)) ?? undefined;
+      if (!run) return;
+      const r = run;
+      setStudy((s) => (s ? { ...s, variants: s.variants.map((x, j) => (j === i ? { ...x, run: r } : x)) } : s));
+    }
+    setDesign(run);
+    setFromStudy(true);
+    setShowPart(true);
+    setScreen('design');
   }
 
   /** the optimised shape as a mesh, with the supports and loads carried over from the part */
@@ -1312,28 +1493,37 @@ export function App() {
 
   /**
    * Automatic strength check of an optimised shape: the same analysis as "compute the shape" (half the voxel size of
-   * the optimisation), in the background while the design is shown. Its safety factor is the real one; the
-   * optimisation itself only sees centre stresses on the coarser grid.
+   * the optimisation), in the background. Its safety factor is the real one; the optimisation itself only sees
+   * centre stresses on the coarser grid. Resolves null when the check is not possible, undefined when stopped.
    */
+  function checkRun(res: TopologyResult, bc: { mesh: TriMesh; supports: Support[]; loads: LoadRegion[] }, mat?: Material): Promise<number | null | undefined> {
+    return new Promise((resolve) => {
+      let tr: ReturnType<typeof transferDesign>;
+      try {
+        tr = transferDesign(res, bc.mesh, bc.supports, bc.loads);
+      } catch {
+        resolve(null);
+        return;
+      }
+      if (tr.lost > 0 || !tr.sups.length || !tr.lds.length) { resolve(null); return; }
+      const input = buildInput(undefined, { mesh: tr.mesh, supports: tr.sups, loads: tr.lds, h: res.voxelSize / 2, material: mat });
+      if (!input) { resolve(null); return; }
+      let w: Worker | null = null;
+      const done = (v: number | null | undefined) => {
+        if (checkWorker.current === w) checkWorker.current = null;
+        checkStop.current = null;
+        resolve(v);
+      };
+      w = startWorker({ ...input, buckling: false, nonlinear: null, refine: false }, () => {}, (r) => done(r.safetyFactor), () => done(null));
+      checkWorker.current = w;
+      checkStop.current = () => { w?.terminate(); done(undefined); };
+    });
+  }
+
   function checkDesign(res: TopologyResult, bc: { mesh: TriMesh; supports: Support[]; loads: LoadRegion[] }) {
-    const done = (check: DesignRun['check']) => setDesign((d) => (d && d.res === res ? { ...d, check } : d));
-    let tr: ReturnType<typeof transferDesign>;
-    try {
-      tr = transferDesign(res, bc.mesh, bc.supports, bc.loads);
-    } catch {
-      done({ state: 'error' });
-      return;
-    }
-    if (tr.lost > 0 || !tr.sups.length || !tr.lds.length) { done({ state: 'error' }); return; }
-    const input = buildInput(undefined, { mesh: tr.mesh, supports: tr.sups, loads: tr.lds, h: res.voxelSize / 2 });
-    if (!input) return;
-    const checkInput: AnalysisInput = { ...input, buckling: false, nonlinear: null, refine: false };
-    checkWorker.current = startWorker(checkInput, () => {}, (r) => {
-      checkWorker.current = null;
-      done({ state: 'done', sf: r.safetyFactor });
-    }, () => {
-      checkWorker.current = null;
-      done({ state: 'error' });
+    void checkRun(res, bc).then((sf) => {
+      if (sf === undefined) return;
+      setDesign((d) => (d && d.res === res ? { ...d, check: sf === null ? { state: 'error' } : { state: 'done', sf } } : d));
     });
   }
 
@@ -1341,8 +1531,7 @@ export function App() {
   function verifyDesign() {
     if (!design || !model || design.model !== model) return;
     const { mesh, sups, lds, lost } = transferDesign(design.res, model.mesh, supports, loads);
-    checkWorker.current?.terminate();
-    checkWorker.current = null;
+    checkStop.current?.();
     const name = `${baseName(model.name)}-${t('design.fileSuffix')}`;
     setOrigin({ bodies, model, supports, loads, fileName, h: design.res.voxelSize / 2, lost });
     const m = makeModel(name, mesh);
@@ -1463,6 +1652,10 @@ export function App() {
   useEffect(() => { if (!running) setAskCancel(false); }, [running]);
   function cancel() {
     setAskCancel(false);
+    studyAbort.current = true;
+    topoStop.current?.();
+    // a study waits for the check of its variant; a single design's check runs on in the background
+    if (studyNote) checkStop.current?.();
     worker.current?.terminate();
     worker.current = null;
     runTopo.current = null;
@@ -2064,10 +2257,26 @@ export function App() {
               el.onchange = () => void importDesignBody(el.files?.[0]);
               el.click();
             }} disabled={!model || !!running} />
+          <label class="check study-toggle">
+            <input type="checkbox" checked={studyOn} data-study-toggle disabled={!model || !!running} onChange={(e) => setStudyOn((e.target as HTMLInputElement).checked)} />
+            {t('study.toggle')} <Info text={t('study.toggleHelp')} />
+          </label>
+          {studyOn && (
+            <StudySetup params={{ ...studyParams, materials: studyParams.materials.length ? studyParams.materials : [material.id] }}
+              onChange={setStudyParams} materials={materials.map((m) => ({ id: m.id, name: matName(m) }))} disabled={!model || !!running} />
+          )}
           <div class="row">
-            <button class="secondary" disabled={!model || !!running} onClick={() => optimize()}>{t('design.run')}</button>
+            {studyOn ? (
+              <button class="secondary" data-study-run disabled={!model || !!running || studyCount({ ...studyParams, materials: studyParams.materials.length ? studyParams.materials : [material.id] }) < 1}
+                onClick={() => void runStudy()}>{t('study.run')}</button>
+            ) : (
+              <button class="secondary" disabled={!model || !!running} onClick={() => optimize()}>{t('design.run')}</button>
+            )}
             {design && design.model === model && !running && (
               <button class="link" onClick={() => setScreen('design')}>{t('design.open')}</button>
+            )}
+            {study && study.model === model && !running && (
+              <button class="link" data-study-open onClick={() => { setStudySel((i) => (i >= 0 ? i : study.variants.findIndex((v) => v.state === 'done' && !!v.run))); setScreen('study'); }}>{t('study.open')}</button>
             )}
           </div>
           <small class="muted">{t('design.note')}</small>
@@ -2135,8 +2344,11 @@ export function App() {
           ) : screen === 'design' && design ? (
             <DesignPanel design={design.res} target={design.volume} mode={design.mode} sfTarget={design.sfTarget} check={design.check}
               showPart={showPart} onShowPart={setShowPart}
-              onStl={saveDesignStl} on3mf={() => void saveDesign3mf()} onBack={() => setScreen('edit')} onVerify={design.model === model ? verifyDesign : null}
+              onStl={saveDesignStl} on3mf={() => void saveDesign3mf()} onBack={() => setScreen(fromStudy && study ? 'study' : 'edit')} onVerify={design.model === model ? verifyDesign : null}
               onRetarget={design.model === model && !running ? retargetDesign : null} />
+          ) : screen === 'study' && study ? (
+            <StudyPanel cards={study.variants} selected={studySel} onSelect={setStudySel} onOpen={(i) => void openVariant(i)}
+              onBack={() => setScreen('edit')} onResume={study.model === model && !running ? () => void runStudy(true) : null} />
           ) : editPanel}
         </aside>
 
@@ -2147,7 +2359,7 @@ export function App() {
           {!model && !assigning && <div class="empty">{t('import.drop')}</div>}
           {assigning && <div class="probe-hint">{t('bodies.clickHint')}</div>}
           {model && grid > 0 && !assigning && <div class="grid-label">{t('view.grid', { mm: fmt(grid, grid < 1 ? 1 : 0) })}</div>}
-          {!showResult && screen !== 'design' && model && !assigning && tool !== 'none' && guide <= 0 && (
+          {!showResult && screen !== 'design' && screen !== 'study' && model && !assigning && tool !== 'none' && guide <= 0 && (
             <div class="probe-hint">{areaSelect ? t(selMode === 'brush' ? 'sel.tipBrush' : 'sel.tipLasso') : t(`hint.${tool}` as Key)}</div>
           )}
           {showResult && result && ev && (
@@ -2159,7 +2371,7 @@ export function App() {
           {showResult && advanced && view.probeMode && <div class="probe-hint">{t('probe.hint')}</div>}
           {guide !== 0 && model && !assigning && (
             <Guide key={Math.abs(guide)} open={guide > 0} setOpen={(o) => setGuide((g) => (o ? Math.abs(g) : -Math.abs(g)))}
-              screen={screen} running={!!running} runError={runError}
+              screen={screen === 'study' ? 'design' : screen} running={!!running} runError={runError}
               tool={tool} setTool={setTool}
               supports={supports} undoSupport={() => setSupports(supports.slice(0, -1))} clearSupports={() => setSupports([])}
               loads={loads.map((l, i) => ({ id: l.id, kg: l.kg, dir: l.dir, color: LOAD_COLORS[i % LOAD_COLORS.length] }))}
@@ -2191,7 +2403,7 @@ export function App() {
           onClose={() => setShowTable(false)}
         />
       )}
-      {running && <RunningModal run={running} input={runInput.current} topo={runTopo.current} unit={unitK} onCancel={() => setAskCancel(true)} />}
+      {running && <RunningModal key={studyNote ?? ''} note={studyNote} run={running} input={runInput.current} topo={runTopo.current} unit={unitK} onCancel={() => setAskCancel(true)} />}
       {running && askCancel && (
         <Confirm title={t('cancel.title')} yes={t('cancel.yes')} no={t('cancel.no')} danger onYes={cancel} onNo={() => setAskCancel(false)}>
           <p>{t('cancel.text')}</p>

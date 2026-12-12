@@ -3,7 +3,8 @@ import { runAnalysis } from '../src/core/analysis';
 import { DEFAULT_LIMITS } from '../src/core/evaluate';
 import { DEFAULT_MATERIALS } from '../src/core/materials';
 import { evaluateScenario } from '../src/core/whatif';
-import { decodeProject, encodeProject, packBinary, ProjectError, unpackBinary, type ProjectData } from '../src/app/project';
+import { decodeProject, encodeProject, migrateStudy, packBinary, ProjectError, unpackBinary, type ProjectData, type ProjectVariant } from '../src/app/project';
+import { quantize } from '../src/core/gd/study';
 import { beam, facesWithNormal } from './helpers';
 
 describe('project file', () => {
@@ -41,5 +42,36 @@ describe('project file', () => {
 
   it('rejects foreign files', async () => {
     await expect(decodeProject(new Uint8Array([1, 2, 3, 4]))).rejects.toBeInstanceOf(ProjectError);
+  });
+  it('keeps a variant study (version 3) and opens older files without one', async () => {
+    const m = beam(20, 10, 10);
+    const base: ProjectData = { name: 'b', mesh: m, bodies: 1, material: DEFAULT_MATERIALS[0], limits: DEFAULT_LIMITS, mode: 'fast', selfWeight: false, supports: [], loads: [], result: null };
+    // a project without study (as written by version 2) has none after reading
+    expect((await decodeProject(await encodeProject(base))).study).toBeUndefined();
+    const n = 8;
+    const rho = Float32Array.from({ length: n }, (_, i) => i / (n - 1));
+    const v: ProjectVariant = {
+      params: { mode: 'stiff', value: 0.25, rMin: null, material: 'pla' }, materialName: 'PLA', state: 'done', massG: 3.2, stiff: 0.8, sf: 2.4,
+      stored: {
+        volume: 0.25, sfTarget: 2,
+        res: {
+          grid: { nx: 2, ny: 2, nz: 2, h: 1, origin: [0, 0, 0] }, elCell: Int32Array.from({ length: n }, (_, i) => i), tags: new Uint8Array(n).fill(1),
+          rhoQ: quantize(rho), target: 0.25, volume: 0.25, volumeSolid: 0.25, compliance0: 1, compliance: 1.25, history: [], mode: 'stiff', iterations: 10,
+          converged: true, method: { optimizer: 'mma', filter: 'gauss', rMin: 1, projection: true, betaEnd: 16, eta: 0.5 }, voxels: n, voxelSize: 1,
+          solidVolume: 8, massG: 10, seconds: 1, hints: [], domainVolume: 8, domainMassG: 10,
+        },
+      },
+    };
+    const bad = { ...v, params: { ...v.params, mode: 'x' } } as unknown as ProjectVariant;
+    const broken: ProjectVariant = { ...v, stored: { ...v.stored!, res: { ...v.stored!.res, rhoQ: new Uint8Array(3) } } };
+    const q = await decodeProject(await encodeProject({ ...base, study: [v, bad, broken, { ...v, state: 'queued', stored: undefined }] }));
+    expect(q.study).toHaveLength(3);
+    expect(q.study![0].stored!.res.rhoQ).toEqual(v.stored!.res.rhoQ);
+    expect(q.study![0].sf).toBe(2.4);
+    // densities that do not fit the grid: the variant stays listed but can no longer be opened
+    expect(q.study![1].state).toBe('failed');
+    expect(q.study![1].stored).toBeUndefined();
+    expect(q.study![2].state).toBe('queued');
+    expect(migrateStudy('nope')).toBeUndefined();
   });
 });
