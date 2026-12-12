@@ -261,8 +261,29 @@ export class Viewer {
     const w = this.container.clientWidth || 1, h = this.container.clientHeight || 1;
     this.renderer.setSize(w, h);
     this.camera.aspect = w / h;
-    this.camera.updateProjectionMatrix();
+    this.applyInset();
     this.dirty = true;
+  }
+
+  private insetRight = 0;
+
+  /** Keep the right `px` of the canvas free for a docked panel: the image is centred in the rest. */
+  setInsetRight(px: number): void {
+    if (px === this.insetRight) return;
+    const opening = px > this.insetRight;
+    this.insetRight = px;
+    this.applyInset();
+    // less room: zoom out so the whole model stays visible (same viewing direction)
+    if (opening && this.object) this.fit(this.camera.position.clone().sub(this.controls.target));
+    this.dirty = true;
+  }
+
+  private applyInset() {
+    const w = this.container.clientWidth || 1, h = this.container.clientHeight || 1;
+    // a shifted view window moves the picture; picking and labels use the same projection
+    if (this.insetRight > 0 && this.insetRight < w * 0.7) this.camera.setViewOffset(w, h, this.insetRight / 2, 0, w, h);
+    else this.camera.clearViewOffset();
+    this.camera.updateProjectionMatrix();
   }
 
   /** Switch between normal clicking and brush / lasso selection. */
@@ -743,7 +764,11 @@ export class Viewer {
     if (!this.object) return;
     const bs = this.object.geometry.boundingSphere!;
     this.size = bs.radius * 2;
-    const d = bs.radius / Math.sin((this.camera.fov * Math.PI) / 360) * 1.1;
+    // the model has to fit the free part of the canvas in both directions
+    const w = this.container.clientWidth || 1, h = this.container.clientHeight || 1;
+    const free = Math.max(0.2, (w - (this.insetRight < w * 0.7 ? this.insetRight : 0)) / h);
+    const half = (this.camera.fov * Math.PI) / 360;
+    const d = bs.radius / Math.sin(Math.min(half, Math.atan(Math.tan(half) * free))) * 1.1;
     const dir = (viewDir ?? new THREE.Vector3(0.6, -1, 0.7)).clone().normalize();
     this.camera.position.copy(bs.center).addScaledVector(dir, d);
     this.camera.near = d / 100;

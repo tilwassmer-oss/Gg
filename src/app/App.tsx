@@ -838,7 +838,8 @@ export function App() {
     setModel(m);
     viewer.current?.setMesh(m.mesh);
     viewer.current?.setEnvironment(env.length ? mergeMeshes(env.map((b) => b.mesh)) : null);
-    setTool('fixed');
+    // with the guide open, clicks into the model do nothing until it asks for one (closing it hands back "fixed")
+    setTool(offerGuide ? 'none' : 'fixed');
     if (offerGuide) setGuide((g) => Math.abs(g) + 1);
   }
 
@@ -1274,6 +1275,12 @@ export function App() {
   const updLoad = (id: number, p: Partial<LoadRegion>) => setLoads(loads.map((l) => (l.id === id ? { ...l, ...p } : l)));
   const supportName = (_x: Support, i: number) => t('support.n', { n: i + 1 });
   const forceFactor = unitK === 'N' ? G_N_PER_KG : 1;
+  // the result in plain words for the step-by-step guide
+  const guideVerdict = useMemo(() => {
+    if (guide <= 0 || !result || !ev) return null;
+    const d = describeResult(result, ev, { ...view, field }, advanced, unitK);
+    return { vkey: d.vkey, title: d.title, text: d.text, governing: ev.governing };
+  }, [guide, result, ev, view, field, advanced, unitK]);
   const toolBtn = (tl: Tool, label: string, cls = '', icon?: IconName) => (
     <button class={`tool-btn ${tool === tl ? `active ${cls}` : ''}`} aria-pressed={tool === tl} onClick={() => setTool(tool === tl ? 'none' : tl)}>
       {icon && <Icon name={icon} size={17} />}{label}
@@ -1886,7 +1893,7 @@ export function App() {
           {!model && !assigning && <div class="empty">{t('import.drop')}</div>}
           {assigning && <div class="probe-hint">{t('bodies.clickHint')}</div>}
           {model && grid > 0 && !assigning && <div class="grid-label">{t('view.grid', { mm: fmt(grid, grid < 1 ? 1 : 0) })}</div>}
-          {!showResult && screen !== 'design' && model && !assigning && tool !== 'none' && (
+          {!showResult && screen !== 'design' && model && !assigning && tool !== 'none' && guide <= 0 && (
             <div class="probe-hint">{areaSelect ? t(selMode === 'brush' ? 'sel.tipBrush' : 'sel.tipLasso') : t(`hint.${tool}` as Key)}</div>
           )}
           {showResult && result && ev && (
@@ -1896,18 +1903,23 @@ export function App() {
               deformFactor={deformScale(size, refDisp, view.deformed && !view.section, advanced && view.trueScale)} maxDisp={(evView ?? ev).maxDisplacement} />
           )}
           {showResult && advanced && view.probeMode && <div class="probe-hint">{t('probe.hint')}</div>}
-          {guide > 0 && model && screen === 'edit' && !running && !assigning && (
-            <Guide key={guide}
-              tool={tool} setTool={setTool} supports={supports.length}
-              loads={loads.map((l, i) => ({ id: l.id, kg: l.kg, dir: l.dir, shape: l.shape, color: LOAD_COLORS[i % LOAD_COLORS.length] }))}
-              updLoad={updLoad} unit={unitK === 'N' ? 'N' : t('bc.kg')} forceFactor={forceFactor}
+          {guide !== 0 && model && !assigning && (
+            <Guide key={Math.abs(guide)} open={guide > 0} setOpen={(o) => setGuide((g) => (o ? Math.abs(g) : -Math.abs(g)))}
+              screen={screen} running={!!running}
+              tool={tool} setTool={setTool}
+              supports={supports} undoSupport={() => setSupports(supports.slice(0, -1))} clearSupports={() => setSupports([])}
+              loads={loads.map((l, i) => ({ id: l.id, kg: l.kg, dir: l.dir, color: LOAD_COLORS[i % LOAD_COLORS.length] }))}
+              updLoad={updLoad} removeLoad={(id) => setLoads(loads.filter((l) => l.id !== id))} clearLoads={() => setLoads([])}
+              unit={unitK === 'N' ? 'N' : t('bc.kg')} forceFactor={forceFactor}
               sizeHint={info?.hint ? { hint: info.hint, size: info.size } : null} onRescale={rescale}
               quickMaterials={GUIDE_MATERIALS.map((id) => materials.find((m) => m.id === id)).filter((m): m is Material => !!m)
                 .map((m) => ({ id: m.id, label: matName(m), sub: t(materialGroups([m])[0].label) }))}
-              matId={matId} onMaterial={setMatId} onMoreMaterials={() => setShowTable(true)}
+              matId={matId} matLabel={matName(material)} onMaterial={setMatId} onMoreMaterials={() => setShowTable(true)}
               isPrintable={(id) => printable(materials.find((m) => m.id === id) ?? material)}
               printed={printed} setPrinted={setPrinted} setPrintVec={setPrintVec}
-              advanced={advanced} mode={mode} setMode={setMode} onRun={run} onClose={() => setGuide((g) => -Math.abs(g))} />
+              mode={mode} setMode={setMode} onRun={run}
+              verdict={guideVerdict} onEdit={() => setScreen('edit')} onOptimize={advanced ? optimize : null}
+              viewFrom={(d) => viewer.current?.viewFrom(d)} onInset={(px) => viewer.current?.setInsetRight(px)} />
           )}
         </div>
       </main>

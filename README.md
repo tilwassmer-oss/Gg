@@ -5,12 +5,27 @@ und wo es zuerst versagt. Läuft komplett im Browser – keine Installation, kei
 
 **Bedienung** in fünf Schritten:
 
-Nach jedem Import bietet BreakPoint einen **Schritt-für-Schritt-Assistenten** an: In der Mitte des 3D-Fensters
-steht immer genau eine Frage (Einheit stimmt? Material? 3D-gedruckt, wie liegt es auf dem Bett? Wie wird es
-gehalten? Wo greift die Last an, wie groß, in welche Richtung? Schnell oder genau?), beantwortet mit großen
-Knöpfen. Aufforderungen zum Klicken ins Modell rutschen nach oben, damit das Modell frei bleibt; eine Last ist ein
-Klick, dann geht es weiter. *Zurück* und *Selbst weitermachen* gibt es in jedem Schritt; alles Eingestellte steht
-danach normal im linken Panel. Code: `src/app/Guide.tsx`.
+Nach jedem Import bietet BreakPoint einen **Schritt-für-Schritt-Assistenten** für Leute ohne jedes Vorwissen an
+(Code: `src/app/Guide.tsx`). Gestaltet nach gängigen Wizard-Regeln (NN/g) und der Frage, was ein völlig
+unerfahrener Nutzer braucht:
+
+- **Modell bleibt sichtbar:** Die Karte ist rechts angedockt, die 3D-Ansicht zentriert das Teil daneben
+  (`Viewer.setInsetRight`); kein abgedunkelter Hintergrund. Auf dem Handy sitzt sie unten.
+- **Fünf nummerierte Schritte** (Material · Befestigung · Belastung · Überprüfen · Ergebnis); erledigte Schritte
+  bleiben anklickbar, „Weiter“-Knöpfe sagen, wohin es geht. Was schon gesetzt ist, wird beim Zurückspringen
+  angeboten („so lassen / noch eine dazu / neu setzen“).
+- **„Weiß ich nicht“** bei jeder Frage, mit sicherer Annahme (PLA, gedruckt wie in der Datei, angeschraubt, ganze
+  Fläche).
+- **Jeder Klick ins Modell wird bestätigt** („Ist die blau markierte Fläche richtig?“) und lässt sich sofort
+  rückgängig machen; Hilfe zum Finden der Fläche (Drehen/Zoomen erklärt, feste Ansichten) steht direkt dabei.
+  Während einer Frage tun Klicks ins Modell nichts.
+- **Last mit Alltagsvergleichen** (Handy, 1 l Wasser, Laptop, Getränkekiste, Erwachsener) und dem Hinweis, bei
+  ruckartiger Belastung das Doppelte anzugeben; die Richtung erklärt, der Pfeil im Modell zeigt sie.
+- **Übersicht vor dem Rechnen:** alle Annahmen in Worten mit „ändern“, fehlende Angaben werden blockiert.
+- **Ergebnis vorgelesen:** Urteil in einem Satz, was Rot bedeutet, konkrete nächste Schritte (festeres Material,
+  anders herum drucken wenn die Schichten versagen, Last prüfen, stabilere Form vorschlagen lassen in Advanced,
+  bei grün: Material vergleichen / mehr Gewicht), dazu ein Satz, wie weit man der Abschätzung trauen kann.
+- **Pausieren und fortsetzen** jederzeit; alles Eingestellte steht normal im linken Panel.
 
 1. **Modell** laden (STL/STEP/OBJ/3MF, mm). Enthält die Datei mehrere Körper, wird jeder als
    *Testobjekt*, *Umgebung* oder *Entfernen* zugeordnet (Knöpfe oder Klick im 3D-Fenster). Mehrere
