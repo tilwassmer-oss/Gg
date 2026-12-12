@@ -56,8 +56,8 @@ describe('support forces and stiffness', () => {
     console.log(`stiffness ${k.toFixed(2)} N/mm, ref ${kRef.toFixed(2)}`);
     expect(relErr(k, kRef)).toBeLessThan(0.15);
     // same material → scaling with E
-    const ev2 = evaluateScenario(r.data, { material: DEFAULT_MATERIALS[2], limits: DEFAULT_LIMITS });
-    expect(ev2.stiffness!.kind === 'force' && ev2.stiffness!.NPerMm).toBeCloseTo((k * DEFAULT_MATERIALS[2].E) / E, 6);
+    const ev2 = evaluateScenario(r.data, { material: DEFAULT_MATERIALS.find((x) => x.id === 'abs')!, limits: DEFAULT_LIMITS });
+    expect(ev2.stiffness!.kind === 'force' && ev2.stiffness!.NPerMm).toBeCloseTo((k * DEFAULT_MATERIALS.find((x) => x.id === 'abs')!.E) / E, 6);
   });
 
   it('two pins each carry half of a central load', () => {

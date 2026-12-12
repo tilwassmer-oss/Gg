@@ -350,6 +350,8 @@
   "compare.allCategories": "Alle Kategorien zeigen",
   "mat.pla": "PLA",
   "mat.pla.desc": "Leicht zu drucken und steif. Wird ab etwa 55 °C weich.",
+  "mat.pla-tough": "PLA zäh (Bambu Basic)",
+  "mat.pla-tough.desc": "PLA mit der Bruchdehnung aus dem Bambu-Datenblatt (12,2 %). Quer zu den Schichten eher zu optimistisch.",
   "mat.petg": "PETG",
   "mat.petg.desc": "Zäh und etwas biegsam, bricht nicht so schnell. Gut für draußen.",
   "mat.abs": "ABS",

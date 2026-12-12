@@ -53,7 +53,12 @@ export const DEFAULT_LAYER_FACTOR = 0.6;
  * anisotropic) – a linear isotropic calculation would be misleading.
  */
 export const DEFAULT_MATERIALS: readonly Material[] = [
-  { id: 'pla', name: 'PLA', category: 'plastic', process: 'fdm', E: 3500, nu: 0.35, density: 1.24, strength: 50, reduction: 0.5, layer: 0.6, elongation: 6 },
+  // PLA: σc/σt ≈ 1.4–1.6 for PLA (compressive yield clearly above the tensile strength), 1.45 a mid value; elongation
+  // at break 7.5 % = Bambu Lab PLA Basic TDS V3.0 across the layers (Z), the weaker direction (flat: 12.2 %)
+  { id: 'pla', name: 'PLA', category: 'plastic', process: 'fdm', E: 3500, nu: 0.35, density: 1.24, strength: 50, reduction: 0.5, layer: 0.6, elongation: 7.5, compression: 1.45 },
+  // tough PLA: elongation at break of annealed bars printed flat (Bambu Lab PLA Basic TDS V3.0, X-Y: 12.2 %); best fit of
+  // the ES101 bracket test with the PLA stiffness and strength above. Optimistic across the layers.
+  { id: 'pla-tough', name: 'PLA zäh (Bambu Basic)', category: 'plastic', process: 'fdm', E: 3500, nu: 0.35, density: 1.24, strength: 50, reduction: 0.5, layer: 0.6, elongation: 12.2, compression: 1.45 },
   { id: 'petg', name: 'PETG', category: 'plastic', process: 'fdm', E: 2000, nu: 0.38, density: 1.27, strength: 45, reduction: 0.5, layer: 0.7, elongation: 8 },
   { id: 'abs', name: 'ABS', category: 'plastic', process: 'fdm', E: 2100, nu: 0.35, density: 1.04, strength: 38, reduction: 0.5, layer: 0.5, elongation: 5 },
   { id: 'asa', name: 'ASA', category: 'plastic', process: 'fdm', E: 2000, nu: 0.35, density: 1.07, strength: 40, reduction: 0.5, layer: 0.5, elongation: 5 },

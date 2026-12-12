@@ -4,7 +4,7 @@ import { DEFAULT_MATERIALS } from '../src/core/materials';
 import { boxMesh, fromSoup, type TriMesh } from '../src/core/mesh';
 import { beam, facesWithNormal } from './helpers';
 
-const mat = DEFAULT_MATERIALS[1];
+const mat = DEFAULT_MATERIALS.find((x) => x.id === 'petg')!;
 
 function merge(a: TriMesh, b: TriMesh): TriMesh {
   const soup: number[] = [];

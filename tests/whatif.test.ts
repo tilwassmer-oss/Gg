@@ -5,7 +5,9 @@ import { DEFAULT_MATERIALS } from '../src/core/materials';
 import { compareMaterials, evaluateScenario } from '../src/core/whatif';
 import { beam, facesWithNormal, relErr } from './helpers';
 
-const [PLA, , ABS] = DEFAULT_MATERIALS;
+const byId = (id: string) => DEFAULT_MATERIALS.find((x) => x.id === id)!;
+const PLA = byId('pla');
+const ABS = byId('abs');
 const m = beam(100, 10, 10);
 const base = {
   mesh: m, mode: 'fast' as const, selfWeight: true,

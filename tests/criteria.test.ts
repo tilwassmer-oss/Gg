@@ -28,10 +28,11 @@ describe('pressure-dependent yield (Raghava paraboloid)', () => {
   });
   it('compression ratio: metals 1, plastics the default, own value wins', () => {
     expect(compressionRatio(S235)).toBe(1);
-    expect(compressionRatio(PLA)).toBe(PLASTIC_COMPRESSION);
+    expect(compressionRatio(PLA)).toBe(1.45);
+    expect(compressionRatio({ ...PLA, id: 'own', compression: undefined })).toBe(PLASTIC_COMPRESSION);
     expect(compressionRatio({ ...PLA, compression: 1.8 })).toBe(1.8);
     expect(compressionRatio({ ...PLA, compression: 0.5 })).toBe(1);
-    expect(flowCurve(PLA).ratio).toBe(PLASTIC_COMPRESSION);
+    expect(flowCurve(PLA).ratio).toBe(1.45);
   });
 });
 
@@ -64,7 +65,7 @@ describe('linear evaluation with pressure-dependent yield', () => {
     const t = run([1, 0, 0], PLA), c = run([-1, 0, 0], PLA);
     const ht = evaluateScenario(t.data, { kg: 10, material: PLA, limits: DEFAULT_LIMITS }).linearHoldsFactor!;
     const hc = evaluateScenario(c.data, { kg: 10, material: PLA, limits: DEFAULT_LIMITS }).linearHoldsFactor!;
-    expect(relErr(hc / ht, PLASTIC_COMPRESSION)).toBeLessThan(0.03);
+    expect(relErr(hc / ht, compressionRatio(PLA))).toBeLessThan(0.03);
   });
   it('a metal bar is symmetric', () => {
     const t = run([1, 0, 0], S235), c = run([-1, 0, 0], S235);
@@ -88,7 +89,7 @@ describe('non-linear failure under compression', () => {
     expect(['fracture', 'collapse']).toContain(t.failure);
     expect(relErr(t.failFactor! * N, PLA.strength * 36)).toBeLessThan(0.04);
     expect(c.failure).not.toBe('fracture');
-    expect(relErr(c.failFactor! * N, PLASTIC_COMPRESSION * PLA.strength * 36)).toBeLessThan(0.04);
+    expect(relErr(c.failFactor! * N, compressionRatio(PLA) * PLA.strength * 36)).toBeLessThan(0.04);
   }, 300000);
 
   it('a ductile block in compression does not fracture', () => {
