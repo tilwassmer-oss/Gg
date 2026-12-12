@@ -105,7 +105,7 @@ export function designSpaceMesh(part: TriMesh, s: DesignSetup): TriMesh | null {
 
 // --- geometry helpers ---
 
-function rotMatrix(rot?: Vec3): number[] {
+export function rotMatrix(rot?: Vec3): number[] {
   const [a, b, c] = rot ?? [0, 0, 0];
   const ca = Math.cos(a), sa = Math.sin(a), cb = Math.cos(b), sb = Math.sin(b), cc = Math.cos(c), sc = Math.sin(c);
   // R = Rx(a)·Ry(b)·Rz(c) (three.js Euler order 'XYZ'), row-major

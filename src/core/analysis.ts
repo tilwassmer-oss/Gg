@@ -96,7 +96,7 @@ export const SMOOTH_PASSES = 1;
 /** Radius of the zone around clamps and load patches excluded from the evaluation, in fast-mode voxels. */
 export const EXCLUDE_FAST_VOXELS = 2;
 
-export type Stage = 'voxelize' | 'setup' | 'solveLoad' | 'solveWeight' | 'post' | 'buckling' | 'nonlinear' | 'topo';
+export type Stage = 'voxelize' | 'setup' | 'solveLoad' | 'solveWeight' | 'post' | 'buckling' | 'nonlinear' | 'topo' | 'geometry';
 /** live figures for the progress display (all optional; a later message only carries what changed) */
 export interface ProgressInfo {
   /** solid voxels / voxel edge, mm */

@@ -12,7 +12,7 @@ export interface RunState {
 }
 
 /** the steps shown in the list; solveLoad / solveWeight are one step */
-type Step = 'voxelize' | 'setup' | 'solve' | 'post' | 'buckling' | 'nonlinear' | 'topo';
+type Step = 'voxelize' | 'setup' | 'solve' | 'post' | 'buckling' | 'nonlinear' | 'topo' | 'geometry';
 const stepOf = (stage: string): Step => (stage === 'solveLoad' || stage === 'solveWeight' ? 'solve' : (stage as Step));
 
 
@@ -45,7 +45,7 @@ export function RunningModal(props: { run: RunState; input: AnalysisInput | null
   const { run, input } = props;
   const info = run.info ?? {};
   const step = stepOf(run.stage);
-  const steps: Step[] = props.topo ? ['voxelize', 'setup', 'topo'] : ['voxelize', 'setup', 'solve', 'post',
+  const steps: Step[] = props.topo ? ['voxelize', 'setup', 'topo', 'geometry'] : ['voxelize', 'setup', 'solve', 'post',
     ...(input?.buckling ? ['buckling' as Step] : []),
     ...(input?.nonlinear && (input.nonlinear.plastic || input.nonlinear.geometric) ? ['nonlinear' as Step] : [])];
   // topology: last density picture and the stiffness history
@@ -202,7 +202,7 @@ export function RunningModal(props: { run: RunState; input: AnalysisInput | null
               <Stat label={t('wait.cgTotal')} value={big(cgTotal.current)} title={t('wait.cgHelp')} />
             </div>
 
-            {step === 'topo' ? (
+            {step === 'topo' || step === 'geometry' ? (
               <TopoPanel proj={topoProj.current} hist={topoHist.current} info={info} sfTarget={props.topo?.mode === 'light' ? props.topo.sfTarget ?? 2 : null} />
             ) : step === 'nonlinear' ? (
               <NlPanel curve={nlCurve.current} info={info} load={load} />

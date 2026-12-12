@@ -6,6 +6,7 @@ import { Confirm } from './Confirm';
 import { toolCursor } from './cursors';
 import { DesignSetupPanel, type Gizmo } from './DesignSetupPanel';
 import { defaultDesignSetup, designSpaceMesh, type DesignSetup } from '../core/gd/setup';
+import { make3mf } from '../core/gd/threemf';
 import { transferRegion } from '../core/transfer';
 import { Guide } from './Guide';
 import { MODE_TARGET } from '../core/analysis';
@@ -1384,6 +1385,12 @@ export function App() {
     run();
   }, [pendingRun, model, supports, loads]);
 
+  async function saveDesign3mf() {
+    if (!design) return;
+    const name = `${baseName(design.model.name)}-${t('design.fileSuffix')}`;
+    download(await make3mf(design.res.surface, name), `${name}.3mf`);
+  }
+
   function saveDesignStl() {
     if (!design) return;
     download(binaryStl(design.res.surface), `${baseName(design.model.name)}-${t('design.fileSuffix')}.stl`);
@@ -2128,7 +2135,7 @@ export function App() {
           ) : screen === 'design' && design ? (
             <DesignPanel design={design.res} target={design.volume} mode={design.mode} sfTarget={design.sfTarget} check={design.check}
               showPart={showPart} onShowPart={setShowPart}
-              onStl={saveDesignStl} onBack={() => setScreen('edit')} onVerify={design.model === model ? verifyDesign : null}
+              onStl={saveDesignStl} on3mf={() => void saveDesign3mf()} onBack={() => setScreen('edit')} onVerify={design.model === model ? verifyDesign : null}
               onRetarget={design.model === model && !running ? retargetDesign : null} />
           ) : editPanel}
         </aside>

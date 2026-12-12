@@ -26,6 +26,7 @@ import type { Vec3 } from './mesh';
 import { MMA } from './gd/mma';
 import { stressPNorm, type StressSpec } from './gd/stress';
 import { symmetrize, type DesignSetup } from './gd/setup';
+import { isoSurface, taubin } from './gd/geometry';
 import { Chain, ConeFilter, FixTags, GaussFilter, Heaviside, TAG_DESIGN, TAG_KEEP, TAG_VOID, type Stage } from './gd/pipeline';
 
 export interface TopoOptions {
@@ -101,7 +102,9 @@ export interface TopoResult {
   converged: boolean;
   /** method actually used */
   method: { optimizer: 'mma' | 'oc'; filter: 'gauss' | 'cone'; rMin: number; projection: boolean; betaEnd: number; eta: number };
-  /** surface of the voxels with density ≥ 0.5 (smoothed), mm */
+  /** how the final mesh was made (worker): 'exact' Boolean with the original, else the iso surface alone */
+  geometry?: 'exact' | 'noOriginal' | 'failed';
+  /** design surface: iso surface ρ̄ = 0.5 (2× sampled, smoothed); after exactDesign the final mesh, mm */
   surface: { positions: Float32Array; indices: Uint32Array };
 }
 
@@ -387,8 +390,30 @@ export function optimizeTopology(inp: TopoInput, opt: TopoOptions, progress?: (p
     compliance0: C0, compliance: C, history, iterations: Math.min(it, maxIter), converged,
     method: { optimizer, filter: filterKind, rMin, projection, betaEnd: beta, eta: heaviside?.eta ?? 0.5 },
     mode: light ? 'light' : 'stiff', ...(light ? { sfTarget: 1 / gLim, sfModel } : {}),
-    surface: voxelSurface(grid, L0.elCell, rhoOut, 0.5),
+    surface: designSurface(grid, L0.elCell, rhoOut, tags),
   };
+}
+
+/**
+ * Iso surface ρ̄ = 0.5, sampled 2× finer, Taubin-smoothed (gd/geometry.ts); vertices in or next to a keep cell stay
+ * where they are (the keep zones are replaced by the original geometry afterwards, see exactDesign).
+ */
+export function designSurface(grid: TopoInput['grid'], elCell: Int32Array, rho: ArrayLike<number>, tags: Uint8Array): TopoResult['surface'] {
+  const { nx, ny, nz, h, origin } = grid;
+  const near = new Uint8Array(nx * ny * nz);
+  for (let e = 0; e < elCell.length; e++) {
+    if (tags[e] !== TAG_KEEP) continue;
+    const c = elCell[e], i = c % nx, j = Math.floor(c / nx) % ny, k = Math.floor(c / (nx * ny));
+    for (let dk = -1; dk <= 1; dk++) for (let dj = -1; dj <= 1; dj++) for (let di = -1; di <= 1; di++) {
+      const a = i + di, b = j + dj, cc = k + dk;
+      if (a >= 0 && b >= 0 && cc >= 0 && a < nx && b < ny && cc < nz) near[a + nx * (b + ny * cc)] = 1;
+    }
+  }
+  const iso = isoSurface(grid, elCell, rho, 'volume', 2);
+  return taubin(iso, 10, 0.5, -0.53, (x, y, z) => {
+    const i = Math.floor((x - origin[0]) / h), j = Math.floor((y - origin[1]) / h), k = Math.floor((z - origin[2]) / h);
+    return i >= 0 && j >= 0 && k >= 0 && i < nx && j < ny && k < nz && near[i + nx * (j + ny * k)] === 1;
+  });
 }
 
 /** mean density along each axis (empty cells count as 0) */

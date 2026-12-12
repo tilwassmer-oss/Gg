@@ -773,7 +773,8 @@ td.ck-value { font-variant-numeric: tabular-nums; }
 }
 .design-origin { border: 1px solid var(--accent-line); background: var(--accent-soft); border-radius: 10px; padding: 8px 12px; margin: 6px 0 10px; }
 .design-origin p { margin: 4px 0; }
-.design-panel .design-stl { width: 100%; margin-top: 8px; }
+.design-panel .design-dl { display: flex; gap: 8px; margin-top: 8px; }
+.design-panel .design-dl button { flex: 1; }
 
 /* ---- generative design v2: design set-up ---- */
 .gd-setup { margin: 8px 0 10px; border: 1px solid var(--line); border-radius: 8px; padding: 6px 10px; background: var(--subtle); }

@@ -1,6 +1,9 @@
 /// <reference lib="webworker" />
 import { AnalysisError, runAnalysis, runTopology, type AnalysisInput, type AnalysisResult, type RunProgressInfo, type TopologyResult } from '../core/analysis';
-import type { TopoOptions } from '../core/topopt';
+import { voxelSurface, type TopoOptions } from '../core/topopt';
+import { exactDesign } from '../core/gd/geometry';
+import { TAG_KEEP } from '../core/gd/pipeline';
+import { loadManifold } from './manifold';
 import { createPool, ParallelError } from './pool';
 
 export type PublicResult = Omit<AnalysisResult, 'fe'> & {
@@ -65,6 +68,20 @@ ctx.onmessage = async (ev: MessageEvent<WorkerIn>) => {
         info = { ...info, threads: 1 };
         topo = runTopology(msg.input, msg.topo, sendProgress);
       }
+      // final mesh: original geometry in the keep zones, keep-free zones cut out (manifold-3d)
+      progress('geometry', 0);
+      try {
+        const M = await loadManifold();
+        const keepMask = Float32Array.from(topo.tags, (t) => (t === TAG_KEEP ? 1 : 0));
+        const keep = keepMask.some((v) => v > 0) ? voxelSurface(topo.grid, topo.elCell, keepMask, 0.5, 0) : null;
+        const av = msg.topo.setup?.avoid ?? { shapes: [], bodies: [] };
+        const ex = exactDesign(M, topo.surface, msg.input.mesh, keep, { shapes: av.shapes, bodies: av.bodies.map((b) => b.mesh) }, topo.grid.h);
+        topo = { ...topo, surface: ex.surface, geometry: ex.status };
+      } catch (e) {
+        console.warn('design mesh Boolean failed, iso surface kept:', (e as Error).message);
+        topo = { ...topo, geometry: 'failed' };
+      }
+      progress('geometry', 1);
       ctx.postMessage({ type: 'topoDone', result: { ...topo, threads } } satisfies WorkerOut,
         [topo.rho.buffer, topo.elCell.buffer, topo.surface.positions.buffer, topo.surface.indices.buffer] as ArrayBuffer[]);
       return;

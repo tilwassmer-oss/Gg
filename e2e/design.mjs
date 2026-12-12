@@ -59,6 +59,11 @@ const buf = readFileSync(file);
 res.stlName = dl.suggestedFilename();
 res.stlTris = buf.readUInt32LE(80);
 res.stlSizeOk = buf.length === 84 + 50 * res.stlTris;
+const [dl3] = await Promise.all([page.waitForEvent('download'), page.locator('[data-3mf]').click()]);
+const buf3 = readFileSync(await dl3.path());
+res.threeMfName = dl3.suggestedFilename();
+res.threeMfZip = buf3.readUInt32LE(0) === 0x04034b50 && buf3.length > 1000;
+res.geometry = await page.locator('[data-geometry]').getAttribute('data-geometry').catch(() => 'exact');
 // stage 2: compute the optimised shape
 await page.getByRole('button', { name: 'Form nachrechnen' }).click();
 await page.locator('.result-panel:not(.design-panel)').waitFor({ timeout: 900000 });

@@ -18,6 +18,7 @@ export function DesignPanel(props: {
   showPart: boolean;
   onShowPart: (on: boolean) => void;
   onStl: () => void;
+  on3mf: () => void;
   onBack: () => void;
   /** stage 2: compute the shape (null: the model changed since the optimisation) */
   onVerify: (() => void) | null;
@@ -81,7 +82,11 @@ export function DesignPanel(props: {
         </label>
         <button class="primary with-ic" disabled={!props.onVerify} onClick={() => props.onVerify?.()}><Icon name="run" size={16} />{t('design.verify')}</button>
         <p class="muted small">{t('design.verifyHelp')}</p>
-        <button class="with-ic design-stl" onClick={props.onStl}><Icon name="download" size={16} />{t('design.stl')}</button>
+        <div class="row design-dl">
+          <button class="with-ic design-stl" onClick={props.onStl}><Icon name="download" size={16} />{t('design.stl')}</button>
+          <button class="with-ic design-3mf" data-3mf onClick={props.on3mf}><Icon name="download" size={16} />{t('design.3mf')}</button>
+        </div>
+        {d.geometry && d.geometry !== 'exact' && <p class="muted small" data-geometry={d.geometry}>{t(`design.geometry.${d.geometry}`)}</p>}
       </section>
       <section>
         <h3>{t('design.limitsTitle')}</h3>
