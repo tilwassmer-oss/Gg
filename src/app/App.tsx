@@ -232,6 +232,20 @@ function makeModel(name: string, mesh: TriMesh): Model {
 
 /** largest voxel count of a topology optimisation (each design iteration is a full solve) */
 const TOPO_MAX_VOXELS = 100_000;
+/** mode B (least material for a safety factor) solves twice per iteration: a smaller grid */
+const TOPO_LIGHT_MAX_VOXELS = 60_000;
+
+/** the last optimisation: its result, what it was run with and the automatic strength check of its shape */
+interface DesignRun {
+  res: TopologyResult & { threads?: number };
+  model: { name: string };
+  supportsKey: string;
+  loadsKey: string;
+  volume: number;
+  mode: 'stiff' | 'light';
+  sfTarget: number;
+  check?: { state: 'running' | 'done' | 'error'; sf?: number };
+}
 /** quick choices of the step-by-step guide (the full table stays one click away) */
 const GUIDE_MATERIALS = ['pla', 'petg', 'abs', 'resin', 's235', 'al6061'];
 /** display detail of this device (more triangles on fast machines) */
@@ -387,7 +401,9 @@ export function App() {
   // generative design checked as a model of its own: the original set-up to go back to, the voxel size of the check
   const [origin, setOrigin] = useState<{ bodies: Body[]; model: Model; supports: Support[]; loads: LoadRegion[]; fileName: string; h: number; lost: number } | null>(null);
   const [pendingRun, setPendingRun] = useState(false);
-  const [design, setDesign] = useState<{ res: TopologyResult & { threads?: number }; model: { name: string }; supportsKey: string; loadsKey: string; volume: number } | null>(null);
+  const [design, setDesign] = useState<DesignRun | null>(null);
+  /** strength check of the optimised shape, run right after each optimisation */
+  const checkWorker = useRef<Worker | null>(null);
   const [showPart, setShowPart] = useState(true);
   const runTopo = useRef<TopoOptions | null>(null);
   useEffect(() => {
@@ -419,7 +435,7 @@ export function App() {
   useEffect(() => {
     const next = pendingSetup.current;
     pendingSetup.current = null;
-    setDsetup((x) => next ?? { ...defaultDesignSetup(x.volume), rMin: x.rMin, symmetry: x.symmetry });
+    setDsetup((x) => next ?? { ...defaultDesignSetup(x.volume), mode: x.mode, sfTarget: x.sfTarget, rMin: x.rMin, symmetry: x.symmetry });
     setShapeSel(-1);
   }, [model]);
   const [view, setView] = useState<ViewState>(() => initialView());
@@ -1122,19 +1138,22 @@ export function App() {
     finalize(bodies.map((b) => ({ ...b, mesh: scaleMesh(b.mesh, f) })), fileName, false);
   }
 
-  function buildInput(tgt?: number): AnalysisInput | null {
+  function buildInput(tgt?: number, over?: { mesh: TriMesh; supports: Support[]; loads: LoadRegion[]; h: number }): AnalysisInput | null {
     if (!model) return null;
-    const used = Math.max(0, ...loads.map((l) => l.case)) + 1;
+    const mesh = over?.mesh ?? model.mesh;
+    const sups = over?.supports ?? supports;
+    const lds = over?.loads ?? loads;
+    const used = Math.max(0, ...lds.map((l) => l.case)) + 1;
     return {
-      mesh: model.mesh,
+      mesh,
       material,
       mode,
       targetVoxels: tgt ?? target,
       // an optimised shape has thin members: it is checked with half the voxel size of its optimisation
-      ...(origin && model !== origin.model && tgt === undefined ? { voxelSize: origin.h } : {}),
-      supports: supports.map((x) => ({ type: x.type, triangles: x.triangles, axes: x.type === 'fixed' ? x.axes : undefined, bed: BED_PRESETS[advanced ? x.bed : DEFAULT_BED] })),
-      loads: loads.map((l): LoadInput => ({
-        triangles: l.triangles, kg: l.kg, dir: dirVector(model.mesh, l), kind: l.shape === 'face' ? l.kind : 'force',
+      ...(over ? { voxelSize: over.h } : origin && model !== origin.model && tgt === undefined ? { voxelSize: origin.h } : {}),
+      supports: sups.map((x) => ({ type: x.type, triangles: x.triangles, axes: x.type === 'fixed' ? x.axes : undefined, bed: BED_PRESETS[advanced ? x.bed : DEFAULT_BED] })),
+      loads: lds.map((l): LoadInput => ({
+        triangles: l.triangles, kg: l.kg, dir: dirVector(mesh, l), kind: l.shape === 'face' ? l.kind : 'force',
         point: l.kind === 'remote' && l.shape === 'face' ? l.point ?? undefined : undefined, torqueNm: l.torqueNm, case: l.case,
         center: l.shape === 'face' ? undefined : l.center, radius: l.shape === 'face' ? undefined : l.radius,
         // Essential offers no choice of counterpart or load introduction: its defaults apply
@@ -1144,7 +1163,7 @@ export function App() {
       selfWeight,
       limits,
       print,
-      ...(parts.length ? { parts } : {}),
+      ...(parts.length && !over ? { parts } : {}),
       refine,
       display: RESULT_DETAIL[TIER],
       printDir: layerVec,
@@ -1218,13 +1237,18 @@ export function App() {
   }
 
   /** generative design: topology optimisation with the current supports and loads */
-  function optimize() {
+  function optimize(setupOver?: DesignSetup) {
     const checked = checkedInput(true);
     if (!checked || !model) return;
-    // the optimisation runs 150–300 solves: the resolution is capped
-    const input: AnalysisInput = { ...checked, voxelSize: undefined, targetVoxels: Math.min(checked.targetVoxels ?? 25_000, TOPO_MAX_VOXELS), nonlinear: null, buckling: false, refine: false };
+    const ds = setupOver ?? dsetup;
+    const light = ds.mode === 'light';
+    // the optimisation runs 150–300 solves: the resolution is capped (mode B solves twice per iteration)
+    const cap = light ? TOPO_LIGHT_MAX_VOXELS : TOPO_MAX_VOXELS;
+    const input: AnalysisInput = { ...checked, voxelSize: undefined, targetVoxels: Math.min(checked.targetVoxels ?? 25_000, cap), nonlinear: null, buckling: false, refine: false };
     // fast mode: fewer design iterations (the projection still sharpens up to the end)
-    const topo: TopoOptions = { volume: topoVol, maxIter: mode === 'fast' ? 150 : 300, setup: dsetup };
+    const topo: TopoOptions = { volume: ds.volume, maxIter: mode === 'fast' ? 150 : 300, setup: ds, mode: ds.mode, sfTarget: ds.sfTarget };
+    checkWorker.current?.terminate();
+    checkWorker.current = null;
     if (tool === 'keep') setTool('none');
     bandWorker.current?.terminate();
     bandWorker.current = null;
@@ -1233,7 +1257,8 @@ export function App() {
     setRunning({ stage: 'voxelize', fraction: 0 });
     const w = new Worker(new URL('../worker/analysis.worker.ts', import.meta.url), { type: 'module' });
     worker.current = w;
-    const snap = { model, supportsKey: JSON.stringify(supports), loadsKey: JSON.stringify(loads), volume: topoVol };
+    const snap = { model, supportsKey: JSON.stringify(supports), loadsKey: JSON.stringify(loads), volume: ds.volume, mode: ds.mode, sfTarget: ds.sfTarget };
+    const bc = { mesh: model.mesh, supports, loads };
     w.onmessage = (e: MessageEvent<WorkerOut>) => {
       const msg = e.data;
       if (msg.type === 'progress') { setRunning({ stage: msg.stage, fraction: msg.fraction, info: msg.info }); return; }
@@ -1242,7 +1267,8 @@ export function App() {
       runTopo.current = null;
       setRunning(null);
       if (msg.type === 'topoDone') {
-        setDesign({ res: msg.result, ...snap });
+        setDesign({ res: msg.result, ...snap, check: { state: 'running' } });
+        checkDesign(msg.result, bc);
         setShowPart(true);
         setScreen('design');
       } else if (msg.type === 'error') setRunError(msg.code === 'generic' ? t('error.generic', { msg: msg.message }) : t(`error.${msg.code}` as Key));
@@ -1257,20 +1283,18 @@ export function App() {
     w.postMessage({ type: 'topo', input, topo, threads: THREADS } satisfies WorkerIn);
   }
 
-  /** stage 2: take the optimised shape over as the model, carry supports and loads over and compute it */
-  function verifyDesign() {
-    if (!design || !model || design.model !== model) return;
-    const src = model.mesh;
-    const raw: TriMesh = { positions: Float64Array.from(design.res.surface.positions), indices: design.res.surface.indices.slice() };
+  /** the optimised shape as a mesh, with the supports and loads carried over from the part */
+  function transferDesign(res: TopologyResult, src: TriMesh, srcSups: Support[], srcLoads: LoadRegion[]) {
+    const raw: TriMesh = { positions: Float64Array.from(res.surface.positions), indices: res.surface.indices.slice() };
     const mesh = refineMesh(raw, modelSize(raw) / MODEL_DETAIL[TIER].div, MODEL_DETAIL[TIER].maxTriangles);
-    const tol = design.res.voxelSize;
+    const tol = res.voxelSize;
     let lost = 0;
-    const sups = supports.flatMap((x) => {
+    const sups = srcSups.flatMap((x) => {
       const tris = transferRegion(src, x.triangles, mesh, tol);
       if (!tris.length) { lost++; return []; }
       return [{ ...x, id: nextId++, triangles: tris }];
     });
-    const lds = loads.flatMap((l) => {
+    const lds = srcLoads.flatMap((l) => {
       const tris = transferRegion(src, l.triangles, mesh, tol);
       if (!tris.length) { lost++; return []; }
       // seed: the carried-over triangle nearest to the clicked one (its normal sets "perpendicular to the face")
@@ -1282,6 +1306,42 @@ export function App() {
       }
       return [{ ...l, id: nextId++, triangles: tris, seed }];
     });
+    return { mesh, sups, lds, lost };
+  }
+
+  /**
+   * Automatic strength check of an optimised shape: the same analysis as "compute the shape" (half the voxel size of
+   * the optimisation), in the background while the design is shown. Its safety factor is the real one; the
+   * optimisation itself only sees centre stresses on the coarser grid.
+   */
+  function checkDesign(res: TopologyResult, bc: { mesh: TriMesh; supports: Support[]; loads: LoadRegion[] }) {
+    const done = (check: DesignRun['check']) => setDesign((d) => (d && d.res === res ? { ...d, check } : d));
+    let tr: ReturnType<typeof transferDesign>;
+    try {
+      tr = transferDesign(res, bc.mesh, bc.supports, bc.loads);
+    } catch {
+      done({ state: 'error' });
+      return;
+    }
+    if (tr.lost > 0 || !tr.sups.length || !tr.lds.length) { done({ state: 'error' }); return; }
+    const input = buildInput(undefined, { mesh: tr.mesh, supports: tr.sups, loads: tr.lds, h: res.voxelSize / 2 });
+    if (!input) return;
+    const checkInput: AnalysisInput = { ...input, buckling: false, nonlinear: null, refine: false };
+    checkWorker.current = startWorker(checkInput, () => {}, (r) => {
+      checkWorker.current = null;
+      done({ state: 'done', sf: r.safetyFactor });
+    }, () => {
+      checkWorker.current = null;
+      done({ state: 'error' });
+    });
+  }
+
+  /** stage 2: take the optimised shape over as the model, carry supports and loads over and compute it */
+  function verifyDesign() {
+    if (!design || !model || design.model !== model) return;
+    const { mesh, sups, lds, lost } = transferDesign(design.res, model.mesh, supports, loads);
+    checkWorker.current?.terminate();
+    checkWorker.current = null;
     const name = `${baseName(model.name)}-${t('design.fileSuffix')}`;
     setOrigin({ bodies, model, supports, loads, fileName, h: design.res.voxelSize / 2, lost });
     const m = makeModel(name, mesh);
@@ -1293,6 +1353,16 @@ export function App() {
     setTool('none');
     setScreen('edit');
     setPendingRun(sups.length > 0 && lds.length > 0);
+  }
+
+  /** mode B: the check fell short of the target, run again with a target raised by the shortfall */
+  function retargetDesign() {
+    if (!design || design.check?.state !== 'done' || !design.check.sf) return;
+    const sfNew = Math.min(20, Math.round((design.sfTarget * design.sfTarget) / design.check.sf * 100) / 100);
+    const next = { ...dsetup, mode: 'light' as const, sfTarget: sfNew };
+    setDsetup(next);
+    setScreen('edit');
+    optimize(next);
   }
 
   function restoreOriginal() {
@@ -1950,12 +2020,31 @@ export function App() {
       {advanced && (
         <section class={`design-sec ${model ? '' : 'disabled'} ${activeSec === 'design' ? 'sec-on' : ''}`}>
           <h2><StepIcon name="run" n={6} />{t('design.title')} <span class="beta">Beta</span> <Info text={t('design.help')} /></h2>
-          <div class="res-slider">
-            <div class="res-value">{t('design.keep', { p: fmt(topoVol * 100, 0) })}</div>
-            <input type="range" min={0.1} max={0.9} step={0.05} value={topoVol} aria-label={t('design.keepLabel')}
-              onInput={(e) => setTopoVol(+(e.target as HTMLInputElement).value)} />
-            <div class="res-ends"><span>{t('design.light')}</span><span>{t('design.stiff')}</span></div>
+          <div class="seg gd-mode" role="group" aria-label={t('design.goal')}>
+            {(['stiff', 'light'] as const).map((m) => (
+              <button key={m} class={dsetup.mode === m ? 'on' : ''} aria-pressed={dsetup.mode === m} data-gd-mode={m} disabled={!!running}
+                onClick={() => setDsetup((x) => ({ ...x, mode: m }))}>{t(`design.goal.${m}`)}</button>
+            ))}
           </div>
+          <small class="muted">{t(`design.goalHelp.${dsetup.mode}`)}</small>
+          {dsetup.mode === 'stiff' ? (
+            <div class="res-slider">
+              <div class="res-value">{t('design.keep', { p: fmt(topoVol * 100, 0) })}</div>
+              <input type="range" min={0.1} max={0.9} step={0.05} value={topoVol} aria-label={t('design.keepLabel')}
+                onInput={(e) => setTopoVol(+(e.target as HTMLInputElement).value)} />
+              <div class="res-ends"><span>{t('design.light')}</span><span>{t('design.stiff')}</span></div>
+            </div>
+          ) : (
+            <div class="gd-group gd-sf">
+              <span class="gd-label">{t('design.sfTarget')} <Info text={t('design.sfTargetHelp')} /></span>
+              <div class="seg" role="group" aria-label={t('design.sfTarget')}>
+                {[...new Set([1.5, 2, 3, dsetup.sfTarget])].sort((a, b) => a - b).map((v) => (
+                  <button key={v} class={dsetup.sfTarget === v ? 'on' : ''} aria-pressed={dsetup.sfTarget === v} data-gd-sf={v} disabled={!!running}
+                    onClick={() => setDsetup((x) => ({ ...x, sfTarget: v }))}>{fmt(v, v % 1 ? (v * 10) % 1 ? 2 : 1 : 0)}</button>
+                ))}
+              </div>
+            </div>
+          )}
           <DesignSetupPanel setup={dsetup} onChange={setDsetup} bbox={model ? meshBBox(model.mesh) : null} caseNames={caseNames}
             keepTool={tool === 'keep'} onKeepTool={(on) => setTool(on ? 'keep' : 'none')}
             selected={shapeSel} onSelect={setShapeSel} gizmo={gizmo} onGizmo={setGizmo}
@@ -1969,7 +2058,7 @@ export function App() {
               el.click();
             }} disabled={!model || !!running} />
           <div class="row">
-            <button class="secondary" disabled={!model || !!running} onClick={optimize}>{t('design.run')}</button>
+            <button class="secondary" disabled={!model || !!running} onClick={() => optimize()}>{t('design.run')}</button>
             {design && design.model === model && !running && (
               <button class="link" onClick={() => setScreen('design')}>{t('design.open')}</button>
             )}
@@ -2037,8 +2126,10 @@ export function App() {
               onCsv={saveCsv}
             />
           ) : screen === 'design' && design ? (
-            <DesignPanel design={design.res} target={design.volume} showPart={showPart} onShowPart={setShowPart}
-              onStl={saveDesignStl} onBack={() => setScreen('edit')} onVerify={design.model === model ? verifyDesign : null} />
+            <DesignPanel design={design.res} target={design.volume} mode={design.mode} sfTarget={design.sfTarget} check={design.check}
+              showPart={showPart} onShowPart={setShowPart}
+              onStl={saveDesignStl} onBack={() => setScreen('edit')} onVerify={design.model === model ? verifyDesign : null}
+              onRetarget={design.model === model && !running ? retargetDesign : null} />
           ) : editPanel}
         </aside>
 

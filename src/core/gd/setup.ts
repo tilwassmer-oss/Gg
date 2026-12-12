@@ -13,10 +13,12 @@ export type AvoidShape =
   | { kind: 'cyl'; center: Vec3; radius: number; height: number; rot?: Vec3 };
 
 export interface DesignSetup {
-  /** objective (phase 3 adds 'light') */
-  mode: 'stiff';
+  /** objective: A 'stiff' (stiffest part for a share of material), B 'light' (least material for a safety factor) */
+  mode: 'stiff' | 'light';
   /** share of the material of the design space (mode A) */
   volume: number;
+  /** safety factor to reach (mode B) */
+  sfTarget: number;
   /** smallest member thickness, mm (null: max(3·h, 1.5 mm)) */
   rMin: number | null;
   /** weight per load case (index = case), default 1 */
@@ -40,7 +42,7 @@ export interface DesignSetup {
 
 export function defaultDesignSetup(volume = 0.4): DesignSetup {
   return {
-    mode: 'stiff', volume, rMin: null, weights: [],
+    mode: 'stiff', volume, sfTarget: 2, rMin: null, weights: [],
     space: { kind: 'part' },
     keep: { auto: true, autoThickness: null, faces: [], surface: false },
     avoid: { shapes: [], bodies: [] },
@@ -56,7 +58,9 @@ export function migrateDesignSetup(raw: unknown, volume?: number): DesignSetup {
   const num = (v: unknown, lo: number, hi: number, def: number) => (typeof v === 'number' && Number.isFinite(v) ? Math.min(hi, Math.max(lo, v)) : def);
   const out: DesignSetup = {
     ...d,
+    mode: r.mode === 'light' ? 'light' : 'stiff',
     volume: num(r.volume, 0.05, 0.95, d.volume),
+    sfTarget: num(r.sfTarget, 1, 20, d.sfTarget),
     rMin: typeof r.rMin === 'number' && r.rMin > 0 ? r.rMin : null,
     weights: Array.isArray(r.weights) ? r.weights.map((w) => num(w, 0, 100, 1)) : [],
     symmetry: Array.isArray(r.symmetry) && r.symmetry.length === 3 ? (r.symmetry.map(Boolean) as [boolean, boolean, boolean]) : d.symmetry,

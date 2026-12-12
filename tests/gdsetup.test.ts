@@ -124,6 +124,11 @@ describe('GD v2 set-up: project file and migration', () => {
     expect(s.space).toEqual({ kind: 'box', offset: 5 });
     expect(s.keep.auto).toBe(false);
     expect(s.mode).toBe('stiff');
+    expect(s.sfTarget).toBe(2);
+    const b = migrateDesignSetup({ mode: 'light', sfTarget: 2.6 });
+    expect(b.mode).toBe('light');
+    expect(b.sfTarget).toBe(2.6);
+    expect(migrateDesignSetup({ mode: 'other', sfTarget: -3 })).toMatchObject({ mode: 'stiff', sfTarget: 1 });
   });
 
   const base: ProjectData = {

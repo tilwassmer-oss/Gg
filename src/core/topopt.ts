@@ -14,18 +14,26 @@
  *   (reweightHierarchy), every solve starts from the previous displacement, and the tolerance follows β
  *   (1e-3 for β ≤ 2, 1e-4 for β ≤ 8, 1e-6 at β = 16 and for the final design).
  *
+ * Mode B "as light as possible" (gd/stress.ts): minimum V(ρ̄)/V_domain subject to c_n·PN(g) ≤ 1/SF_target, PN the
+ * p-norm (P = 8) of the relaxed failure index of every design voxel and load case, c_n = max g / PN adapted every
+ * iteration (damped, Le et al. 2010); one adjoint solve per load case and iteration. Start x = 0.5.
+ *
  * The self weight is not part of the objective (it would depend on the design); the result is checked by the
  * normal analysis.
  */
 import { reweightHierarchy, solvePCG, type Level } from './fem';
 import type { Vec3 } from './mesh';
 import { MMA } from './gd/mma';
+import { stressPNorm, type StressSpec } from './gd/stress';
 import { symmetrize, type DesignSetup } from './gd/setup';
 import { Chain, ConeFilter, FixTags, GaussFilter, Heaviside, TAG_DESIGN, TAG_KEEP, TAG_VOID, type Stage } from './gd/pipeline';
 
 export interface TopoOptions {
-  /** objective: 'stiff' = mode A (maximum stiffness for a share of the material) */
-  mode?: 'stiff';
+  /** objective: 'stiff' = mode A (maximum stiffness for a share of the material), 'light' = mode B (least
+   * material that keeps the stresses below the allowable stress / sfTarget) */
+  mode?: 'stiff' | 'light';
+  /** mode B: target safety factor against the allowable stress (default 2) */
+  sfTarget?: number;
   /** share of the material of the domain that stays (0.05 … 0.95) */
   volume: number;
   /** smallest member thickness in mm: Gaussian filter σ = rMin / 2 (default max(3·h, 1.5 mm)) */
@@ -46,6 +54,8 @@ export interface TopoOptions {
   projection?: boolean;
   /** stiffness of void relative to solid (default EMIN = 1e-6; for measurements) */
   eMin?: number;
+  /** MMA move limit (default 0.2 in mode A, 0.05 in mode B: the stress constraint is strongly non-linear) */
+  move?: number;
 }
 
 export interface TopoProgress {
@@ -59,6 +69,8 @@ export interface TopoProgress {
   topoChange: number;
   /** sharpness of the projection */
   topoBeta?: number;
+  /** mode B: safety factor of the current design from the largest failure index (1 / max g) */
+  topoSF?: number;
   /** mean density along z (nx × ny), y (nx × nz) and x (ny × nz), for a live picture */
   topoProj?: { nx: number; ny: number; nz: number; xy: Float32Array; xz: Float32Array; yz: Float32Array };
 }
@@ -79,7 +91,12 @@ export interface TopoResult {
   /** total compliance Σ fᵀu (N·mm) of the full part and of the design; stiffness ratio = compliance0 / compliance */
   compliance0: number;
   compliance: number;
-  history: { c: number; v: number; change: number; beta: number; cg: number }[];
+  history: { c: number; v: number; change: number; beta: number; cg: number; sf?: number }[];
+  /** objective and, in mode B, target and reached safety factor of the optimisation model (centre stresses of the
+   * relaxed design; the analysis of the final shape is the check) */
+  mode: 'stiff' | 'light';
+  sfTarget?: number;
+  sfModel?: number;
   iterations: number;
   converged: boolean;
   /** method actually used */
@@ -101,12 +118,18 @@ export interface TopoInput {
   tags?: Uint8Array;
   /** mirror groups (gd/setup.ts mirrorGroups): sensitivities, design and final densities are averaged over each */
   symmetry?: Int32Array[];
+  /** mode B: elements whose stress is limited (1); default: design and keep elements */
+  stressMask?: Uint8Array;
+  /** mode B: material and centre stress matrix for the stress constraint */
+  stress?: StressSpec;
   tol?: number;
 }
 
 /** stiffness of void relative to solid (smaller makes the multigrid PCG converge badly) */
 export const EMIN = 1e-6;
 const BETA_MAX = 16;
+/** mode B stops sharpening at β = 8: beyond that the stress constraint gets too nonlinear for MMA to hold it */
+const BETA_MAX_LIGHT = 8;
 
 /** default tags: elements touching a support or load node are kept solid */
 export function defaultTags(L0: Level, keepNodes: Uint8Array): Uint8Array {
@@ -184,6 +207,9 @@ export function optimizeTopology(inp: TopoInput, opt: TopoOptions, progress?: (p
   const base = Float64Array.from(L0.elW ?? new Float64Array(n).fill(1));
   const tags = inp.tags ? Uint8Array.from(inp.tags) : defaultTags(L0, keepNodes);
   const sym = inp.symmetry?.length ? inp.symmetry : null;
+  const light = opt.mode === 'light';
+  if (light && !inp.stress) throw new Error('mode B needs the stress specification');
+  const gLim = 1 / Math.max(1e-6, opt.sfTarget ?? 2);
 
   const { chain, heaviside } = makeChain(grid, L0.elCell, tags, { filter: filterKind, rMin, projection });
   // design variables: the elements with tag 1
@@ -196,11 +222,13 @@ export function optimizeTopology(inp: TopoInput, opt: TopoOptions, progress?: (p
     else { vDesign += elVol[e]; design.push(e); }
   }
   const nd = design.length;
+  // mode B: the stress limit holds in design and keep elements (keep zones carry the loads into the design)
+  const stressSet = Int32Array.from({ length: n }, (_, e) => e).filter((e) => tags[e] !== TAG_VOID && (!inp.stressMask || inp.stressMask[e] === 1));
   const vTarget = target * vDomain;
   const volumeOf = (rho: Float64Array) => { let s = 0; for (let e = 0; e < n; e++) s += elVol[e] * rho[e]; return s; };
 
   // start: uniform density with the target volume in the design region (keep solid, keep-free void)
-  const x0 = Math.min(1, Math.max(0.05, (vTarget - vKeep) / Math.max(1e-12, vDesign)));
+  const x0 = light ? 0.5 : Math.min(1, Math.max(0.05, (vTarget - vKeep) / Math.max(1e-12, vDesign)));
   const x = new Float64Array(n);
   for (let e = 0; e < n; e++) x[e] = tags[e] === TAG_KEEP ? 1 : tags[e] === TAG_VOID ? 0 : x0;
   let rho = chain.forward(x);
@@ -210,11 +238,20 @@ export function optimizeTopology(inp: TopoInput, opt: TopoOptions, progress?: (p
   const full = compliances(levels, base, forces, new Float64Array(n).fill(1), penal, us, 1e-6);
   const C0 = full.c.reduce((a, b) => a + b, 0);
 
-  const mma = optimizer === 'mma' ? new MMA(nd, 1) : null;
+  const mma = optimizer === 'mma' ? new MMA(nd, 1, { move: opt.move ?? (light ? 0.05 : 0.2) }) : null;
   const dF = new Float64Array(n), gx = new Float64Array(n), dV = new Float64Array(n), gv = new Float64Array(n);
   const xd = new Float64Array(nd), df0d = new Float64Array(nd), dgd = new Float64Array(nd);
-  for (let e = 0; e < n; e++) dV[e] = elVol[e] / vTarget;
+  // mode A: volume constraint V/V_target − 1; mode B: objective V/V_domain
+  for (let e = 0; e < n; e++) dV[e] = elVol[e] / (light ? vDomain : vTarget);
   const history: TopoResult['history'] = [];
+  const lams: (Float64Array | undefined)[] = forces.map(() => undefined);
+  const dS = new Float64Array(n), gs = new Float64Array(n);
+  let cn = 0, sfNow = 0, gB = 0;
+  const betaMax = light ? BETA_MAX_LIGHT : BETA_MAX;
+  // mode B step control: a step that makes the stress much worse is taken back and the move limit halved
+  // (the linearised stress constraint can point the wrong way once a member gets thin)
+  const move0 = opt.move ?? (light ? 0.05 : 0.2);
+  let xAcc: Float64Array | null = null, gAcc = Infinity, rejects = 0;
   let cRef: number[] | null = null;
   let C = C0, change = 1, it = 0, converged = false, beta = 1, betaSince = 0, ok = 0;
   const proj = () => projections(grid, L0.elCell, rho);
@@ -227,15 +264,49 @@ export function optimizeTopology(inp: TopoInput, opt: TopoOptions, progress?: (p
     const s = compliances(levels, base, forces, rho, penal, us, tol, eMin);
     C = s.c.reduce((a, b) => a + b, 0);
     if (!cRef) cRef = s.c.map((c) => Math.max(c, 1e-300));
-    dF.fill(0);
-    forces.forEach((_, k) => { const f = weights[k] / cRef![k]; const d = s.dc[k]; for (let e = 0; e < n; e++) dF[e] += f * d[e]; });
-    chain.backward(dF, gx);
-    chain.backward(dV, gv);
-    if (sym) { symmetrize(sym, gx); symmetrize(sym, gv); }
-    const g = volumeOf(rho) / vTarget - 1;
-    for (let j = 0; j < nd; j++) { const e = design[j]; xd[j] = x[e]; df0d[j] = gx[e]; dgd[j] = gv[e]; }
+    let g: number;
+    let cg = s.cgIt;
+    if (light) {
+      // objective: material share; constraint: normalised stress p-norm ≤ 1 / SF_target
+      const st = stressPNorm(levels, us as Float64Array[], rho, stressSet, inp.stress!, base, penal, eMin, lams, tol);
+      cg += st.cgIt;
+      const cNew = st.pn > 0 ? st.maxG / st.pn : 1;
+      cn = cn === 0 ? cNew : 0.5 * cNew + 0.5 * cn;
+      sfNow = st.maxG > 0 ? 1 / st.maxG : Infinity;
+      gB = (cn * st.pn) / gLim - 1;
+      g = gB;
+      if (xAcc && mma && gB > Math.max(0.05, gAcc + 0.25) && rejects < 6) {
+        // back to the last accepted design with half the move limit; solve it again next iteration
+        for (let j = 0; j < nd; j++) x[design[j]] = xAcc[j];
+        if (sym) symmetrize(sym, x);
+        rho = chain.forward(x);
+        mma.move = Math.max(0.005, mma.move * 0.5);
+        mma.resetAsymptotes();
+        rejects++;
+        history.push({ c: C, v: volumeOf(rho) / vDomain, change: 0, beta, cg, sf: sfNow });
+        continue;
+      }
+      rejects = 0;
+      xAcc = Float64Array.from(design, (e) => x[e]);
+      gAcc = gB;
+      mma && (mma.move = Math.min(move0, mma.move * 1.2));
+      for (let e = 0; e < n; e++) dS[e] = (cn / gLim) * st.dpn[e];
+      chain.backward(dV, gx);
+      chain.backward(dS, gs);
+      if (sym) { symmetrize(sym, gx); symmetrize(sym, gs); }
+      for (let j = 0; j < nd; j++) { const e = design[j]; xd[j] = x[e]; df0d[j] = gx[e]; dgd[j] = gs[e]; }
+    } else {
+      dF.fill(0);
+      forces.forEach((_, k) => { const f = weights[k] / cRef![k]; const d = s.dc[k]; for (let e = 0; e < n; e++) dF[e] += f * d[e]; });
+      chain.backward(dF, gx);
+      chain.backward(dV, gv);
+      if (sym) { symmetrize(sym, gx); symmetrize(sym, gv); }
+      g = volumeOf(rho) / vTarget - 1;
+      for (let j = 0; j < nd; j++) { const e = design[j]; xd[j] = x[e]; df0d[j] = gx[e]; dgd[j] = gv[e]; }
+    }
 
     if (mma) change = mma.update(xd, 0, 1, df0d, [g], [dgd]);
+    else if (light) throw new Error('mode B needs MMA');
     else {
       // optimality criteria: x ← x · √(−dF/dx / (λ dV/dx)), bisection on λ for the volume
       const move = 0.2, xOld = Float64Array.from(xd);
@@ -255,20 +326,20 @@ export function optimizeTopology(inp: TopoInput, opt: TopoOptions, progress?: (p
     if (sym) symmetrize(sym, x);
     rho = chain.forward(x);
     const v = volumeOf(rho) / vDomain;
-    history.push({ c: C, v, change, beta, cg: s.cgIt });
+    history.push({ c: C, v, change, beta, cg, ...(light ? { sf: sfNow } : {}) });
     progress?.({
-      topoIt: it, topoMax: maxIter, topoC: C / C0, topoVol: v, topoChange: change, topoBeta: beta,
+      topoIt: it, topoMax: maxIter, topoC: C / C0, topoVol: v, topoChange: change, topoBeta: beta, ...(light ? { topoSF: sfNow } : {}),
       ...(it % 2 === 1 || change < 0.01 ? { topoProj: proj() } : {}),
     });
 
     // stop: sharp projection, settled design, volume met – five times in a row (OC: the top3d rule)
     if (!mma) { if (change <= 0.01) { converged = true; break; } continue; }
-    const feasible = volumeOf(rho) / vTarget - 1 <= 1e-3;
-    ok = (!projection || beta >= BETA_MAX) && change < 0.01 && feasible ? ok + 1 : 0;
+    const feasible = light ? gB <= 0.01 : volumeOf(rho) / vTarget - 1 <= 1e-3;
+    ok = (!projection || beta >= betaMax) && change < 0.01 && feasible ? ok + 1 : 0;
     if (ok >= 5) { converged = true; break; }
     betaSince++;
     // no step in the last iterations: the volume needs a few iterations to settle after a step
-    if (heaviside && beta < BETA_MAX && it <= maxIter - 10 && (change < 0.01 || betaSince >= betaEvery)) {
+    if (heaviside && beta < betaMax && it <= maxIter - 10 && (change < 0.01 || betaSince >= betaEvery) && (!light || gB <= 0.02)) {
       beta *= 2;
       heaviside.beta = beta;
       betaSince = 0;
@@ -276,12 +347,14 @@ export function optimizeTopology(inp: TopoInput, opt: TopoOptions, progress?: (p
       mma.resetAsymptotes();
       // the design itself is unchanged; only its projection gets sharper
       rho = chain.forward(x);
+      // the sharper projection is the new reference of the step control
+      gAcc = Infinity;
     }
   }
 
   // A short budget can end before the volume has settled after the last β step: the threshold η of the projection
   // is moved so that the final design meets the volume exactly (volume-preserving projection, Wang et al. 2011).
-  if (heaviside && Math.abs(volumeOf(rho) / vTarget - 1) > 2e-3) {
+  if (!light && heaviside && Math.abs(volumeOf(rho) / vTarget - 1) > 2e-3) {
     let lo = 0.05, hi = 0.95;
     for (let b = 0; b < 50; b++) {
       heaviside.eta = 0.5 * (lo + hi);
@@ -294,6 +367,11 @@ export function optimizeTopology(inp: TopoInput, opt: TopoOptions, progress?: (p
   // final design solved accurately
   const fin = compliances(levels, base, forces, rho, penal, us, 1e-6, eMin);
   C = fin.c.reduce((a, b) => a + b, 0);
+  let sfModel: number | undefined;
+  if (light) {
+    const st = stressPNorm(levels, us as Float64Array[], rho, stressSet, inp.stress!, base, penal, eMin, lams, 1e-6);
+    sfModel = st.maxG > 0 ? 1 / st.maxG : Infinity;
+  }
   // leave the hierarchy as it was (the analysis data still refers to the full part)
   L0.elW!.set(base);
   reweightHierarchy(levels);
@@ -308,6 +386,7 @@ export function optimizeTopology(inp: TopoInput, opt: TopoOptions, progress?: (p
     volume: volumeOf(rho) / vDomain, volumeSolid: vSolid / vDomain,
     compliance0: C0, compliance: C, history, iterations: Math.min(it, maxIter), converged,
     method: { optimizer, filter: filterKind, rMin, projection, betaEnd: beta, eta: heaviside?.eta ?? 0.5 },
+    mode: light ? 'light' : 'stiff', ...(light ? { sfTarget: 1 / gLim, sfModel } : {}),
     surface: voxelSurface(grid, L0.elCell, rhoOut, 0.5),
   };
 }

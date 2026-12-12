@@ -603,6 +603,7 @@ table.compare.parts td:last-child { text-align: right; font-weight: 600; }
 .rm-spark .area { fill: color-mix(in srgb, var(--accent) 14%, transparent); stroke: none; }
 .rm-spark .dot { fill: var(--accent); animation: rm-pulse 1s ease-in-out infinite; }
 .rm-spark .limit { stroke: var(--red); stroke-dasharray: 5 4; vector-effect: non-scaling-stroke; }
+.rm-spark .target, .design-hist .target { stroke: var(--green); stroke-dasharray: 5 4; stroke-width: 1; vector-effect: non-scaling-stroke; }
 .rm-spark .probe { stroke: var(--load); stroke-width: 1; vector-effect: non-scaling-stroke; }
 @keyframes rm-pulse { 50% { opacity: 0.35; } }
 .rm-sparkfoot { display: flex; justify-content: space-between; margin-top: 4px; }
@@ -644,6 +645,13 @@ td.ck-value { font-variant-numeric: tabular-nums; }
 .design-hist svg { width: 100%; height: 90px; display: block; background: var(--subtle); border-radius: 6px; }
 .design-hist .axis { stroke: var(--line); stroke-width: 1; }
 .design-hist .line { fill: none; stroke: var(--accent); stroke-width: 2; vector-effect: non-scaling-stroke; }
+.design-hist .line.vol { stroke: var(--muted); stroke-width: 1.5; opacity: 0.6; }
+.design-check b.bad { color: var(--red); }
+.design-short { margin: 8px 0; padding: 8px 10px; border-radius: 8px; background: var(--warn-bg); }
+.design-short p { margin: 0 0 6px; }
+.gd-mode { display: flex; margin: 4px 0 4px; }
+.gd-mode button { flex: 1; }
+.gd-sf .seg { display: inline-flex; margin-top: 4px; }
 .design-notes { padding-left: 18px; margin: 4px 0; color: var(--muted); }
 .design-notes li { margin: 3px 0; }
 .rm-topo { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; align-items: center; min-height: 70px; margin: 4px 0; }

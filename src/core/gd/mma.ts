@@ -28,7 +28,8 @@ export class MMA {
   private readonly xold1: Float64Array;
   private readonly xold2: Float64Array;
   private iter = 0;
-  private readonly move: number;
+  /** move limit (may be changed between iterations, e.g. to shrink a trust region) */
+  move: number;
   private readonly asyInit: number;
   private readonly asyInc: number;
   private readonly asyDec: number;

@@ -123,9 +123,13 @@ export function RunningModal(props: { run: RunState; input: AnalysisInput | null
 
   if (step === 'topo' && info.topoIt !== undefined && info.topoIt !== s.topoIt) {
     s.topoIt = info.topoIt;
-    topoHist.current.push(info.topoC ? 1 / info.topoC : 0);
+    // mode B: the safety factor of the current design; mode A: its stiffness
+    const light = info.topoSF !== undefined;
+    topoHist.current.push(light ? Math.min(info.topoSF!, 10) : info.topoC ? 1 / info.topoC : 0);
     if (info.topoIt === 1 || info.topoIt % 5 === 0) {
-      say(t('wait.log.topo', { i: info.topoIt, s: fmt((info.topoC ? 1 / info.topoC : 0) * 100, 0), v: fmt((info.topoVol ?? 0) * 100, 0) }));
+      say(light
+        ? t('wait.log.topoLight', { i: info.topoIt, sf: fmt(info.topoSF!, 2), v: fmt((info.topoVol ?? 0) * 100, 0) })
+        : t('wait.log.topo', { i: info.topoIt, s: fmt((info.topoC ? 1 / info.topoC : 0) * 100, 0), v: fmt((info.topoVol ?? 0) * 100, 0) }));
     }
   }
   if (info.topoProj && info.topoProj !== topoProj.current) topoProj.current = info.topoProj;
@@ -199,7 +203,7 @@ export function RunningModal(props: { run: RunState; input: AnalysisInput | null
             </div>
 
             {step === 'topo' ? (
-              <TopoPanel proj={topoProj.current} hist={topoHist.current} info={info} />
+              <TopoPanel proj={topoProj.current} hist={topoHist.current} info={info} sfTarget={props.topo?.mode === 'light' ? props.topo.sfTarget ?? 2 : null} />
             ) : step === 'nonlinear' ? (
               <NlPanel curve={nlCurve.current} info={info} load={load} />
             ) : step === 'buckling' ? (
@@ -310,13 +314,14 @@ function NlPanel(p: { curve: { f: number; u: number; d: number }[]; info: RunInf
   );
 }
 
-/** topology optimisation: density pictures along the three axes, stiffness over the iterations */
-function TopoPanel(p: { proj: TopoProgress['topoProj'] | null; hist: number[]; info: RunInfo }) {
-  const { proj, hist, info } = p;
+/** topology optimisation: density pictures along the three axes, stiffness (mode B: safety factor) over the iterations */
+function TopoPanel(p: { proj: TopoProgress['topoProj'] | null; hist: number[]; info: RunInfo; sfTarget: number | null }) {
+  const { proj, hist, info, sfTarget } = p;
   const W = 320, H = 46;
-  const hi = Math.max(...hist, 1e-9);
+  const hi = Math.max(...hist, sfTarget ? sfTarget * 1.5 : 0, 1e-9);
   const n = Math.max(hist.length - 1, 1);
-  const d = hist.map((v, i) => `${i ? 'L' : 'M'}${((i / n) * W).toFixed(1)},${(H - 3 - (v / hi) * (H - 6)).toFixed(1)}`).join('');
+  const y = (v: number) => (H - 3 - (Math.min(v, hi) / hi) * (H - 6)).toFixed(1);
+  const d = hist.map((v, i) => `${i ? 'L' : 'M'}${((i / n) * W).toFixed(1)},${y(v)}`).join('');
   return (
     <div class="rm-panel">
       <div class="rm-panel-h">
@@ -333,11 +338,16 @@ function TopoPanel(p: { proj: TopoProgress['topoProj'] | null; hist: number[]; i
       <div class="muted small">{t('wait.topoViews')}</div>
       {hist.length > 1 && (
         <svg class="rm-spark rm-topo-spark" viewBox={`0 0 ${W} ${H}`} preserveAspectRatio="none">
+          {sfTarget && <line x1={0} x2={W} y1={y(sfTarget)} y2={y(sfTarget)} class="target" />}
           <path d={d} class="line" />
         </svg>
       )}
       <div class="rm-nlgrid small">
-        <span class="muted">{t('wait.topoStiff')}</span><b>{info.topoC ? `${fmt(100 / info.topoC, 0)} %` : '…'}</b>
+        {sfTarget ? (
+          <><span class="muted">{t('wait.topoSF')}</span><b data-topo-sf>{info.topoSF !== undefined ? t('wait.topoSFval', { sf: fmt(info.topoSF, 2), t: fmt(sfTarget, 1) }) : '…'}</b></>
+        ) : (
+          <><span class="muted">{t('wait.topoStiff')}</span><b>{info.topoC ? `${fmt(100 / info.topoC, 0)} %` : '…'}</b></>
+        )}
         <span class="muted">{t('wait.topoVol')}</span><b>{info.topoVol !== undefined ? `${fmt(info.topoVol * 100, 0)} %` : '…'}</b>
         <span class="muted">{t('wait.topoChange')}</span><b>{info.topoChange !== undefined ? fmt(info.topoChange, 3) : '…'}</b>
       </div>

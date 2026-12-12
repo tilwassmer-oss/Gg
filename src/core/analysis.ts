@@ -11,7 +11,7 @@ import { distributeLoad, loadIsActive, loadMagnitude, type LoadInput } from './l
 import { beddingModulus, mapSupport, PENALTY_ALPHA, rigidRank, type SupportInput } from './supports';
 import { buildHex8, type Hex8 } from './hex8';
 import { vonMises6 } from './tensor';
-import { compressionRatio, DEFAULT_LAYER_FACTOR, densityToTonPerMm3, flowCurve, G_MM_S2, printable, type Material } from './materials';
+import { allowableStress, compressionRatio, DEFAULT_LAYER_FACTOR, densityToTonPerMm3, flowCurve, G_MM_S2, printable, type Material } from './materials';
 import { runBuckling } from './buckling';
 import { stampForces } from './stamp';
 import { runNonlinear, type NLMaterial } from './nonlinear';
@@ -759,6 +759,61 @@ function analysisImpl(inp: AnalysisInput, progress: ProgressFn, opts: RunOptions
   const levels = buildHierarchy(L0, hex.K, E, opts.pool);
   progress('setup', 1, { voxels: L0.nEl, dofs: nDof, levels: levels.length });
 
+  // Candidate nodes for evaluation: exclude singular spots next to clamps and load patches
+  const gx = grid.nx + 1, gy = grid.ny + 1, gz = grid.nz + 1;
+  const excluded = new Uint8Array(gx * gy * gz);
+  // Size of the excluded zone in mm is mesh independent (2 voxels of the "fast" grid), so that
+  // fast and accurate mode evaluate the same region and the singular clamp edges cannot dominate.
+  const hFast = voxelSizeForTarget(volume, MODE_TARGET.fast, meshBBox(mesh));
+  const R = Math.max(1, Math.floor((EXCLUDE_FAST_VOXELS * hFast) / h + 1e-9));
+  const markAround = (gn: number) => {
+    const i = gn % gx, j = Math.floor(gn / gx) % gy, k = Math.floor(gn / (gx * gy));
+    for (let dk = -R; dk <= R; dk++)
+      for (let dj = -R; dj <= R; dj++)
+        for (let di = -R; di <= R; di++) {
+          const a = i + di, b = j + dj, c = k + dk;
+          if (a < 0 || b < 0 || c < 0 || a >= gx || b >= gy || c >= gz) continue;
+          excluded[a + gx * (b + gy * c)] = 1;
+        }
+  };
+  // Only rigid clamps are singular (their edges). Pins, sliding supports, per-axis symmetry
+  // supports and distributed loads give finite stresses: there – at holes and load patches – parts
+  // typically fail, so these regions stay in the evaluation.
+  // Only the rim of a clamp is singular: clamp nodes with a surface neighbour outside the clamp. The inside of
+  // a large clamped face stays in the evaluation (thin back walls clamped over their full area, for example).
+  const isSurfaceNode = (gn: number) => {
+    const i = gn % gx, j = Math.floor(gn / gx) % gy, k = Math.floor(gn / (gx * gy));
+    for (let a = 0; a < 8; a++) {
+      const ci = i - 1 + (a & 1), cj = j - 1 + ((a >> 1) & 1), ck = k - 1 + (a >> 2);
+      if (ci < 0 || cj < 0 || ck < 0 || ci >= grid.nx || cj >= grid.ny || ck >= grid.nz || !occ[ci + grid.nx * (cj + grid.ny * ck)]) return true;
+    }
+    return false;
+  };
+  const clampNodes = new Set<number>();
+  mapped.forEach((ms, si) => {
+    // also with a compliant (bedded) clamp: the rim stays a bonded corner whose peak grows with refinement
+    if (ms.type !== 'fixed' || (supports[si].axes ?? [true, true, true]).filter(Boolean).length < 2) return;
+    const own = new Set<number>();
+    for (const gn of ms.weights.keys()) if (L0.gridToNode[gn] >= 0) own.add(gn);
+    for (const gn of own) {
+      const i = gn % gx, j = Math.floor(gn / gx) % gy, k = Math.floor(gn / (gx * gy));
+      let rim = false;
+      for (let d = 0; d < 6 && !rim; d++) {
+        const a = i + (d === 0 ? -1 : d === 1 ? 1 : 0), b = j + (d === 2 ? -1 : d === 3 ? 1 : 0), c = k + (d === 4 ? -1 : d === 5 ? 1 : 0);
+        if (a < 0 || b < 0 || c < 0 || a >= gx || b >= gy || c >= gz) continue;
+        const nb = a + gx * (b + gy * c);
+        if (L0.gridToNode[nb] >= 0 && !own.has(nb) && isSurfaceNode(nb)) rim = true;
+      }
+      if (rim) clampNodes.add(gn);
+    }
+  });
+  for (const ld of smallLoads) if (ld.radius < EXCLUDE_FAST_VOXELS * hFast) for (const gn of ld.nodes) clampNodes.add(gn);
+  for (const gn of clampNodes) markAround(gn);
+  const candidate = new Uint8Array(L0.nNodes);
+  let nCand = 0;
+  for (let n = 0; n < L0.nNodes; n++) if (!excluded[L0.nodeGrid[n]]) { candidate[n] = 1; nCand++; }
+  if (nCand === 0) candidate.fill(1);
+
   if (topo) {
     // supports and loads stay solid
     const keep = new Uint8Array(L0.nNodes);
@@ -790,8 +845,22 @@ function analysisImpl(inp: AnalysisInput, progress: ProgressFn, opts: RunOptions
     const rMin = setup?.rMin ?? topo.rMin ?? Math.max(3 * h, 1.5);
     if (rMin < 2 * h) hints.push('rMinCoarse');
     progress('topo', 0);
+    // mode B: stress limit from the material (same criterion and allowable stress as the strength check)
+    const stress = topo.mode === 'light'
+      ? { S: hex.Scenter, E, h, elE: matInfo?.elE, allow: allowableStress(material), ratio: compressionRatio(material) }
+      : undefined;
+    // stresses count everywhere the strength check looks (keep zones included), not at singular clamp rims
+    let stressMask: Uint8Array | undefined;
+    if (stress) {
+      stressMask = new Uint8Array(L0.nEl);
+      for (let e = 0; e < L0.nEl; e++) {
+        let ok = 1;
+        for (let a = 0; a < 8 && ok; a++) if (!candidate[L0.elNodes[e * 8 + a]]) ok = 0;
+        stressMask[e] = ok;
+      }
+    }
     const res = optimizeTopology(
-      { levels, grid: tgrid, forces, elVol: elGeom, keepNodes: keep, tags, symmetry },
+      { levels, grid: tgrid, forces, elVol: elGeom, keepNodes: keep, tags, symmetry, stress, stressMask },
       { ...topo, volume: setup?.volume ?? topo.volume, rMin, weights }, (p) => progress('topo', p.topoIt / p.topoMax, p),
     );
     opts.pool?.release();
@@ -890,60 +959,6 @@ function analysisImpl(inp: AnalysisInput, progress: ProgressFn, opts: RunOptions
   if (sCases[0]) for (let i = 0; i < s.length; i++) s[i] += sCases[0][i];
   if (sG) for (let i = 0; i < s.length; i++) s[i] += sG[i];
 
-  // Candidate nodes for evaluation: exclude singular spots next to clamps and load patches
-  const gx = grid.nx + 1, gy = grid.ny + 1, gz = grid.nz + 1;
-  const excluded = new Uint8Array(gx * gy * gz);
-  // Size of the excluded zone in mm is mesh independent (2 voxels of the "fast" grid), so that
-  // fast and accurate mode evaluate the same region and the singular clamp edges cannot dominate.
-  const hFast = voxelSizeForTarget(volume, MODE_TARGET.fast, meshBBox(mesh));
-  const R = Math.max(1, Math.floor((EXCLUDE_FAST_VOXELS * hFast) / h + 1e-9));
-  const markAround = (gn: number) => {
-    const i = gn % gx, j = Math.floor(gn / gx) % gy, k = Math.floor(gn / (gx * gy));
-    for (let dk = -R; dk <= R; dk++)
-      for (let dj = -R; dj <= R; dj++)
-        for (let di = -R; di <= R; di++) {
-          const a = i + di, b = j + dj, c = k + dk;
-          if (a < 0 || b < 0 || c < 0 || a >= gx || b >= gy || c >= gz) continue;
-          excluded[a + gx * (b + gy * c)] = 1;
-        }
-  };
-  // Only rigid clamps are singular (their edges). Pins, sliding supports, per-axis symmetry
-  // supports and distributed loads give finite stresses: there – at holes and load patches – parts
-  // typically fail, so these regions stay in the evaluation.
-  // Only the rim of a clamp is singular: clamp nodes with a surface neighbour outside the clamp. The inside of
-  // a large clamped face stays in the evaluation (thin back walls clamped over their full area, for example).
-  const isSurfaceNode = (gn: number) => {
-    const i = gn % gx, j = Math.floor(gn / gx) % gy, k = Math.floor(gn / (gx * gy));
-    for (let a = 0; a < 8; a++) {
-      const ci = i - 1 + (a & 1), cj = j - 1 + ((a >> 1) & 1), ck = k - 1 + (a >> 2);
-      if (ci < 0 || cj < 0 || ck < 0 || ci >= grid.nx || cj >= grid.ny || ck >= grid.nz || !occ[ci + grid.nx * (cj + grid.ny * ck)]) return true;
-    }
-    return false;
-  };
-  const clampNodes = new Set<number>();
-  mapped.forEach((ms, si) => {
-    // also with a compliant (bedded) clamp: the rim stays a bonded corner whose peak grows with refinement
-    if (ms.type !== 'fixed' || (supports[si].axes ?? [true, true, true]).filter(Boolean).length < 2) return;
-    const own = new Set<number>();
-    for (const gn of ms.weights.keys()) if (L0.gridToNode[gn] >= 0) own.add(gn);
-    for (const gn of own) {
-      const i = gn % gx, j = Math.floor(gn / gx) % gy, k = Math.floor(gn / (gx * gy));
-      let rim = false;
-      for (let d = 0; d < 6 && !rim; d++) {
-        const a = i + (d === 0 ? -1 : d === 1 ? 1 : 0), b = j + (d === 2 ? -1 : d === 3 ? 1 : 0), c = k + (d === 4 ? -1 : d === 5 ? 1 : 0);
-        if (a < 0 || b < 0 || c < 0 || a >= gx || b >= gy || c >= gz) continue;
-        const nb = a + gx * (b + gy * c);
-        if (L0.gridToNode[nb] >= 0 && !own.has(nb) && isSurfaceNode(nb)) rim = true;
-      }
-      if (rim) clampNodes.add(gn);
-    }
-  });
-  for (const ld of smallLoads) if (ld.radius < EXCLUDE_FAST_VOXELS * hFast) for (const gn of ld.nodes) clampNodes.add(gn);
-  for (const gn of clampNodes) markAround(gn);
-  const candidate = new Uint8Array(L0.nNodes);
-  let nCand = 0;
-  for (let n = 0; n < L0.nNodes; n++) if (!excluded[L0.nodeGrid[n]]) { candidate[n] = 1; nCand++; }
-  if (nCand === 0) candidate.fill(1);
 
   const coords = nodeCoords(L0, grid);
   const f32 = (a: Float64Array | null, len: number) => (a ? Float32Array.from(a) : new Float32Array(len));
