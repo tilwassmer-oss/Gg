@@ -56,13 +56,13 @@ await page.screenshot({ path: `${out}/adv-result.png` });
 
 // load case 1: support forces
 await page.locator('.seg.cases').getByRole('button', { name: 'LF 1' }).click();
-await page.getByRole('tab', { name: 'Lagerkräfte' }).click();
+await page.locator('.fold-btn', { hasText: 'Lagerkräfte' }).click();
 const sumRow = await page.locator('tr.sum').innerText();
 console.log('support force sum LC1:', sumRow.replace(/\s+/g, ' '));
 const fz = Number(sumRow.split('\t')[3].replace(/\./g, '').replace(',', '.'));
 
 // probes
-await page.getByRole('tab', { name: 'Prüfpunkte' }).click();
+await page.locator('.fold-btn', { hasText: 'Prüfpunkte' }).click();
 await page.getByRole('button', { name: /Prüfpunkte setzen/ }).click();
 await clickAt([30, 10, 40], [0.6, -1, 0.7]);
 await clickAt([45, 10, 40], [0.6, -1, 0.7]);
@@ -80,7 +80,7 @@ await page.waitForTimeout(200);
 await page.screenshot({ path: `${out}/adv-layer.png` });
 
 // convergence
-await page.getByRole('tab', { name: 'Details' }).click();
+await page.locator('.fold-btn', { hasText: 'Rechendetails' }).click();
 // computed automatically in the background: three meshes, then a verdict below the table
 await page.locator('table.conv + p').waitFor({ timeout: 180000 });
 const convRows = await page.locator('table.conv tbody tr').count();
@@ -98,7 +98,7 @@ await page.screenshot({ path: `${out}/adv-conv.png` });
 
 // back to essential: the advanced extras disappear, the hint chip appears in the editor
 await page.getByRole('button', { name: 'Essential' }).click();
-const tabsGone = (await page.locator('.tabs').count()) === 0;
+const tabsGone = (await page.locator('.probes-fold').count()) === 0;
 await page.getByRole('button', { name: /Bearbeiten/ }).click();
 const chip = await page.locator('.adv-chip').innerText();
 console.log('chip:', chip.replace(/\n+/g, ' '));

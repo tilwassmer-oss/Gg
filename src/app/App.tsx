@@ -2,6 +2,8 @@ import { useEffect, useMemo, useRef, useState } from 'preact/hooks';
 import type { AnalysisInput, AnalysisPart, Mode, TopologyResult } from '../core/analysis';
 import { binaryStl, type TopoOptions } from '../core/topopt';
 import { DesignPanel } from './DesignPanel';
+import { Confirm } from './Confirm';
+import { toolCursor } from './cursors';
 import { DesignSetupPanel, type Gizmo } from './DesignSetupPanel';
 import { defaultDesignSetup, designSpaceMesh, type DesignSetup } from '../core/gd/setup';
 import { transferRegion } from '../core/transfer';
@@ -66,7 +68,7 @@ function viaOf(l: { via: 'direct' | BedKey; kind: LoadKind; shape: LoadShape }):
 }
 /** counterpart of new supports: steel (compliant) – a rigid clamp gives singular stress peaks at its rim */
 const DEFAULT_BED: BedKey = 'steel';
-const ACCENT = { essential: '#0d9488', advanced: '#7c3aed' };
+const ACCENT = { essential: '#0d9488', advanced: '#2563eb' };
 
 type Role = 'test' | 'env' | 'remove';
 interface Body {
@@ -266,6 +268,16 @@ const VOXEL_MIN = 20_000, VOXEL_MAX = 600_000, VOXEL_DEFAULT = 100_000;
 const voxelsFromSlider = (x: number) => Math.round(VOXEL_MIN * (VOXEL_MAX / VOXEL_MIN) ** x / 1000) * 1000;
 const sliderFromVoxels = (v: number) => Math.log(v / VOXEL_MIN) / Math.log(VOXEL_MAX / VOXEL_MIN);
 
+/** Rough run time in seconds (measured on one thread: ~40 µs per voxel for the linear solve; buckling about doubles
+ * it, the non-linear analysis repeats the solve for every load step). `speed` corrects it with earlier runs on this
+ * device (measured / estimated). */
+export function estimateRunSeconds(voxels: number, o: { buckling: boolean; refine: boolean; plastic: boolean; geometric: boolean }, speed = 1): number {
+  const nl = o.plastic && o.geometric ? 30 : o.plastic ? 24 : o.geometric ? 14 : 0;
+  return 4e-5 * voxels * (1 + (o.buckling ? 1.1 : 0) + (o.refine ? 0.3 : 0) + nl) * speed;
+}
+/** runs from this estimate on ask first (advanced only) */
+const LONG_RUN_S = 60;
+
 /** Bodies of an imported file: one per file body; a single soup is split into its shells. */
 function bodiesFromParts(parts: { name: string; soup: Float32Array }[], fileName: string): Body[] {
   const out: Body[] = [];
@@ -396,6 +408,13 @@ export function App() {
       keepColor: col('--gd-keep', '#16a34a'), avoidColor: col('--gd-avoid', '#dc2626'), spaceColor: col('--gd-space', '#6366f1'),
     });
   }, [dsetup, shapeSel, gizmo, advanced, model, screen, dark]);
+  // leaving or reloading the page with a model loaded asks first (the browser shows its own question)
+  useEffect(() => {
+    if (!model) return;
+    const warn = (e: BeforeUnloadEvent) => { e.preventDefault(); e.returnValue = ''; };
+    window.addEventListener('beforeunload', warn);
+    return () => window.removeEventListener('beforeunload', warn);
+  }, [model]);
   // a new model: picked faces and shapes belong to the old one (a project brings its own set-up)
   useEffect(() => {
     const next = pendingSetup.current;
@@ -653,9 +672,13 @@ export function App() {
       ],
       // in the result, supports and load arrows share one switch
       showResult && !view.showBC ? [] : arrows,
-      showResult && !view.showBC ? [] : supports.map((sp) => supportGlyph(model.mesh, sp, size)),
+      showResult && !view.showBC ? [] : supports.map((sp) => ({
+        ...supportGlyph(model.mesh, sp, size),
+        // Essential: a plain-language tag at every support symbol
+        ...(advanced ? {} : { label: t(`support.tag.${sp.type}` as Key) }),
+      })),
     );
-  }, [model, supports, loads, showResult, assigning, size, view.showBC, areaSelect, draftTris]);
+  }, [model, supports, loads, showResult, assigning, size, view.showBC, areaSelect, draftTris, advanced, getLang()]);
 
   // result display: colours only when the field, the scale or the scenario changes; section, deformation and probes
   // separately (moving the section slider does not recolour the whole surface)
@@ -681,11 +704,22 @@ export function App() {
   useEffect(() => {
     const v = viewer.current;
     if (!v || !model || assigning || !surface || !viewData) return;
+    v.sectionColor = accent;
     if (view.section && lookup) {
       const sec = sectionView(viewData, lookup, view.section.axis, view.section.at, displayCase, surface.f, surface.fc, surface.scale);
       v.setSection({ ...view.section, ...sec });
     } else v.setSection(null);
-  }, [surface, view.section, lookup, model, assigning]);
+  }, [surface, view.section, lookup, model, assigning, accent]);
+  // dragging the section arrow in the 3D view moves the plane (within the part)
+  useEffect(() => {
+    const v = viewer.current;
+    if (!v) return;
+    v.onSectionDrag = result ? (at) => setView((cur) => {
+      if (!cur.section) return cur;
+      const [lo, hi] = axisRange(result.data, cur.section.axis);
+      return { ...cur, section: { ...cur.section, at: Math.min(hi, Math.max(lo, at)) } };
+    }) : null;
+  }, [result]);
   useEffect(() => {
     const v = viewer.current;
     if (!v) return;
@@ -771,6 +805,10 @@ export function App() {
     const v = viewer.current;
     if (!v) return;
     v.pickEnabled = assigning || (!!model && tool !== 'none' && !running && !showResult);
+    v.toolCursor = tool === 'none' || assigning ? 'pointer'
+      : tool === 'fixed' || tool === 'slide' || tool === 'pin' ? toolCursor(tool, SUPPORT_COLORS[tool])
+        : tool === 'keep' ? toolCursor('keep', '#16a34a')
+          : tool === 'bed' ? toolCursor('bed', '#0d9488') : toolCursor(tool, '#ea7317');
     v.resultPickEnabled = showResult && advanced && view.probeMode;
     v.onResultPick = (verts, bary, pos) => setProbes((ps) => [...ps, { id: nextId++, verts, bary, pos }]);
     v.onPick = (tri, point) => {
@@ -1281,6 +1319,34 @@ export function App() {
     download(binaryStl(design.res.surface), `${baseName(design.model.name)}-${t('design.fileSuffix')}.stl`);
   }
 
+  /** a long run in advanced asks first: estimate, what the finer grid brings, a quicker resolution to use instead */
+  const [longRun, setLongRun] = useState<{ est: number; rec: number; recEst: number; stable: boolean } | null>(null);
+  const runOpts = { buckling, refine, plastic: nl.plastic, geometric: nl.geometric };
+  const [pendingRec, setPendingRec] = useState(false);
+  useEffect(() => {
+    if (!pendingRec) return;
+    setPendingRec(false);
+    run();
+  }, [pendingRec]);
+  function requestRun() {
+    if (advanced && model) {
+      const speed = stored('printcheck.speed', 1);
+      const est = estimateRunSeconds(voxelTarget, runOpts, speed);
+      if (est > LONG_RUN_S) {
+        // the finest resolution that stays near half a minute (at least the slider minimum)
+        let rec = VOXEL_MIN;
+        for (let x = 0; x <= 1.0001; x += 0.005) {
+          const v = voxelsFromSlider(x);
+          if (v < voxelTarget && estimateRunSeconds(v, runOpts, speed) <= LONG_RUN_S / 2) rec = Math.max(rec, v);
+        }
+        const stable = !!ev && accuracyNote(bandShown, ev, 1, true)?.kind === 'stable';
+        setLongRun({ est, rec, recEst: estimateRunSeconds(rec, runOpts, speed), stable });
+        return;
+      }
+    }
+    run();
+  }
+
   function run() {
     const input = checkedInput(false);
     if (!input || !model) return;
@@ -1297,6 +1363,12 @@ export function App() {
       (res) => {
         worker.current = null;
         setRunning(null);
+        // learn this device's speed for the run-time estimate (smoothed)
+        const raw = estimateRunSeconds(res.voxels, runOpts);
+        if (raw > 0.5 && res.seconds > 0) {
+          const old = stored('printcheck.speed', 1);
+          persist('printcheck.speed', Math.min(20, Math.max(0.05, 0.6 * old + 0.4 * (res.seconds / raw))));
+        }
         setStored({ res, ...snapshot });
         resetResultView(res);
         setScreen('result');
@@ -1309,7 +1381,11 @@ export function App() {
     );
   }
 
+  /** cancelling asks first: the work done so far is lost */
+  const [askCancel, setAskCancel] = useState(false);
+  useEffect(() => { if (!running) setAskCancel(false); }, [running]);
   function cancel() {
+    setAskCancel(false);
     worker.current?.terminate();
     worker.current = null;
     runTopo.current = null;
@@ -1524,6 +1600,9 @@ export function App() {
     </section>
   );
 
+  // the section whose tool is active is marked, the others step back
+  const activeSec = tool === 'none' ? null : tool === 'fixed' || tool === 'slide' || tool === 'pin' ? 'supports'
+    : tool === 'bed' ? 'material' : tool === 'keep' ? 'design' : 'loads';
   const editPanel = (
     <>
       {result && !running && (
@@ -1628,7 +1707,7 @@ export function App() {
         {importError && <p class="error">{importError}</p>}
       </section>
 
-      <section class={model ? '' : 'disabled'}>
+      <section class={`${model ? '' : 'disabled'} ${activeSec === 'material' ? 'sec-on' : ''}`}>
         <h2><StepIcon name="material" n={2} />{t('step.material')}</h2>
         <button class="mat-pick" onClick={() => setShowTable(true)} aria-haspopup="dialog">
           <span class="mat-pick-name">{matName(material)}</span>
@@ -1691,7 +1770,7 @@ export function App() {
         )}
       </section>
 
-      <section class={model ? '' : 'disabled'}>
+      <section class={`${model ? '' : 'disabled'} ${activeSec === 'supports' ? 'sec-on' : ''}`}>
         <h2><StepIcon name="supports" n={3} />{t('step.supports')}</h2>
         <p class="muted">{t('support.intro')}</p>
         <div class="tools">
@@ -1721,9 +1800,13 @@ export function App() {
               {SUPPORT_TYPES.map((ty) => <option value={ty}>{t(`support.${ty}` as Key)}</option>)}
             </select>
             {advanced && x.type === 'fixed' && (
-              <span class="axes" title={t('support.axesHelp')}>
+              <span class="axes">
                 {[0, 1, 2].map((a) => (
-                  <button class={`axis ${x.axes[a] ? 'on' : ''}`} aria-pressed={x.axes[a]}
+                  <button class={`axis axis-${'xyz'[a]} ${x.axes[a] ? 'on' : ''}`} aria-pressed={x.axes[a]}
+                    title={t(`support.axisTip.${'xyz'[a]}` as Key)}
+                    onMouseEnter={() => model && viewer.current?.setAxisHint({ origin: regionCentroidNormal(model.mesh, x.triangles).c, axis: a as 0 | 1 | 2 })}
+                    onFocus={() => model && viewer.current?.setAxisHint({ origin: regionCentroidNormal(model.mesh, x.triangles).c, axis: a as 0 | 1 | 2 })}
+                    onMouseLeave={() => viewer.current?.setAxisHint(null)} onBlur={() => viewer.current?.setAxisHint(null)}
                     onClick={() => {
                       const axes = [...x.axes] as [boolean, boolean, boolean];
                       axes[a] = !axes[a];
@@ -1748,7 +1831,7 @@ export function App() {
         {advanced && supports.some((x) => x.type === 'fixed') && <p class="muted small">{t('support.axesHelp')}</p>}
       </section>
 
-      <section class={model ? '' : 'disabled'}>
+      <section class={`${model ? '' : 'disabled'} ${activeSec === 'loads' ? 'sec-on' : ''}`}>
         <h2><StepIcon name="loads" n={4} />{t('step.loads')}</h2>
         <p class="muted">{t('load.intro')}</p>
         <div class="tools">
@@ -1856,16 +1939,16 @@ export function App() {
           <div class="progress">
             <div>{t(`stage.${running.stage}` as Key)}</div>
             <div class="bar"><div style={{ width: `${Math.round(running.fraction * 100)}%` }} /></div>
-            <button onClick={cancel}>{t('run.cancel')}</button>
+            <button onClick={() => setAskCancel(true)}>{t('run.cancel')}</button>
           </div>
         ) : (
-          <button class="primary" disabled={!model} onClick={run}>{storedRes ? t('run.again') : t('run.start')}</button>
+          <button class="primary" disabled={!model} onClick={requestRun}>{storedRes ? t('run.again') : t('run.start')}</button>
         )}
         {runError && <p class="error">{runError}</p>}
       </section>
 
       {advanced && (
-        <section class={`design-sec ${model ? '' : 'disabled'}`}>
+        <section class={`design-sec ${model ? '' : 'disabled'} ${activeSec === 'design' ? 'sec-on' : ''}`}>
           <h2><StepIcon name="run" n={6} />{t('design.title')} <span class="beta">Beta</span> <Info text={t('design.help')} /></h2>
           <div class="res-slider">
             <div class="res-value">{t('design.keep', { p: fmt(topoVol * 100, 0) })}</div>
@@ -1926,7 +2009,7 @@ export function App() {
         </div>
       </header>
       <main>
-        <aside class={showResult ? 'result-mode' : ''}>
+        <aside class={`${showResult ? 'result-mode' : ''} ${activeSec && !showResult ? 'focusing' : ''}`}>
           {assigning ? assignPanel : showResult && result && ev && fieldContext ? (
             <ResultPanel
               result={result}
@@ -1989,8 +2072,8 @@ export function App() {
                 .map((m) => ({ id: m.id, label: matName(m), sub: t(materialGroups([m])[0].label) }))}
               matId={matId} matLabel={matName(material)} onMaterial={setMatId} onMoreMaterials={() => setShowTable(true)}
               isPrintable={(id) => printable(materials.find((m) => m.id === id) ?? material)}
-              printed={printed} setPrinted={setPrinted} setPrintVec={setPrintVec}
-              mode={mode} setMode={setMode} onRun={run}
+              printed={printed} setPrinted={setPrinted} setPrintVec={setPrintVec} circleD={circleD} setCircleD={setCircleD}
+              mode={mode} setMode={setMode} onRun={requestRun}
               verdict={guideVerdict} onEdit={() => setScreen('edit')} onOptimize={advanced ? optimize : null}
               viewFrom={(d) => viewer.current?.viewFrom(d)} onInset={(px) => viewer.current?.setInsetRight(px)} />
           )}
@@ -2010,7 +2093,40 @@ export function App() {
           onClose={() => setShowTable(false)}
         />
       )}
-      {running && <RunningModal run={running} input={runInput.current} topo={runTopo.current} unit={unitK} onCancel={cancel} />}
+      {running && <RunningModal run={running} input={runInput.current} topo={runTopo.current} unit={unitK} onCancel={() => setAskCancel(true)} />}
+      {running && askCancel && (
+        <Confirm title={t('cancel.title')} yes={t('cancel.yes')} no={t('cancel.no')} danger onYes={cancel} onNo={() => setAskCancel(false)}>
+          <p>{t('cancel.text')}</p>
+        </Confirm>
+      )}
+      {longRun && (() => {
+        const dur = (sec: number) => (sec < 90 ? t('long.sec', { n: fmt(Math.max(1, sec), 0) }) : t('long.min', { n: fmt(sec / 60, sec < 600 ? 1 : 0) }));
+        const finer = Math.cbrt(voxelTarget / longRun.rec);
+        const k = (v: number) => `${(v / 1000).toLocaleString(lang)}k`;
+        const close = () => setLongRun(null);
+        return (
+          <div class="modal confirm-back" onClick={close}>
+            <div class="dialog confirm long-run" role="alertdialog" aria-modal="true" aria-label={t('long.title')} onClick={(e) => e.stopPropagation()}>
+              <h2>{t('long.title')}</h2>
+              <div class="long-est">
+                <div><span>{t('long.now', { v: k(voxelTarget) })}</span><strong>≈ {dur(longRun.est)}</strong></div>
+                <div class="rec"><span>{t('long.recLabel', { v: k(longRun.rec) })}</span><strong>≈ {dur(longRun.recEst)}</strong></div>
+              </div>
+              <p>{t('long.gain', { f: fmt(finer, 1) })}</p>
+              {longRun.stable && <p class="ok-note"><Icon name="check" size={14} />{t('long.stable')}</p>}
+              {(nl.plastic || nl.geometric) && <p class="muted small">{t('long.nl')}</p>}
+              <p class="muted small">{t('long.estNote')}</p>
+              <div class="row confirm-actions">
+                <button class="primary" data-long-rec autoFocus onClick={() => { setVoxelTarget(longRun.rec); setLongRun(null); setPendingRec(true); }}>
+                  {t('long.useRec', { v: k(longRun.rec) })}
+                </button>
+                <button data-long-anyway onClick={() => { close(); run(); }}>{t('long.anyway')}</button>
+                <button class="link" onClick={close}>{t('long.back')}</button>
+              </div>
+            </div>
+          </div>
+        );
+      })()}
     </div>
   );
 }

@@ -17,7 +17,7 @@ import { fmt, t, type Key } from '../i18n';
 import { Icon, type IconName } from './icons';
 import type { Vec3 } from '../core/mesh';
 
-export type GuideTool = 'fixed' | 'slide' | 'pin' | 'face' | 'point' | 'bed' | 'none';
+export type GuideTool = 'fixed' | 'slide' | 'pin' | 'face' | 'point' | 'circle' | 'bed' | 'none';
 type Dir = 'down' | 'up' | '+x' | '-x' | '+y' | '-y' | 'normal';
 type SupType = 'fixed' | 'slide' | 'pin';
 
@@ -63,6 +63,9 @@ export interface GuideProps {
   printed: boolean;
   setPrinted: (on: boolean) => void;
   setPrintVec: (v: Vec3) => void;
+  /** diameter of a circle load in mm */
+  circleD: number;
+  setCircleD: (d: number) => void;
   mode: string;
   setMode: (m: 'fast' | 'accurate') => void;
   onRun: () => void;
@@ -81,6 +84,8 @@ interface Option {
   title: string;
   sub?: string;
   act: () => void;
+  /** run on selection (e.g. to preview the choice in the 3D view) */
+  preview?: () => void;
   /** label of the confirm button for this answer (default: "Next") */
   next?: string;
 }
@@ -121,7 +126,7 @@ export function Guide(p: GuideProps) {
   // the answer selected on the current page (null: none yet / the page default)
   const [sel, setSel] = useState<string | null>(null);
   const [supType, setSupType] = useState<SupType>('fixed');
-  const [loadTool, setLoadTool] = useState<'face' | 'point'>('face');
+  const [loadTool, setLoadTool] = useState<'face' | 'point' | 'circle'>('face');
   // the print orientation in words, for the review
   const [bedKey, setBedKey] = useState<Key>('print.asFile');
   // furthest numbered step reached (finished steps stay clickable)
@@ -246,6 +251,8 @@ export function Guide(p: GuideProps) {
   // how the answers are laid out: a yes/no pair (yes left, no right, "don't know" below) or a list
   let layout: 'yesno' | 'list' | 'two' = 'list';
   let preset: string | null = null;
+  // a plain choice: clicking an answer carries it out at once (no confirm button)
+  let instant = false;
   let next: { label: string; disabled?: boolean; onClick: () => void } | null = null;
   const loadIdx = Math.min(cur.n ?? 0, p.loads.length - 1);
   const ld = p.loads[loadIdx];
@@ -289,6 +296,7 @@ export function Guide(p: GuideProps) {
     case 'printed':
       title = t('guide.printed');
       layout = 'yesno';
+      instant = true;
       opts = [
         yes(t('guide.printedYes'), () => { p.setPrinted(true); go('bed'); }, 'printer'),
         no(t('guide.printedNo'), () => { p.setPrinted(false); toSupports(); }),
@@ -297,15 +305,16 @@ export function Guide(p: GuideProps) {
       break;
     case 'bed': {
       const bed = (v: Vec3, k: Key) => () => { p.setPrintVec(v); setBedKey(k); toSupports(); };
+      const show = (v: Vec3) => () => p.setPrintVec(v);
       title = t('guide.bed');
       body = <p>{t('guide.bedText')}</p>;
       layout = 'two';
       opts = [
-        { key: 'file', icon: 'bedUp', title: t('print.asFile'), sub: t('guide.bedAsFile'), act: bed([0, 0, 1], 'print.asFile') },
+        { key: 'file', icon: 'bedUp', title: t('print.asFile'), sub: t('guide.bedAsFile'), act: bed([0, 0, 1], 'print.asFile'), preview: show([0, 0, 1]) },
         { key: 'pick', icon: 'pick', title: t('print.pickFace'), sub: t('guide.bedPickText'), act: () => { p.setTool('bed'); go('bedPick'); } },
-        { key: 'x', icon: 'bedSideX', title: t('print.sideX'), act: bed([1, 0, 0], 'print.sideX') },
-        { key: 'y', icon: 'bedSideY', title: t('print.sideY'), act: bed([0, 1, 0], 'print.sideY') },
-        dunno(t('guide.bedDunno'), bed([0, 0, 1], 'print.asFile')),
+        { key: 'x', icon: 'bedSideX', title: t('print.sideX'), act: bed([1, 0, 0], 'print.sideX'), preview: show([1, 0, 0]) },
+        { key: 'y', icon: 'bedSideY', title: t('print.sideY'), act: bed([0, 1, 0], 'print.sideY'), preview: show([0, 1, 0]) },
+        { ...dunno(t('guide.bedDunno'), bed([0, 0, 1], 'print.asFile')), preview: show([0, 0, 1]) },
       ];
       break;
     }
@@ -324,6 +333,7 @@ export function Guide(p: GuideProps) {
     case 'supType': {
       const choose = (ty: SupType) => () => { setSupType(ty); p.setTool(ty); go('supPick', p.supports.length); };
       title = t(p.supports.length ? 'guide.supTypeMore' : 'guide.supType');
+      instant = true;
       body = <p class="muted small">{t('guide.supTypeText')}</p>;
       opts = [
         ...(['fixed', 'slide', 'pin'] as const).map((ty): Option => ({ key: ty, icon: ty, title: t(`guide.sup.${ty}` as Key), sub: t(`guide.sup.${ty}Text` as Key), act: choose(ty) })),
@@ -353,6 +363,7 @@ export function Guide(p: GuideProps) {
     }
     case 'moreSups':
       title = t('guide.moreSups');
+      instant = true;
       body = <p class="muted small">{t('guide.moreSupsText')}</p>;
       layout = 'yesno';
       opts = [
@@ -370,11 +381,13 @@ export function Guide(p: GuideProps) {
       ];
       break;
     case 'loadType': {
-      const choose = (tool: 'face' | 'point') => () => { setLoadTool(tool); p.setTool(tool); go('loadPick', p.loads.length); };
+      const choose = (tool: 'face' | 'point' | 'circle') => () => { setLoadTool(tool); p.setTool(tool); go('loadPick', p.loads.length); };
       title = t(p.loads.length ? 'guide.loadTypeMore' : 'guide.loadType');
+      instant = true;
       body = <p class="muted small">{t('guide.loadTypeText')}</p>;
       opts = [
         { key: 'face', icon: 'face', title: t('guide.load.face'), sub: t('guide.load.faceText'), act: choose('face') },
+        { key: 'circle', icon: 'circle', title: t('guide.load.circle'), sub: t('guide.load.circleText'), act: choose('circle') },
         { key: 'point', icon: 'point', title: t('guide.load.point'), sub: t('guide.load.pointText'), act: choose('point') },
         dunno(t('guide.loadDunno'), choose('face')),
       ];
@@ -384,7 +397,15 @@ export function Guide(p: GuideProps) {
       title = t('guide.loadPick');
       body = (
         <>
-          <p>{t('guide.loadPickText')}</p>
+          <p>{t(loadTool === 'circle' ? 'guide.loadPickCircle' : 'guide.loadPickText')}</p>
+          {loadTool === 'circle' && (
+            <label class="guide-row">
+              {t('load.diameter')}
+              <input type="number" min={0.1} step={1} style={{ width: '80px' }} value={p.circleD}
+                onInput={(e) => p.setCircleD(Math.max(0.1, +(e.target as HTMLInputElement).value || 0))} />
+              mm
+            </label>
+          )}
           {viewHelp}
         </>
       );
@@ -446,6 +467,7 @@ export function Guide(p: GuideProps) {
     case 'moreLoads':
       title = t('guide.moreLoads');
       layout = 'yesno';
+      instant = true;
       opts = [
         yes(t('guide.moreLoadsYes'), () => go('loadType'), 'loads'),
         no(t('guide.moreLoadsNo'), () => go('review')),
@@ -553,10 +575,10 @@ export function Guide(p: GuideProps) {
 
   const chosen = sel ?? preset;
   const picked = opts?.find((o) => o.key === chosen) ?? null;
-  if (opts) next = { label: picked?.next ?? t('guide.next'), disabled: !picked, onClick: () => picked?.act() };
+  if (opts && !instant) next = { label: picked?.next ?? t('guide.next'), disabled: !picked, onClick: () => picked?.act() };
   const optButton = (o: Option) => (
     <button class={`guide-choice ${o.key === chosen ? 'on' : ''} ${o.key === 'dunno' ? 'dunno' : ''}`} aria-pressed={o.key === chosen}
-      onClick={() => setSel(o.key)} onDblClick={() => o.act()}>
+      onClick={() => { if (instant) { o.act(); return; } setSel(o.key); o.preview?.(); }} onDblClick={() => { if (!instant) o.act(); }}>
       {o.icon && <Icon name={o.icon} size={24} />}
       <span><strong>{o.title}</strong>{o.sub && <small>{o.sub}</small>}</span>
     </button>

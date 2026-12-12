@@ -36,8 +36,14 @@ const res = { bucklingDefault: await bk.isChecked() };
 await page.getByLabel('Plastizität', { exact: false }).check();
 await page.getByLabel('Große Verformungen', { exact: false }).check();
 await page.getByRole('button', { name: 'Berechnen' }).click();
+// a long non-linear run asks first (estimate, recommended resolution)
+await page.locator('.long-run').waitFor({ timeout: 3000 }).catch(() => {});
+res.longRunAsked = await page.locator('.long-run').count() === 1;
+if (res.longRunAsked) await page.locator('[data-long-anyway]').click();
 await page.locator('.result-panel').waitFor({ timeout: 600000 });
 await page.waitForTimeout(400);
+await page.locator('section.bk .fold-btn').click();
+await page.locator('section.nl .fold-btn').click();
 res.bucklingSection = await page.locator('section.bk').count() === 1;
 res.bucklingText = (await page.locator('section.bk').innerText()).replace(/\n+/g, ' | ');
 res.nlSection = await page.locator('section.nl').count() === 1;

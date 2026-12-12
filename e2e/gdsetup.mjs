@@ -13,6 +13,7 @@ const page = await browser.newPage({ viewport: { width: 1400, height: 900 }, loc
 await declineGuide(page);
 const errors = [];
 page.on('pageerror', (e) => errors.push(String(e)));
+page.on('dialog', (d) => d.accept());
 page.on('console', (m) => m.type() === 'error' && errors.push(m.text()));
 await page.goto(url);
 await page.getByRole('button', { name: 'Advanced' }).click();

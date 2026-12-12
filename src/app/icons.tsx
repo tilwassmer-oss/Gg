@@ -45,6 +45,8 @@ const P = {
   moon: 'M20 14.5A8 8 0 0 1 9.5 4a8 8 0 1 0 10.5 10.5Z',
   layers: 'M12 4 20 8l-8 4-8-4 8-4ZM4 12l8 4 8-4',
   chevron: 'M9 6l6 6-6 6',
+  // two arrows swapping sides across a dashed plane
+  flip: 'M12 3v2M12 9v2M12 13v2M12 19v2M8 8 4 12l4 4M4 12h5M16 8l4 4-4 4M20 12h-5',
   range: 'M4 12h16M7 8v8M17 8v8',
   doc: 'M7 3h7l5 5v13H7zM14 3v5h5M10 13h6M10 17h6',
   table: 'M4 5h16v14H4zM4 10h16M4 15h16M10 5v14',

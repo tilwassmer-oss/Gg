@@ -32,6 +32,8 @@ export interface SupportGlyph {
   dir: Vec3;
   /** half size of the symbol (fixed / slide) or half length of the axis line (pin), mm */
   extent: number;
+  /** plain-language tag shown next to the symbol (Essential) */
+  label?: string;
 }
 
 /** design set-up shown over the model (generative design) */
@@ -71,6 +73,8 @@ export interface ResultView {
 export interface SectionView {
   axis: 0 | 1 | 2;
   at: number;
+  /** keep the other half */
+  flip?: boolean;
   /** cut face triangles (9 floats each) and their vertex colours */
   positions: Float32Array;
   colors: Float32Array;
@@ -143,6 +147,16 @@ export class Viewer {
   private resultKey: { positions: Float32Array; indices: Uint32Array } | null = null;
   private floor = new THREE.Group();
   private sectionObject: THREE.Mesh | null = null;
+  /** section plane gizmo: translucent plane, its outline and the drag arrow (not clipped) */
+  private sectionGizmo: THREE.Group | null = null;
+  private sectionHandle: THREE.Object3D | null = null;
+  private sectionSide: { axis: number; s: number } | null = null;
+  private sectionDrag: { at: number; x: number; y: number; px: THREE.Vector2; len: number } | null = null;
+  private lastSection: SectionView | null = null;
+  /** the section plane was dragged to a new position (model coordinates along its axis) */
+  onSectionDrag: ((at: number) => void) | null = null;
+  /** colour of the section plane gizmo (the app accent) */
+  sectionColor = '#0d9488';
   private clip: THREE.Plane[] = [];
   private disposed = false;
   /** a new frame is needed (render on demand) */
@@ -154,6 +168,8 @@ export class Viewer {
   onGrid: ((step: number) => void) | null = null;
   onPick: ((tri: number, point: Vec3) => void) | null = null;
   pickEnabled = false;
+  /** pointer over the model while a tool is active (CSS cursor value; default crosshair) */
+  toolCursor = 'crosshair';
   /** probe picking on the result surface */
   onResultPick: ((verts: [number, number, number], bary: [number, number, number], point: Vec3) => void) | null = null;
   resultPickEnabled = false;
@@ -208,6 +224,10 @@ export class Viewer {
 
     let down: { x: number; y: number } | null = null;
     const el = this.renderer.domElement;
+    // section arrow: grabbed before the orbit controls see the event
+    container.addEventListener('pointerdown', (e) => this.sectionDown(e), { capture: true });
+    window.addEventListener('pointermove', this.sectionMove);
+    window.addEventListener('pointerup', this.sectionUp);
     // brush / lasso: registered in the capture phase so that the orbit controls are switched off before they see
     // the event; a brush stroke that does not start on the model still turns the view
     el.addEventListener('pointerdown', (e) => this.strokeStart(e), { capture: true });
@@ -238,7 +258,7 @@ export class Viewer {
         const ev = this.lastMove;
         if (!ev || this.disposed) return;
         const hit = this.resultPickEnabled ? !!this.resultHit(ev) : this.pickEnabled && this.pickAt(ev) >= 0;
-        el.style.cursor = hit ? 'crosshair' : 'grab';
+        el.style.cursor = hit ? (this.resultPickEnabled ? 'crosshair' : this.toolCursor) : 'grab';
       }, 60);
     });
     this.controls.addEventListener('change', () => (this.dirty = true));
@@ -275,6 +295,8 @@ export class Viewer {
     if (this.idScene) disposeTree(this.idScene);
     this.overlay2d.remove();
     this.controls.dispose();
+    window.removeEventListener('pointermove', this.sectionMove);
+    window.removeEventListener('pointerup', this.sectionUp);
     disposeTree(this.scene);
     this.scene.clear();
     this.renderer.dispose();
@@ -593,7 +615,7 @@ export class Viewer {
       g.computeVertexNormals();
       g.computeBoundingSphere();
       const mesh = new THREE.Mesh(g, new THREE.MeshStandardMaterial({
-        color: this.dark ? '#a78bfa' : '#7c3aed', metalness: 0.05, roughness: 0.6, side: THREE.DoubleSide,
+        color: this.dark ? '#78a6f5' : '#2563eb', metalness: 0.05, roughness: 0.6, side: THREE.DoubleSide,
       }));
       this.design.add(mesh);
     }
@@ -793,7 +815,7 @@ export class Viewer {
   /** Light or dark background and floor grid. */
   setTheme(dark: boolean): void {
     this.dark = dark;
-    this.renderer.setClearColor(dark ? '#12161d' : '#f4f5f7');
+    this.renderer.setClearColor(dark ? '#19191c' : '#f4f5f7');
     if (this.floorMesh) this.buildFloor(this.floorMesh);
     this.repaint();
   }
@@ -834,7 +856,7 @@ export class Viewer {
       g.setAttribute('position', new THREE.Float32BufferAttribute(arr, 3));
       return new THREE.LineSegments(g, new THREE.LineBasicMaterial({ color, transparent: true, opacity, depthWrite: false }));
     };
-    this.floor.add(lines(minor, this.dark ? '#3a4352' : '#9aa3b2', 0.35), lines(majorL, this.dark ? '#566174' : '#6b7486', 0.6));
+    this.floor.add(lines(minor, this.dark ? '#3d3d44' : '#9aa3b2', 0.35), lines(majorL, this.dark ? '#55555e' : '#6b7486', 0.6));
     // small axis cross next to the lower front corner of the model
     const L = step * 2;
     const o = new THREE.Vector3(min[0] - step * 3, min[1] - step * 3, z);
@@ -970,26 +992,38 @@ export class Viewer {
     this.addWeakMarker();
   }
 
-  /** Cut the result open: everything beyond the plane is hidden, the cut face is coloured. */
+  /** Cut the result open: everything beyond the plane is hidden, the cut face is coloured. Like a section analysis
+   * in CAD, the plane is drawn with its outline and an arrow that drags it along its axis. */
   setSection(sec: SectionView | null): void {
     if (this.sectionObject) {
       this.scene.remove(this.sectionObject);
       disposeTree(this.sectionObject);
       this.sectionObject = null;
     }
+    if (this.sectionGizmo) {
+      this.scene.remove(this.sectionGizmo);
+      disposeTree(this.sectionGizmo);
+      this.sectionGizmo = null;
+      this.sectionHandle = null;
+    }
     this.clip.length = 0;
+    this.lastSection = sec;
     if (sec) {
-      // keep the half that is farther from the camera, so the cut face looks towards the viewer
-      // (tiny offset so the cut face itself is not clipped)
-      const s = this.camera.position.getComponent(sec.axis) > sec.at ? -1 : 1;
+      // the kept half is chosen once per axis (the one farther from the camera, so the cut face looks towards the
+      // viewer) and then stays put while the plane moves; "flip" keeps the other one
+      if (!this.sectionSide || this.sectionSide.axis !== sec.axis)
+        this.sectionSide = { axis: sec.axis, s: this.camera.position.getComponent(sec.axis) > sec.at ? -1 : 1 };
+      const s = this.sectionSide.s * (sec.flip ? -1 : 1);
       const n = new THREE.Vector3();
       n.setComponent(sec.axis, s);
+      // (tiny offset so the cut face itself is not clipped)
       this.clip.push(new THREE.Plane(n, -s * sec.at + 1e-4 * this.size));
       const g = new THREE.BufferGeometry();
       g.setAttribute('position', new THREE.BufferAttribute(sec.positions, 3));
       g.setAttribute('color', new THREE.BufferAttribute(sec.colors, 3));
       this.sectionObject = new THREE.Mesh(g, new THREE.MeshBasicMaterial({ vertexColors: true, side: THREE.DoubleSide }));
       this.scene.add(this.sectionObject);
+      this.buildSectionGizmo(sec.axis, sec.at, -s);
     }
     for (const o of [this.object, this.edges, this.resultObject]) {
       if (!o) continue;
@@ -997,7 +1031,91 @@ export class Viewer {
       m.clippingPlanes = this.clip.length ? this.clip : null;
       m.needsUpdate = true;
     }
+    this.dirty = true;
   }
+
+  /** translucent plane a little larger than the model's cross-section, its outline and the drag arrow pointing
+   * to the removed half (dir: +1 or -1 along the axis) */
+  private buildSectionGizmo(axis: number, at: number, dir: number) {
+    const geo = this.object?.geometry;
+    if (!geo) return;
+    if (!geo.boundingBox) geo.computeBoundingBox();
+    const bb = geo.boundingBox!;
+    const [a1, a2] = [0, 1, 2].filter((d) => d !== axis);
+    const pad = this.size * 0.08;
+    const lo = [bb.min.x, bb.min.y, bb.min.z], hi = [bb.max.x, bb.max.y, bb.max.z];
+    const P = (u: number, v: number) => { const p = new THREE.Vector3(); p.setComponent(axis, at); p.setComponent(a1, u); p.setComponent(a2, v); return p; };
+    const u0 = lo[a1] - pad, u1 = hi[a1] + pad, v0 = lo[a2] - pad, v1 = hi[a2] + pad;
+    const corners = [P(u0, v0), P(u1, v0), P(u1, v1), P(u0, v1)];
+    const color = new THREE.Color(this.sectionColor);
+    const group = new THREE.Group();
+    const plane = new THREE.BufferGeometry().setFromPoints([corners[0], corners[1], corners[2], corners[0], corners[2], corners[3]]);
+    const fill = new THREE.Mesh(plane, new THREE.MeshBasicMaterial({ color, transparent: true, opacity: 0.1, side: THREE.DoubleSide, depthWrite: false }));
+    fill.renderOrder = 5;
+    const outline = new THREE.LineLoop(new THREE.BufferGeometry().setFromPoints(corners),
+      new THREE.LineBasicMaterial({ color, transparent: true, opacity: 0.9, depthTest: false }));
+    outline.renderOrder = 6;
+    // arrow in the middle of the plane: shaft and cone, drawn on top
+    const len = this.size * 0.22, r = this.size * 0.018;
+    const handle = new THREE.Group();
+    const mat = new THREE.MeshBasicMaterial({ color, depthTest: false, transparent: true });
+    const shaft = new THREE.Mesh(new THREE.CylinderGeometry(r * 0.35, r * 0.35, len * 0.7, 12), mat);
+    shaft.position.y = len * 0.35;
+    const cone = new THREE.Mesh(new THREE.ConeGeometry(r, len * 0.3, 20), mat);
+    cone.position.y = len * 0.85;
+    // wider invisible grip, so the thin arrow is easy to grab
+    const grip = new THREE.Mesh(new THREE.CylinderGeometry(r * 1.6, r * 1.6, len, 8), new THREE.MeshBasicMaterial({ visible: false }));
+    grip.position.y = len * 0.5;
+    handle.add(shaft, cone, grip);
+    for (const m of [shaft, cone]) m.renderOrder = 7;
+    const d = new THREE.Vector3();
+    d.setComponent(axis, dir);
+    handle.quaternion.setFromUnitVectors(new THREE.Vector3(0, 1, 0), d);
+    handle.position.copy(P((lo[a1] + hi[a1]) / 2, (lo[a2] + hi[a2]) / 2));
+    handle.userData = { axis, dir, len };
+    group.add(fill, outline, handle);
+    this.sectionGizmo = group;
+    this.sectionHandle = handle;
+    this.scene.add(group);
+  }
+
+  private sectionDown(e: PointerEvent) {
+    if (!this.sectionHandle || !this.onSectionDrag || !this.lastSection || e.button !== 0) return;
+    const rect = this.renderer.domElement.getBoundingClientRect();
+    const ndc = new THREE.Vector2(((e.clientX - rect.left) / rect.width) * 2 - 1, -((e.clientY - rect.top) / rect.height) * 2 + 1);
+    const ray = new THREE.Raycaster();
+    ray.setFromCamera(ndc, this.camera);
+    if (!ray.intersectObject(this.sectionHandle, true).length) return;
+    e.stopPropagation();
+    e.preventDefault();
+    // the axis as a screen vector: pixels per model unit along the axis
+    const { axis } = this.sectionHandle.userData as { axis: number };
+    const o = this.sectionHandle.position.clone();
+    const L = this.size * 0.25;
+    const q = o.clone();
+    q.setComponent(axis, q.getComponent(axis) + L);
+    const sp = (v: THREE.Vector3) => { const w = v.clone().project(this.camera); return new THREE.Vector2((w.x + 1) * rect.width / 2, (1 - w.y) * rect.height / 2); };
+    const px = sp(q).sub(sp(o));
+    this.sectionDrag = { at: this.lastSection.at, x: e.clientX, y: e.clientY, px, len: L };
+    this.controls.enabled = false;
+    this.renderer.domElement.style.cursor = 'grabbing';
+  }
+
+  private sectionMove = (e: PointerEvent) => {
+    const dr = this.sectionDrag;
+    if (!dr || !this.onSectionDrag) return;
+    const l2 = dr.px.lengthSq();
+    if (l2 < 1e-6) return;
+    const t = ((e.clientX - dr.x) * dr.px.x + (e.clientY - dr.y) * dr.px.y) / l2;
+    this.onSectionDrag(dr.at + t * dr.len);
+  };
+
+  private sectionUp = () => {
+    if (!this.sectionDrag) return;
+    this.sectionDrag = null;
+    this.controls.enabled = true;
+    this.renderer.domElement.style.cursor = 'grab';
+  };
 
   private supportGlyph(gl: SupportGlyph): THREE.Object3D {
     const n = new THREE.Vector3(...gl.dir).normalize();
@@ -1013,6 +1131,15 @@ export class Viewer {
       // dashed axis line through the hole, a little longer than the hole
       const L = a * 1.25, k = 14;
       for (let i = 0; i < k; i += 2) seg(o.clone().addScaledVector(n, -L + (2 * L * i) / k), o.clone().addScaledVector(n, -L + (2 * L * (i + 1)) / k));
+      // rotation arrow around the axis at one end: "can turn around the bolt"
+      const R = Math.max(a * 0.5, this.size * 0.035), c = o.clone().addScaledVector(n, L * 1.05), m = 28;
+      const ring = (ph: number) => c.clone().addScaledVector(u, R * Math.cos(ph)).addScaledVector(v, R * Math.sin(ph));
+      const end = 1.6 * Math.PI;
+      for (let i = 0; i < m; i++) seg(ring((end * i) / m), ring((end * (i + 1)) / m));
+      const tip = ring(end), back = ring(end - 0.35);
+      const tan = tip.clone().sub(back).normalize(), rad = tip.clone().sub(c).normalize();
+      seg(tip, tip.clone().addScaledVector(tan, -R * 0.35).addScaledVector(rad, R * 0.25));
+      seg(tip, tip.clone().addScaledVector(tan, -R * 0.35).addScaledVector(rad, -R * 0.25));
     } else {
       const d = a * 0.08; // small gap off the surface
       const sq = [P(-a, -a, d), P(a, -a, d), P(a, a, d), P(-a, a, d)];
@@ -1024,9 +1151,15 @@ export class Viewer {
           seg(P(t, -a, d), P(t - a * 0.35, -a, d + a * 0.35));
           seg(P(t, a, d), P(t - a * 0.35, a, d + a * 0.35));
         }
-        for (let i = 1; i < 6; i++) {
-          const t = -a + (2 * a * i) / 6;
-          seg(P(-a, t, d), P(a, t, d));
+        // screw heads on the plate: "screwed or glued on"
+        for (const [cu, cv] of [[-0.55, -0.55], [0.55, -0.55], [0.55, 0.55], [-0.55, 0.55]]) {
+          const rr = a * 0.16, m = 14;
+          for (let i = 0; i < m; i++) {
+            const p0 = (2 * Math.PI * i) / m, p1 = (2 * Math.PI * (i + 1)) / m;
+            seg(P(a * cu + rr * Math.cos(p0), a * cv + rr * Math.sin(p0), d), P(a * cu + rr * Math.cos(p1), a * cv + rr * Math.sin(p1), d));
+          }
+          seg(P(a * cu - rr * 0.7, a * cv, d), P(a * cu + rr * 0.7, a * cv, d));
+          seg(P(a * cu, a * cv - rr * 0.7, d), P(a * cu, a * cv + rr * 0.7, d));
         }
       } else {
         // rollers between the plate and a ground line
@@ -1039,6 +1172,13 @@ export class Viewer {
           }
         }
         seg(P(-a, 0, d + 2 * r), P(a, 0, d + 2 * r));
+        // double arrow on the plate: "can slide along the surface"
+        const h = a * 0.18;
+        seg(P(-a * 0.7, a * 0.55, d), P(a * 0.7, a * 0.55, d));
+        for (const sgn of [-1, 1]) {
+          seg(P(sgn * a * 0.7, a * 0.55, d), P(sgn * (a * 0.7 - h), a * 0.55 + h * 0.7, d));
+          seg(P(sgn * a * 0.7, a * 0.55, d), P(sgn * (a * 0.7 - h), a * 0.55 - h * 0.7, d));
+        }
         for (let i = 0; i <= 5; i++) {
           const t = -a + (2 * a * i) / 5;
           seg(P(t, 0, d + 2 * r), P(t - a * 0.25, 0, d + 2 * r + a * 0.25));
@@ -1048,7 +1188,13 @@ export class Viewer {
     const g = new THREE.BufferGeometry().setFromPoints(pts);
     const lines = new THREE.LineSegments(g, new THREE.LineBasicMaterial({ color: gl.color, depthTest: gl.type !== 'pin' }));
     lines.renderOrder = 4;
-    return lines;
+    if (!gl.label) return lines;
+    const group = new THREE.Group();
+    group.add(lines);
+    const tag = this.tagSprite(gl.label, gl.color);
+    tag.position.copy(gl.type === 'pin' ? o.clone().addScaledVector(n, a * 1.25).addScaledVector(u, this.size * 0.06) : P(0, 0, a * 0.9));
+    group.add(tag);
+    return group;
   }
 
   private clearOverlay(onlyMarker = false) {
@@ -1063,35 +1209,37 @@ export class Viewer {
   private addWeakMarker() {
     const wp = this.result?.weakPoint;
     if (!wp) return;
-    // calm target mark of constant screen size: thin ring with four ticks and a small centre dot, each line with a
-    // light halo so it reads on every colour; open in the middle, so the colours at the spot stay visible
+    // map pin of constant screen size whose tip sits on the spot, so the colours there stay visible; the head
+    // carries the zig-zag "break" of the BreakPoint logo. A white rim and a soft shadow make it read on every colour.
     const canvas = document.createElement('canvas');
-    const S = 256, c = S / 2;
+    const S = 256, cx = S / 2, cy = 92, r = 62, tipY = 236;
     canvas.width = canvas.height = S;
     const ctx = canvas.getContext('2d')!;
-    ctx.lineCap = 'round';
-    const shape = () => {
+    const phi = Math.acos(r / (tipY - cy));
+    const pin = () => {
       ctx.beginPath();
-      ctx.arc(c, c, 70, 0, Math.PI * 2);
-      for (const [dx, dy] of [[1, 0], [-1, 0], [0, 1], [0, -1]]) {
-        ctx.moveTo(c + dx * 52, c + dy * 52);
-        ctx.lineTo(c + dx * 92, c + dy * 92);
-      }
+      ctx.arc(cx, cy, r, Math.PI / 2 + phi, Math.PI / 2 - phi);
+      ctx.lineTo(cx, tipY);
+      ctx.closePath();
     };
-    ctx.strokeStyle = 'rgba(255,255,255,0.92)';
-    ctx.lineWidth = 11;
-    shape(); ctx.stroke();
-    ctx.strokeStyle = '#be123c';
-    ctx.lineWidth = 5;
-    shape(); ctx.stroke();
-    ctx.beginPath(); ctx.arc(c, c, 10, 0, Math.PI * 2);
-    ctx.fillStyle = '#be123c'; ctx.fill();
-    ctx.lineWidth = 4; ctx.strokeStyle = 'rgba(255,255,255,0.92)'; ctx.stroke();
+    ctx.lineJoin = 'round';
+    ctx.lineCap = 'round';
+    ctx.shadowColor = 'rgba(0,0,0,0.35)';
+    ctx.shadowBlur = 14;
+    ctx.shadowOffsetY = 4;
+    pin(); ctx.fillStyle = '#ffffff'; ctx.fill();
+    ctx.shadowColor = 'transparent';
+    ctx.lineWidth = 14; ctx.strokeStyle = '#ffffff'; pin(); ctx.stroke();
+    pin(); ctx.fillStyle = '#d6293e'; ctx.fill();
+    ctx.beginPath();
+    ctx.moveTo(cx - 36, cy + 16); ctx.lineTo(cx - 12, cy - 10); ctx.lineTo(cx + 6, cy + 8); ctx.lineTo(cx + 36, cy - 22);
+    ctx.lineWidth = 11; ctx.strokeStyle = '#ffffff'; ctx.stroke();
     const tex = new THREE.CanvasTexture(canvas);
     tex.colorSpace = THREE.SRGBColorSpace;
     tex.anisotropy = 4;
     const sprite = new THREE.Sprite(new THREE.SpriteMaterial({ map: tex, depthTest: false, transparent: true, sizeAttenuation: false }));
-    sprite.scale.setScalar(0.085);
+    sprite.scale.setScalar(0.075);
+    sprite.center.set(0.5, (S - tipY) / S);
     sprite.renderOrder = 10;
     sprite.position.set(...this.displaced(wp));
     sprite.userData.kind = 'weak';
@@ -1192,6 +1340,68 @@ export class Viewer {
       this.probes.add(g);
     }
   }
+
+  /** small rounded tag with text in a given colour, constant size on screen, drawn on top */
+  private tagSprite(text: string, color: string): THREE.Sprite {
+    const canvas = document.createElement('canvas');
+    const ctx = canvas.getContext('2d')!;
+    const font = '600 30px system-ui, -apple-system, sans-serif';
+    ctx.font = font;
+    const w = Math.ceil(ctx.measureText(text).width) + 32, h = 48;
+    canvas.width = w; canvas.height = h;
+    ctx.font = font;
+    ctx.fillStyle = color;
+    ctx.beginPath();
+    ctx.roundRect(1, 1, w - 2, h - 2, 14);
+    ctx.fill();
+    ctx.strokeStyle = 'rgba(255,255,255,0.9)';
+    ctx.lineWidth = 2;
+    ctx.stroke();
+    ctx.fillStyle = '#fff';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillText(text, w / 2, h / 2 + 1);
+    const tex = new THREE.CanvasTexture(canvas);
+    tex.colorSpace = THREE.SRGBColorSpace;
+    const sprite = new THREE.Sprite(new THREE.SpriteMaterial({ map: tex, depthTest: false, transparent: true, sizeAttenuation: false }));
+    const H = 0.034;
+    sprite.scale.set((H * w) / h, H, 1);
+    sprite.center.set(0.5, 0);
+    sprite.renderOrder = 9;
+    return sprite;
+  }
+
+  /** big double arrow along one axis through a point, in the colour of that axis (help for the axis toggles) */
+  setAxisHint(hint: { origin: Vec3; axis: 0 | 1 | 2 } | null): void {
+    if (this.axisHint) {
+      this.scene.remove(this.axisHint);
+      disposeTree(this.axisHint);
+      this.axisHint = null;
+    }
+    if (hint) {
+      const color = ['#e03131', '#2f9e44', '#1c7ed6'][hint.axis];
+      const d = new THREE.Vector3();
+      d.setComponent(hint.axis, 1);
+      const L = this.size * 0.35, o = new THREE.Vector3(...hint.origin);
+      const group = new THREE.Group();
+      for (const sgn of [1, -1]) {
+        const arrow = new THREE.ArrowHelper(d.clone().multiplyScalar(sgn), o, L, color, L * 0.22, L * 0.12);
+        arrow.traverse((c) => {
+          const m = (c as THREE.Mesh).material as THREE.Material | undefined;
+          if (m) { m.depthTest = false; m.transparent = true; }
+          c.renderOrder = 13;
+        });
+        group.add(arrow);
+      }
+      const tag = this.tagSprite('XYZ'[hint.axis], color);
+      tag.position.copy(o).addScaledVector(d, L * 1.08);
+      group.add(tag);
+      this.axisHint = group;
+      this.scene.add(group);
+    }
+    this.dirty = true;
+  }
+  private axisHint: THREE.Group | null = null;
 
   screenshot(): string {
     this.renderer.render(this.scene, this.camera);

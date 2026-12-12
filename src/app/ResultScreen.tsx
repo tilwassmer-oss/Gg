@@ -28,7 +28,7 @@ export interface ViewState {
   trueScale: boolean;
   /** show supports and load arrows on the result */
   showBC: boolean;
-  section: { axis: Axis; at: number } | null;
+  section: { axis: Axis; at: number; flip?: boolean } | null;
   /** manual colour range, null = automatic */
   scale: { min: number; max: number } | null;
   probeMode: boolean;
@@ -171,8 +171,15 @@ export function describeResult(res: PublicResult, ev: Evaluation, view: ViewStat
   const rf = ev.recommendedFactor;
   const rec = rf === null || !Number.isFinite(rf) || hf === null || !Number.isFinite(hf) || ev.failsUnderOwnWeight ? null
     : ev.recommendedKg !== null && inForce ? t('result.recForce', { v: fmtForce(ev.recommendedKg, unit) }) : t('result.recFactor', { v: fmt(rf * 100, 0) });
+  // the same three figures as bare values for the figure tiles of the result panel
+  const tiles = {
+    expected: expected === null ? null : ev.expectedKg !== null && inForce ? fmtForce(ev.expectedKg, unit) : `${fmt(xf! * 100, 0)} %`,
+    allowed: breakAt === null ? null : ev.holdsKg !== null && inForce ? fmtForce(ev.holdsKg, unit) : `${fmt(hf! * 100, 0)} %`,
+    rec: rec === null ? null : ev.recommendedKg !== null && inForce ? fmtForce(ev.recommendedKg, unit) : `${fmt(rf! * 100, 0)} %`,
+    basis: t(basisKey),
+  };
   return {
-    load, times, vkey, inForce, breakAt, rec, expected,
+    load, times, vkey, inForce, breakAt, rec, expected, tiles,
     title: t(`verdict.${vkey}` as Key),
     text: t(`verdict.${vkey}Text` as Key, { f: fmt(times, times < 10 ? 1 : 0), p: fmt((vkey === 'breaks' ? xTimes : times) * 100, 0) }),
   };
@@ -217,8 +224,6 @@ export function ResultPanel(props: {
   // limit loads in kg/N for pure force cases, otherwise as a factor in %
   const inForce = sel !== 'envelope' && caseInfo.hasLoad && caseInfo.totalKg > 0 && caseInfo.torqueNmm === 0;
   const anyLoad = cases.some((c) => c.hasLoad);
-  const [tab, setTab] = useState<'values' | 'probes' | 'reactions' | 'details' | null>(null);
-  const [showValues, setShowValues] = useState(false);
   const [showAllMat, setShowAllMat] = useState(false);
   const [allCategories, setAllCategories] = useState(false);
   const scen = { limits: props.limits, caseIndex: sel, factor: view.factor, printDir: props.printVec };
@@ -246,8 +251,16 @@ export function ResultPanel(props: {
   const sfHi = ub ? (ub.lo > 0 ? 1 / ub.lo : Infinity) : null;
   const half = Math.abs(props.limits.green - 2) < 1e-9;
   const loadText = () => desc.load;
-  const breakText = () => desc.breakAt;
-  const recText = () => desc.rec;
+  // warnings collected below the verdict instead of inside it
+  const notes: preact.ComponentChildren[] = res.warnings.map((w) => w === 'unmapped' ? (
+    <>
+      {t('warn.unmapped', { pct: fmt((res.unmapped?.share ?? 0) * 100, 1), h: fmt(res.voxelSize / 2, 2) })}{' '}
+      {res.unmapped && (
+        <label class="check inline"><input type="checkbox" checked={props.showUnmapped} onChange={(e) => props.onShowUnmapped((e.target as HTMLInputElement).checked)} /> {t('warn.unmappedShow')}</label>
+      )}
+    </>
+  ) : t(`warn.${w}` as Key));
+  if (bigDeform > BIG_DEFORM) notes.push(t('result.bigDeform', { pct: fmt(bigDeform * 100, 0) }));
   const valuesTable = (
     <section>
       <table class="values">
@@ -299,68 +312,100 @@ export function ResultPanel(props: {
         <p class="verdict-text">
           {desc.text}
         </p>
-        {breakText() && (
-          <div class="limits">
-            {desc.expected && (
-              <div class="limit-row"><span class="limit-ic break"><Icon name="warn" size={14} /></span><span>{desc.expected}</span>
-                <Info text={help('result.expectedHelp', !advanced)} /></div>
+        {desc.tiles.allowed && (
+          <div class="figures">
+            {desc.tiles.rec && (
+              <div class="figure rec">
+                <span class="fig-label">{t('result.tile.rec')}<Info text={half ? help('result.recHelpHalf', !advanced) : help('result.recHelp', !advanced, { g: fmt(props.limits.green, 1) })} /></span>
+                <strong>{desc.tiles.rec}</strong>
+              </div>
             )}
-            <div class="limit-row"><span class="limit-ic allow"><Icon name="range" size={14} /></span><span>{breakText()}</span>
-              <Info text={help('result.allowedHelp', !advanced, { r: fmt(props.material.reduction, 2) })} /></div>
-            {recText() && (
-              <div class="limit-row"><span class="limit-ic ok"><Icon name="check" size={14} /></span><span>{recText()}</span>
-                <Info text={half ? help('result.recHelpHalf', !advanced) : help('result.recHelp', !advanced, { g: fmt(props.limits.green, 1) })} /></div>
+            <div class="figure allow">
+              <span class="fig-label">{t('result.tile.allowed')}<Info text={help('result.allowedHelp', !advanced, { r: fmt(props.material.reduction, 2) })} /></span>
+              <strong>{desc.tiles.allowed}</strong>
+            </div>
+            {desc.tiles.expected && (
+              <div class="figure break">
+                <span class="fig-label">{t('result.tile.expected')}<Info text={help('result.expectedHelp', !advanced)} align="right" /></span>
+                <strong>{desc.tiles.expected}</strong>
+              </div>
             )}
           </div>
         )}
         {accuracy()}
-        {sel === 'envelope' && <p class="muted">{t('cases.governing', { n: cases[ev.caseIndex].name })}</p>}
+        {sel === 'envelope' && <p class="muted small">{t('cases.governing', { n: cases[ev.caseIndex].name })}</p>}
         {ev.governing === 'layer' && <p class="warn">{t('layer.governs')}</p>}
         {ev.governing === 'buckling' && <p class="warn">{t('bk.governs')}</p>}
         {ev.basis === 'nonlinear' && ev.governing !== 'buckling' && <p class="muted small">{t('result.nlBasis')}</p>}
-        {res.warnings.map((w) => w === 'unmapped' ? (
-          <p class="warn">
-            {t('warn.unmapped', { pct: fmt((res.unmapped?.share ?? 0) * 100, 1), h: fmt(res.voxelSize / 2, 2) })}{' '}
-            {res.unmapped && (
-              <label class="check inline"><input type="checkbox" checked={props.showUnmapped} onChange={(e) => props.onShowUnmapped((e.target as HTMLInputElement).checked)} /> {t('warn.unmappedShow')}</label>
-            )}
-          </p>
-        ) : <p class="warn">{t(`warn.${w}` as Key)}</p>)}
-        {bigDeform > BIG_DEFORM && <p class="warn">{t('result.bigDeform', { pct: fmt(bigDeform * 100, 0) })}</p>}
-        <p class="hint"><span class="ring" /> {t('result.weak')}</p>
       </section>
 
-      {anyLoad && (d.buckling || d.nonlinear) && <ChecksSection d={d} ev={ev} unit={unit} material={props.material} printVec={props.printVec} advanced={advanced} />}
+      {notes.length > 0 && (
+        <ul class="notes">
+          {notes.map((n) => <li><Icon name="warn" size={14} /><span>{n}</span></li>)}
+        </ul>
+      )}
+
+      {advanced && anyLoad && (d.buckling || d.nonlinear) && <ChecksSection d={d} ev={ev} unit={unit} material={props.material} printVec={props.printVec} advanced={advanced} />}
 
       {d.buckling && anyLoad && <BucklingSection d={d} ev={ev} view={view} onView={props.onView} unit={unit} material={props.material} advanced={advanced} />}
 
       {d.nonlinear && <NonlinearSection d={d} view={view} onView={props.onView} unit={unit} material={props.material} printVec={props.printVec} advanced={advanced} />}
 
-      {advanced && (
-        <div class="tabs" role="tablist">
-          {(['values', 'probes', 'reactions', 'details'] as const).map((k) => (
-            <button role="tab" class={tab === k ? 'on' : ''} aria-selected={tab === k} onClick={() => setTab(tab === k ? null : k)}>{t(`tab.${k}` as Key)}</button>
-          ))}
-        </div>
-      )}
-
-      {!advanced && (
-        <button class={`disclose ${showValues ? 'open' : ''}`} aria-expanded={showValues} onClick={() => setShowValues(!showValues)}>
-          {t('result.showValues')}
-        </button>
-      )}
-      {((!advanced && showValues) || (advanced && tab === 'values')) && valuesTable}
-
-      {advanced && tab === 'probes' && (
-        <ProbeTab {...props} />
-      )}
-
-      {advanced && tab === 'reactions' && (
-        <ReactionTab {...props} />
-      )}
-
-      {advanced && tab === 'details' && (
+      {parts.length > 0 ? (
         <section>
+          <h3>{t('parts.title')} <Info text={help('parts.help', !advanced)} /></h3>
+          <table class="compare parts">
+            <tbody>
+              <tr class="current"><td>{t('parts.main')}</td><td>{matName(props.material)}</td></tr>
+              {parts.map((p) => <tr><td>{p.name}</td><td>{matName(p.material)}</td></tr>)}
+            </tbody>
+          </table>
+        </section>
+      ) : (
+        <Fold cls="compare-fold" title={d.nonlinear ? t('compare.titleLinear') : t('compare.title')} info={help('compare.help', !advanced)}
+          summary={t('compare.sum', { n: rows.length - 1 })}>
+        {d.nonlinear && <p class="muted small">{t('compare.nlNote', { m: matName(props.material) })}</p>}
+        <table class="compare">
+          <thead>
+            <tr><th>{t('material.name')}</th><th>{advanced ? t('compare.sf') : t('compare.reserve')}</th><th>{t('compare.holds')}</th><th>{t('compare.disp')}</th></tr>
+          </thead>
+          <tbody>
+            {rows.filter((r) => showAllMat || r.material.id === props.material.id).map((r) => (
+              <tr class={`${r.material.id === props.material.id ? 'current' : ''}`} title={t('compare.pick')} onClick={() => props.onMaterial(r.material.id)}>
+                <td><span class={`chip mark ${r.rating}`} title={t(`verdict.${r.rating}` as Key)}><Icon name={RATING_ICON[r.rating]} size={10} /></span>{matName(r.material)}</td>
+                <td>{advanced ? fmtSf(r.safetyFactor) : r.holdsFactor !== null && Number.isFinite(r.holdsFactor) ? `${fmt(r.holdsFactor, 1)}×` : fmtSf(r.safetyFactor)}</td>
+                <td>{r.holdsFactor === null ? '–' : r.failsUnderOwnWeight ? '0' : !Number.isFinite(r.holdsFactor) ? '∞'
+                  : r.holdsKg !== null && inForce ? fmtForce(r.holdsKg, unit) : `${fmt(r.holdsFactor * 100, 0)} %`}</td>
+                <td>{fmt(r.maxDisplacement, 2)} mm</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+        <button class={`disclose ${showAllMat ? 'open' : ''}`} aria-expanded={showAllMat} onClick={() => setShowAllMat(!showAllMat)}>
+          {showAllMat ? t('compare.less') : t('compare.more', { n: rows.length - 1 })}
+        </button>
+        {showAllMat && props.materials.some((m) => m.category !== props.material.category) && (
+          <label class="check small"><input type="checkbox" checked={allCategories}
+            onChange={(e) => setAllCategories((e.target as HTMLInputElement).checked)} />{t('compare.allCategories')}</label>
+        )}
+        </Fold>
+      )}
+
+      <Fold cls="values-fold" title={t('result.showValues')} summary={`${fmt(ev.maxStress, 1)} MPa · ${fmt(ev.maxDisplacement, 2)} mm`}>
+        {valuesTable}
+      </Fold>
+      {advanced && (
+        <Fold cls="probes-fold" title={t('tab.probes')} summary={props.probes.length ? String(props.probes.length) : undefined}>
+          <ProbeTab {...props} />
+        </Fold>
+      )}
+      {advanced && (
+        <Fold cls="reactions-fold" title={t('tab.reactions')}>
+          <ReactionTab {...props} />
+        </Fold>
+      )}
+      {advanced && (
+        <Fold cls="details-fold" title={t('tab.details')} summary={`${fmt(res.seconds, 1)} s`}>
           <table class="values">
             <tbody>
               <tr><td>{t('details.voxels')}</td><td>{res.voxels.toLocaleString()}</td></tr>
@@ -388,47 +433,7 @@ export function ResultPanel(props: {
           </table>
           <h3>{t('conv.title')} <Info text={t('conv.help')} /></h3>
           {props.band && <ConvTable band={props.band} />}
-        </section>
-      )}
-
-      {parts.length > 0 ? (
-        <section>
-          <h3>{t('parts.title')} <Info text={help('parts.help', !advanced)} /></h3>
-          <table class="compare parts">
-            <tbody>
-              <tr class="current"><td>{t('parts.main')}</td><td>{matName(props.material)}</td></tr>
-              {parts.map((p) => <tr><td>{p.name}</td><td>{matName(p.material)}</td></tr>)}
-            </tbody>
-          </table>
-        </section>
-      ) : (
-      <section>
-        <h3>{d.nonlinear ? t('compare.titleLinear') : t('compare.title')} <Info text={help('compare.help', !advanced)} /></h3>
-        {d.nonlinear && <p class="muted small">{t('compare.nlNote', { m: matName(props.material) })}</p>}
-        <table class="compare">
-          <thead>
-            <tr><th>{t('material.name')}</th><th>{advanced ? t('compare.sf') : t('compare.reserve')}</th><th>{t('compare.holds')}</th><th>{t('compare.disp')}</th></tr>
-          </thead>
-          <tbody>
-            {rows.filter((r) => showAllMat || r.material.id === props.material.id).map((r) => (
-              <tr class={`${r.material.id === props.material.id ? 'current' : ''}`} title={t('compare.pick')} onClick={() => props.onMaterial(r.material.id)}>
-                <td><span class={`chip mark ${r.rating}`} title={t(`verdict.${r.rating}` as Key)}><Icon name={RATING_ICON[r.rating]} size={10} /></span>{matName(r.material)}</td>
-                <td>{advanced ? fmtSf(r.safetyFactor) : r.holdsFactor !== null && Number.isFinite(r.holdsFactor) ? `${fmt(r.holdsFactor, 1)}×` : fmtSf(r.safetyFactor)}</td>
-                <td>{r.holdsFactor === null ? '–' : r.failsUnderOwnWeight ? '0' : !Number.isFinite(r.holdsFactor) ? '∞'
-                  : r.holdsKg !== null && inForce ? fmtForce(r.holdsKg, unit) : `${fmt(r.holdsFactor * 100, 0)} %`}</td>
-                <td>{fmt(r.maxDisplacement, 2)} mm</td>
-              </tr>
-            ))}
-          </tbody>
-        </table>
-        <button class={`disclose ${showAllMat ? 'open' : ''}`} aria-expanded={showAllMat} onClick={() => setShowAllMat(!showAllMat)}>
-          {showAllMat ? t('compare.less') : t('compare.more', { n: rows.length - 1 })}
-        </button>
-        {showAllMat && props.materials.some((m) => m.category !== props.material.category) && (
-          <label class="check small"><input type="checkbox" checked={allCategories}
-            onChange={(e) => setAllCategories((e.target as HTMLInputElement).checked)} />{t('compare.allCategories')}</label>
-        )}
-      </section>
+        </Fold>
       )}
 
       <section class="actions">
@@ -506,8 +511,7 @@ function BucklingSection(props: {
   const amount = (f: number) => (inForce ? fmtForce(f * info.totalKg, props.unit) : `${fmt(f * 100, 0)} %`);
   const f = ev.bucklingFactor;
   return (
-    <section class="bk">
-      <h3>{t('bk.title')} <Info text={help('bk.help', !props.advanced)} /></h3>
+    <Fold cls="bk" title={t('bk.title')} summary={f === null ? '–' : amount(f)} info={help('bk.help', !props.advanced)}>
       {f === null ? <p class="muted">{t('bk.none')}</p> : (
         <>
           <p>{t('bk.critical', { v: amount(f) })}</p>
@@ -516,7 +520,7 @@ function BucklingSection(props: {
           {view.bkMode && <p class="muted small">{t('bk.modeNote')}</p>}
         </>
       )}
-    </section>
+    </Fold>
   );
 }
 
@@ -547,8 +551,8 @@ function NonlinearSection(props: {
   const step = sel !== null ? nl.steps[sel] : null;
   const stepPt = step ? pts.reduce((b, c) => (Math.abs(c.factor - step.factor) < Math.abs(b.factor - step.factor) ? c : b), pts[0]) : null;
   return (
-    <section class="nl">
-      <h3>{t('nl.title')} <Info text={help('nl.help', !props.advanced)} /></h3>
+    <Fold cls="nl" title={t('nl.title')} summary={nl.failure === 'ownWeight' ? amount(0) : nl.failFactor === null || nl.failure === 'none' ? `> ${amount(last?.factor ?? 0)}` : amount(nl.failFactor)}
+      info={help('nl.help', !props.advanced)}>
       <p class={`nl-fail ${nl.failure}`}><Icon name={nl.failure === 'none' ? 'check' : 'warn'} size={14} />{failText}
         {nl.failure === 'collapse' && <Info text={t('nl.collapseHelp')} />}</p>
       {nl.bracket && nl.failFactor !== null && <p class="muted small">{t('nl.bracket', { lo: amount(nl.bracket[0]), hi: amount(nl.bracket[1]) })} <Info text={t('nl.bracketHelp')} /></p>}
@@ -580,7 +584,7 @@ function NonlinearSection(props: {
         </label>
       )}
       {sel !== null && <p class="muted small">{t('nl.stepNote')}</p>}
-    </section>
+    </Fold>
   );
 }
 
@@ -770,9 +774,16 @@ export function ViewBar(props: {
           <Info text={help('view.sectionHelp', !advanced)} />
         </div>
         {sec && (
-          <input class="section-slider" type="range" min={lo} max={hi} step={(hi - lo) / 400} value={sec.at}
-            aria-label={t('view.sectionPos')}
-            onInput={(e) => set({ section: { ...sec, at: +(e.target as HTMLInputElement).value } })} />
+          <div class="seg section-ctl" title={t('view.sectionDrag')}>
+            <input class="section-slider" type="range" min={lo} max={hi} step={(hi - lo) / 400} value={sec.at}
+              aria-label={t('view.sectionPos')}
+              onInput={(e) => set({ section: { ...sec, at: +(e.target as HTMLInputElement).value } })} />
+            <input class="section-at" type="number" step={+((hi - lo) / 50).toPrecision(1)} value={+sec.at.toFixed(2)} aria-label={t('view.sectionPos')}
+              onChange={(e) => set({ section: { ...sec, at: Math.min(hi, Math.max(lo, +(e.target as HTMLInputElement).value)) } })} />
+            <span class="seg-label">mm</span>
+            <button class="with-ic" title={t('view.sectionFlip')} aria-label={t('view.sectionFlip')}
+              onClick={() => set({ section: { ...sec, flip: !sec.flip } })}><Icon name="flip" size={15} /></button>
+          </div>
         )}
         {advanced && (
           <button class={`seg probe-btn with-ic ${view.probeMode ? 'on' : ''}`} onClick={() => set({ probeMode: !view.probeMode })}>
@@ -800,6 +811,7 @@ export function ViewBar(props: {
               <div class="lg-allow">{props.multiMaterial ? t('legend.allowablePerMaterial')
                 : t(props.allowable > max ? 'legend.allowableAbove' : 'legend.allowable', { v: fmt(props.allowable, 1) })}</div>
             )}
+            <div class="legend-opt"><WeakPin />{t('result.weak')}</div>
             {props.hasExcluded && !['disp', 'ux', 'uy', 'uz'].includes(view.field) && (
               <div class="legend-opt"><span class="chip excluded" />{t('legend.excluded')}<Info text={help('legend.excludedHelp', !advanced)} align="right" up /></div>
             )}
@@ -819,5 +831,33 @@ export function ViewBar(props: {
         )}
       </div>
     </>
+  );
+}
+
+/** the weak-point pin of the 3D view, as a small legend symbol */
+function WeakPin() {
+  return (
+    <svg class="weak-pin" viewBox="0 0 24 24" width="16" height="16" aria-hidden="true">
+      <path d="M12 22.5 5.6 13.4A7.6 7.6 0 1 1 18.4 13.4Z" fill="#d6293e" stroke="#fff" stroke-width="1.4" stroke-linejoin="round" />
+      <path d="M7.8 10.6 10.4 7.8 12.4 9.8 15.8 6.4" fill="none" stroke="#fff" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" />
+    </svg>
+  );
+}
+
+/** a collapsible block of the result panel: a header line with title and short summary, the content below */
+function Fold(p: { title: string; summary?: preact.ComponentChildren; info?: string; cls?: string; open?: boolean; children: preact.ComponentChildren }) {
+  const [open, setOpen] = useState(!!p.open);
+  return (
+    <section class={`fold ${open ? 'open' : ''} ${p.cls ?? ''}`}>
+      <div class="fold-head">
+        <button class="fold-btn" aria-expanded={open} onClick={() => setOpen(!open)}>
+          <Icon name="chevron" size={14} />
+          <span class="fold-title">{p.title}</span>
+          {p.summary !== undefined && p.summary !== null && <span class="fold-sum">{p.summary}</span>}
+        </button>
+        {p.info && <Info text={p.info} align="right" />}
+      </div>
+      {open && <div class="fold-body">{p.children}</div>}
+    </section>
   );
 }

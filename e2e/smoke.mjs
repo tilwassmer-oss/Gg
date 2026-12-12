@@ -59,6 +59,7 @@ await page.getByRole('button', { name: /Messwerte/ }).click();
 const valuesShown = (await page.locator('table.values').count()) === 1;
 
 // material comparison: only the current material until expanded, then pick ABS
+await page.locator('.fold-btn', { hasText: 'Materialvergleich' }).click();
 await page.waitForTimeout(200);
 const rowsBefore = await page.locator('table.compare:not(.probes):not(.reactions):not(.conv) tbody tr').count();
 await page.getByRole('button', { name: /weitere Materialien/ }).click();

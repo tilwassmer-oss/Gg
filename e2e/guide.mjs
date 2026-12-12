@@ -65,10 +65,10 @@ res.yesNoOrder = await page.evaluate(() => {
   const x = (s) => bs.find((b) => b.innerText.startsWith(s)).getBoundingClientRect().left;
   return x('Ja') < x('Nein');
 });
-res.nextDisabledWithoutAnswer = await primary().isDisabled();
-await answer(/^Nein/);
+res.instantNoNext = await primary().count() === 0;
+await pickOpt(/^Nein/);
 res.supType = await title();
-await answer('Angeschraubt');
+await pickOpt('Angeschraubt');
 res.supPick = await title();
 res.pickTag = await card.locator('.guide-tag').count() === 1;
 res.noNextBeforeClick = await primary().count() === 0;
@@ -84,9 +84,10 @@ await clickAt([0, 10, 20], [-1, -0.4, 0.3]); // wall
 await page.screenshot({ path: `${out}/guide-support.png` });
 await confirm();
 res.moreSups = await title();
-await answer(/^Nein/);
+await pickOpt(/^Nein/);
 res.loadType = await title();
-await answer('Auf einer Fläche');
+res.circleOffered = await card.locator('.guide-choice').filter({ hasText: 'runden Stelle' }).count() === 1;
+await pickOpt('Auf einer Fläche');
 await clickAt([55, 10, 40], [0.6, -1, 0.7]); // arm top
 res.loadValue = await title();
 res.marked = await card.locator('.guide-ok').count() === 1;
@@ -97,7 +98,7 @@ res.normalDefault = await card.getByRole('button', { name: /Drückt auf die Flä
 await page.screenshot({ path: `${out}/guide-load.png` });
 await confirm();
 res.more = await title();
-await answer(/^Nein/);
+await pickOpt(/^Nein/);
 res.review = await title();
 res.summary = await card.locator('.guide-summary li').allInnerTexts();
 res.noStraySupport = res.summary[1].includes('1 × angeschraubt');
@@ -106,7 +107,7 @@ await card.locator('.guide-steps button', { hasText: 'Material' }).click(); awai
 res.jumped = await title();
 res.presetMaterial = !(await primary().isDisabled());
 await confirm(); // keep PLA
-await answer(/^Nein/); // not printed
+await pickOpt(/^Nein/); // not printed
 res.supHave = await title();
 await answer('So lassen');
 res.loadHave = await title();
@@ -116,6 +117,8 @@ await page.screenshot({ path: `${out}/guide-review.png` });
 // a cancelled run is reported in the review
 await primary().click();
 await page.locator('.rm-foot button').click({ timeout: 10000 }).catch(() => {});
+res.cancelAsks = await page.locator('.dialog.confirm').count() === 1;
+await page.locator('[data-confirm-yes]').click({ timeout: 3000 }).catch(() => {});
 await page.waitForTimeout(500);
 res.cancelReported = (await card.locator('.guide-failed').count()) === 1 ? await card.locator('.guide-failed').innerText() : 'none (run too fast?)';
 res.runLabel = await primary().innerText();
