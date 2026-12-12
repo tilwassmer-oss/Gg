@@ -20,6 +20,7 @@
 import { reweightHierarchy, solvePCG, type Level } from './fem';
 import type { Vec3 } from './mesh';
 import { MMA } from './gd/mma';
+import { symmetrize, type DesignSetup } from './gd/setup';
 import { Chain, ConeFilter, FixTags, GaussFilter, Heaviside, TAG_DESIGN, TAG_KEEP, TAG_VOID, type Stage } from './gd/pipeline';
 
 export interface TopoOptions {
@@ -37,6 +38,8 @@ export interface TopoOptions {
   weights?: number[];
   /** update rule (default 'mma'; 'oc' = optimality criteria, fallback) */
   optimizer?: 'mma' | 'oc';
+  /** design set-up (gd/setup.ts): design space, keep and keep-free zones, symmetry, weights; used by runTopology */
+  setup?: DesignSetup;
   /** density filter (default 'gauss'; 'cone' = linear hat of radius rMin as in top3d) */
   filter?: 'gauss' | 'cone';
   /** Heaviside projection with continuation of β (default true) */
@@ -96,6 +99,8 @@ export interface TopoInput {
   keepNodes: Uint8Array;
   /** element tags (1 design, 2 keep, 3 keep free); default: keep around keepNodes, design elsewhere */
   tags?: Uint8Array;
+  /** mirror groups (gd/setup.ts mirrorGroups): sensitivities, design and final densities are averaged over each */
+  symmetry?: Int32Array[];
   tol?: number;
 }
 
@@ -178,6 +183,7 @@ export function optimizeTopology(inp: TopoInput, opt: TopoOptions, progress?: (p
   const weights = forces.map((_, k) => opt.weights?.[k] ?? 1);
   const base = Float64Array.from(L0.elW ?? new Float64Array(n).fill(1));
   const tags = inp.tags ? Uint8Array.from(inp.tags) : defaultTags(L0, keepNodes);
+  const sym = inp.symmetry?.length ? inp.symmetry : null;
 
   const { chain, heaviside } = makeChain(grid, L0.elCell, tags, { filter: filterKind, rMin, projection });
   // design variables: the elements with tag 1
@@ -225,6 +231,7 @@ export function optimizeTopology(inp: TopoInput, opt: TopoOptions, progress?: (p
     forces.forEach((_, k) => { const f = weights[k] / cRef![k]; const d = s.dc[k]; for (let e = 0; e < n; e++) dF[e] += f * d[e]; });
     chain.backward(dF, gx);
     chain.backward(dV, gv);
+    if (sym) { symmetrize(sym, gx); symmetrize(sym, gv); }
     const g = volumeOf(rho) / vTarget - 1;
     for (let j = 0; j < nd; j++) { const e = design[j]; xd[j] = x[e]; df0d[j] = gx[e]; dgd[j] = gv[e]; }
 
@@ -245,6 +252,7 @@ export function optimizeTopology(inp: TopoInput, opt: TopoOptions, progress?: (p
       for (let j = 0; j < nd; j++) { xd[j] = x[design[j]]; change = Math.max(change, Math.abs(xd[j] - xOld[j])); }
     }
     for (let j = 0; j < nd; j++) x[design[j]] = xd[j];
+    if (sym) symmetrize(sym, x);
     rho = chain.forward(x);
     const v = volumeOf(rho) / vDomain;
     history.push({ c: C, v, change, beta, cg: s.cgIt });
@@ -281,6 +289,8 @@ export function optimizeTopology(inp: TopoInput, opt: TopoOptions, progress?: (p
       if (volumeOf(rho) > vTarget) lo = heaviside.eta; else hi = heaviside.eta;
     }
   }
+  // mirror images bit-identical (the filter over a voxelised domain is symmetric only up to round-off)
+  if (sym) { rho = Float64Array.from(rho); symmetrize(sym, rho); }
   // final design solved accurately
   const fin = compliances(levels, base, forces, rho, penal, us, 1e-6, eMin);
   C = fin.c.reduce((a, b) => a + b, 0);

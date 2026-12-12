@@ -17,7 +17,8 @@ import { stampForces } from './stamp';
 import { runNonlinear, type NLMaterial } from './nonlinear';
 import { cylinderFit, meshBBox, meshVolume, subdivideForDisplay, type TriMesh, type Vec3 } from './mesh';
 import { runSubmodel, sampleSubmodel } from './submodel';
-import { cellFractions, countSolid, voxelize, voxelSizeForTarget, type VoxelGrid } from './voxelize';
+import { cellFractions, countSolid, voxelize, voxelizeIn, voxelSizeForTarget, type VoxelGrid } from './voxelize';
+import { bcSymmetric, computeTags, designSpaceMesh, mirrorGroups } from './gd/setup';
 import { optimizeTopology, type TopoOptions, type TopoProgress, type TopoResult } from './topopt';
 
 export type Mode = 'fast' | 'accurate';
@@ -134,7 +135,7 @@ export type WarningCode = 'floatingRemoved' | 'thinWalls' | 'notConverged' | 'lo
 export const UNMAPPED_WARN = 0.005;
 
 export class AnalysisError extends Error {
-  constructor(public code: 'noFixed' | 'noLoad' | 'empty' | 'fixedNotOnPart' | 'underconstrained' | 'pinNoHole') {
+  constructor(public code: 'noFixed' | 'noLoad' | 'empty' | 'fixedNotOnPart' | 'underconstrained' | 'pinNoHole' | 'noDesign') {
     super(code);
   }
 }
@@ -451,7 +452,14 @@ export type TopologyResult = TopoResult & {
   solidVolume: number;
   massG: number;
   seconds: number;
+  /** hints of the design set-up (keep-free zone over a support, symmetry, member thickness vs. resolution) */
+  hints: TopoHint[];
+  /** volume (mm³) and mass (g) of the whole design space (= the part unless the space is extended) */
+  domainVolume: number;
+  domainMassG: number;
 };
+
+export type TopoHint = 'avoidHitsBc' | 'symUnpaired' | 'symBc' | 'rMinCoarse';
 
 /**
  * Generative design (stage 1): the same set-up as runAnalysis (voxels, supports, loads, solver), then a
@@ -479,8 +487,40 @@ function analysisImpl(inp: AnalysisInput, progress: ProgressFn, opts: RunOptions
   const nCases = Math.max(1, inp.caseNames?.length ?? 0, ...activeLoads.map((l) => (l.case ?? 0) + 1));
 
   progress('voxelize', 0);
-  const h = inp.voxelSize ?? voxelSizeForTarget(volume, inp.targetVoxels ?? MODE_TARGET[inp.mode ?? 'fast'], meshBBox(mesh));
-  const grid = voxelize(mesh, h);
+  // generative design with an extended design space: the grid covers part and space, the space is solid
+  const spaceMesh = topo?.setup ? designSpaceMesh(mesh, topo.setup) : null;
+  const target = inp.targetVoxels ?? MODE_TARGET[inp.mode ?? 'fast'];
+  let grid: VoxelGrid;
+  let partOcc: Uint8Array;
+  let h: number;
+  if (spaceMesh) {
+    const a = meshBBox(mesh), b = meshBBox(spaceMesh);
+    const bb = { min: [0, 1, 2].map((d) => Math.min(a.min[d], b.min[d])) as Vec3, max: [0, 1, 2].map((d) => Math.max(a.max[d], b.max[d])) as Vec3 };
+    const spaceVol = Math.max(volume, Math.abs(meshVolume(spaceMesh)));
+    h = inp.voxelSize ?? voxelSizeForTarget(spaceVol, target, bb);
+    const dims = [0, 0, 0], origin: Vec3 = [0, 0, 0];
+    for (let d = 0; d < 3; d++) {
+      const L = bb.max[d] - bb.min[d];
+      dims[d] = Math.max(1, Math.ceil(L / h - 1e-6));
+      origin[d] = bb.min[d] - (dims[d] * h - L) / 2;
+    }
+    grid = voxelizeIn(mesh, origin, dims, h);
+    partOcc = grid.occ.slice();
+    const sf = cellFractions(spaceMesh, grid);
+    const fr = grid.frac!;
+    for (let c = 0; c < fr.length; c++) {
+      if (sf[c] > fr[c]) fr[c] = sf[c];
+      grid.occ[c] = fr[c] >= 0.5 - 1e-6 ? 1 : 0;
+    }
+    // the wall corrections belong to the part's surface, which is now partly inside the space
+    delete grid.ends;
+    // supports and loads sit on the part's own surface
+    grid.bcOcc = partOcc;
+  } else {
+    h = inp.voxelSize ?? voxelSizeForTarget(volume, target, meshBBox(mesh));
+    grid = voxelize(mesh, h);
+    partOcc = grid.occ.slice();
+  }
   const nSolid0 = countSolid(grid);
   if (nSolid0 === 0) throw new AnalysisError('empty');
 
@@ -727,14 +767,41 @@ function analysisImpl(inp: AnalysisInput, progress: ProgressFn, opts: RunOptions
     const forces = fCases.filter((f) => f.some((v) => v !== 0));
     if (!forces.length) throw new AnalysisError('noLoad');
     for (const f of forces) for (let i = 0; i < nDof; i++) if (f[i] !== 0) keep[(i / 3) | 0] = 1;
+    const setup = topo.setup;
+    const hints: TopoHint[] = [];
+    const tgrid = { nx: grid.nx, ny: grid.ny, nz: grid.nz, h, origin: grid.origin };
+    let tags: Uint8Array | undefined;
+    let symmetry: Int32Array[] | undefined;
+    if (setup) {
+      const tr = computeTags({ grid: tgrid, elCell: L0.elCell, elNodes: L0.elNodes, keepNodes: keep, partOcc, part: mesh }, setup);
+      if (tr.hints.includes('noDesign')) throw new AnalysisError('noDesign');
+      if (tr.hints.includes('avoidHitsBc')) hints.push('avoidHitsBc');
+      tags = tr.tags;
+      if (setup.symmetry.some(Boolean)) {
+        const mg = mirrorGroups(tgrid, L0.elCell, tags, setup.symmetry);
+        symmetry = mg.groups;
+        if (mg.unpaired > 0) hints.push('symUnpaired');
+        if (!bcSymmetric(tgrid, L0.nodeGrid, keep, L0.elCell, setup.symmetry)) hints.push('symBc');
+      }
+    }
+    // weights of the loaded cases (forces holds only those)
+    const loadedCases = fCases.map((_, c) => c).filter((c) => fCases[c].some((v) => v !== 0));
+    const weights = loadedCases.map((c) => setup?.weights[c] ?? topo.weights?.[c] ?? 1);
+    const rMin = setup?.rMin ?? topo.rMin ?? Math.max(3 * h, 1.5);
+    if (rMin < 2 * h) hints.push('rMinCoarse');
     progress('topo', 0);
     const res = optimizeTopology(
-      { levels, grid: { nx: grid.nx, ny: grid.ny, nz: grid.nz, h, origin: grid.origin }, forces, elVol: elGeom, keepNodes: keep, tol: 1e-6 },
-      topo, (p) => progress('topo', p.topoIt / p.topoMax, p),
+      { levels, grid: tgrid, forces, elVol: elGeom, keepNodes: keep, tags, symmetry },
+      { ...topo, volume: setup?.volume ?? topo.volume, rMin, weights }, (p) => progress('topo', p.topoIt / p.topoMax, p),
     );
     opts.pool?.release();
+    // material volume of the design space (without keep-free elements); the part's own volume otherwise
+    let dom = 0;
+    for (let e = 0; e < L0.nEl; e++) if (!tags || tags[e] !== 3) dom += elGeom[e];
+    const domainVolume = spaceMesh ? dom * h * h * h : solidVolume;
     return {
       ...res, voxels: L0.nEl, voxelSize: h, solidVolume, massG: rho * solidVolume * 1e6,
+      domainVolume, domainMassG: rho * domainVolume * 1e6, hints,
       seconds: (performance.now() - t0) / 1000,
     };
   }

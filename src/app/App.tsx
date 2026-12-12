@@ -2,6 +2,8 @@ import { useEffect, useMemo, useRef, useState } from 'preact/hooks';
 import type { AnalysisInput, AnalysisPart, Mode, TopologyResult } from '../core/analysis';
 import { binaryStl, type TopoOptions } from '../core/topopt';
 import { DesignPanel } from './DesignPanel';
+import { DesignSetupPanel, type Gizmo } from './DesignSetupPanel';
+import { defaultDesignSetup, designSpaceMesh, type DesignSetup } from '../core/gd/setup';
 import { transferRegion } from '../core/transfer';
 import { Guide } from './Guide';
 import { MODE_TARGET } from '../core/analysis';
@@ -39,7 +41,7 @@ import {
 import { loadLimits, loadMaterials, saveLimits, saveMaterials, validMaterial } from './storage';
 
 type LoadShape = 'face' | 'point' | 'circle';
-type Tool = 'none' | SupportType | LoadShape | 'bed';
+type Tool = 'none' | SupportType | LoadShape | 'bed' | 'keep';
 type DirKey = 'down' | 'up' | '+x' | '-x' | '+y' | '-y' | 'normal' | 'custom';
 const DIRS: DirKey[] = ['down', 'up', '+x', '-x', '+y', '-y', 'normal'];
 const DIR_VEC: Record<Exclude<DirKey, 'normal' | 'custom'>, Vec3> = {
@@ -361,7 +363,15 @@ export function App() {
   // step-by-step guide, offered after each import (the key restarts it for a new model)
   const [guide, setGuide] = useState(0);
   // generative design: share of the material to keep, the last design and whether the original part is shown
-  const [topoVol, setTopoVol] = useState(0.4);
+  // the design set-up (v2): space, keep / keep-free zones, symmetry, weights; its share of material is the slider
+  const [dsetup, setDsetup] = useState<DesignSetup>(() => defaultDesignSetup());
+  const topoVol = dsetup.volume;
+  const setTopoVol = (v: number) => setDsetup((x) => ({ ...x, volume: v }));
+  const [shapeSel, setShapeSel] = useState(-1);
+  const [gizmo, setGizmo] = useState<Gizmo>('translate');
+  const gdImportKind = useRef<'space' | 'avoid'>('avoid');
+  /** set-up read from a project, applied when its model is shown */
+  const pendingSetup = useRef<DesignSetup | null>(null);
   // generative design checked as a model of its own: the original set-up to go back to, the voxel size of the check
   const [origin, setOrigin] = useState<{ bodies: Body[]; model: Model; supports: Support[]; loads: LoadRegion[]; fileName: string; h: number; lost: number } | null>(null);
   const [pendingRun, setPendingRun] = useState(false);
@@ -371,6 +381,28 @@ export function App() {
   useEffect(() => {
     viewer.current?.setDesign(screen === 'design' && design ? design.res.surface : null, showPart);
   }, [screen, design, showPart, model, dark]);
+  // design set-up over the model (edit screen, generative design section visible)
+  useEffect(() => {
+    const v = viewer.current;
+    if (!v) return;
+    const on = advanced && !!model && screen === 'edit';
+    if (!on) { v.setDesignZones(null); return; }
+    const css = getComputedStyle(document.documentElement);
+    const col = (n: string, d: string) => css.getPropertyValue(n).trim() || d;
+    v.onShapeChange = (i, sh) => setDsetup((x) => ({ ...x, avoid: { ...x.avoid, shapes: x.avoid.shapes.map((o, j) => (j === i ? sh : o)) } }));
+    v.setDesignZones({
+      keepTris: dsetup.keep.faces.flatMap((f) => f.triangles), shapes: dsetup.avoid.shapes, selected: shapeSel, gizmo,
+      avoidBodies: dsetup.avoid.bodies.map((b) => b.mesh), space: model ? designSpaceMesh(model.mesh, dsetup) : null,
+      keepColor: col('--gd-keep', '#16a34a'), avoidColor: col('--gd-avoid', '#dc2626'), spaceColor: col('--gd-space', '#6366f1'),
+    });
+  }, [dsetup, shapeSel, gizmo, advanced, model, screen, dark]);
+  // a new model: picked faces and shapes belong to the old one (a project brings its own set-up)
+  useEffect(() => {
+    const next = pendingSetup.current;
+    pendingSetup.current = null;
+    setDsetup((x) => next ?? { ...defaultDesignSetup(x.volume), rMin: x.rMin, symmetry: x.symmetry });
+    setShapeSel(-1);
+  }, [model]);
   const [view, setView] = useState<ViewState>(() => initialView());
   const [probes, setProbes] = useState<Probe[]>([]);
   const [band, setBand] = useState<BandRun | null>(null);
@@ -757,6 +789,14 @@ export function App() {
         return;
       }
       if (!model) return;
+      if (tool === 'keep') {
+        // a picked face is kept (green); clicking it again removes it
+        const hit = dsetup.keep.faces.findIndex((f) => f.triangles.includes(tri));
+        const faces = hit >= 0 ? dsetup.keep.faces.filter((_, i) => i !== hit)
+          : [...dsetup.keep.faces, { triangles: floodSelect(model.mesh, model.adj, tri, tolerance), thickness: dsetup.keep.faces.at(-1)?.thickness ?? 1 }];
+        setDsetup({ ...dsetup, keep: { ...dsetup.keep, faces } });
+        return;
+      }
       if (tool === 'bed') {
         const n: Vec3 = [0, 0, 0];
         const { n: rn } = regionCentroidNormal(model.mesh, floodSelect(model.mesh, model.adj, tri, 5));
@@ -873,6 +913,7 @@ export function App() {
   async function openProject(file: File) {
     const p = await decodeProject(new Uint8Array(await file.arrayBuffer()));
     const m = makeModel(p.name, p.mesh);
+    pendingSetup.current = p.designSetup ?? defaultDesignSetup();
     const sups: Support[] = p.supports.map((x) => ({ id: nextId++, type: x.type, triangles: x.triangles, axes: x.axes ?? ALL_AXES, bed: x.bed && x.bed in BED_PRESETS ? x.bed : 'rigid' }));
     const nTri = p.mesh.indices.length / 3;
     const lds: LoadRegion[] = p.loads.map((l) => ({
@@ -973,6 +1014,7 @@ export function App() {
         case: l.case, seed: l.seed, shape: l.shape, center: l.center, radius: l.radius, via: l.via,
       })),
       settings: { advanced, voxelTarget, printed, printVec, fill, fillEnabled, caseNames, nl, buckling },
+      designSetup: dsetup,
       result: withResult ? result : null,
     };
     download(await encodeProject(p), baseName(model.name) + PROJECT_EXT);
@@ -1122,6 +1164,21 @@ export function App() {
     return input;
   }
 
+  /** a body for the design set-up: the design space or a keep-free zone */
+  async function importDesignBody(file: File | undefined) {
+    if (!file) return;
+    try {
+      const imp = await importFile(file, { yUp });
+      const mesh = mergeMeshes(imp.parts.map((x) => fromSoup(x.soup)).filter((m) => m.indices.length > 0));
+      if (!mesh.indices.length) return;
+      const name = file.name;
+      if (gdImportKind.current === 'space') setDsetup((x) => ({ ...x, space: { kind: 'body', name, mesh } }));
+      else setDsetup((x) => ({ ...x, avoid: { ...x.avoid, bodies: [...x.avoid.bodies, { name, mesh }] } }));
+    } catch (e) {
+      setRunError(t('import.error', { msg: String((e as Error).message ?? e) }));
+    }
+  }
+
   /** generative design: topology optimisation with the current supports and loads */
   function optimize() {
     const checked = checkedInput(true);
@@ -1129,7 +1186,8 @@ export function App() {
     // the optimisation runs 150–300 solves: the resolution is capped
     const input: AnalysisInput = { ...checked, voxelSize: undefined, targetVoxels: Math.min(checked.targetVoxels ?? 25_000, TOPO_MAX_VOXELS), nonlinear: null, buckling: false, refine: false };
     // fast mode: fewer design iterations (the projection still sharpens up to the end)
-    const topo: TopoOptions = { volume: topoVol, maxIter: mode === 'fast' ? 150 : 300 };
+    const topo: TopoOptions = { volume: topoVol, maxIter: mode === 'fast' ? 150 : 300, setup: dsetup };
+    if (tool === 'keep') setTool('none');
     bandWorker.current?.terminate();
     bandWorker.current = null;
     runInput.current = input;
@@ -1815,6 +1873,18 @@ export function App() {
               onInput={(e) => setTopoVol(+(e.target as HTMLInputElement).value)} />
             <div class="res-ends"><span>{t('design.light')}</span><span>{t('design.stiff')}</span></div>
           </div>
+          <DesignSetupPanel setup={dsetup} onChange={setDsetup} bbox={model ? meshBBox(model.mesh) : null} caseNames={caseNames}
+            keepTool={tool === 'keep'} onKeepTool={(on) => setTool(on ? 'keep' : 'none')}
+            selected={shapeSel} onSelect={setShapeSel} gizmo={gizmo} onGizmo={setGizmo}
+            onImport={(k) => {
+              // a file dialog of its own (a second permanent file input would be ambiguous for the model import)
+              gdImportKind.current = k;
+              const el = document.createElement('input');
+              el.type = 'file';
+              el.accept = '.stl,.step,.stp,.obj,.3mf';
+              el.onchange = () => void importDesignBody(el.files?.[0]);
+              el.click();
+            }} disabled={!model || !!running} />
           <div class="row">
             <button class="secondary" disabled={!model || !!running} onClick={optimize}>{t('design.run')}</button>
             {design && design.model === model && !running && (

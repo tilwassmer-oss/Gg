@@ -19,6 +19,11 @@ export interface VoxelGrid {
   ends?: Float32Array;
   /** stiffness weight per cell (set by the analysis), used to share surface loads among partly filled cells */
   weight?: Float64Array;
+  /**
+   * occupancy for placing supports and loads on the part's surface (generative design with an extended design
+   * space: the part's faces then lie inside the solid grid); absent = occ
+   */
+  bcOcc?: Uint8Array;
 }
 
 export function cellIndex(g: VoxelGrid, i: number, j: number, k: number): number {

@@ -1,4 +1,7 @@
 :root {
+  --gd-keep: #16a34a;
+  --gd-avoid: #dc2626;
+  --gd-space: #6366f1;
   --bg: #f4f5f7;
   --panel: #ffffff;
   --text: #1d2330;
@@ -364,6 +367,9 @@ input[type='range'] { accent-color: var(--accent); }
 
 /* ---- v1.4: dark mode, pictograms ---- */
 html.dark {
+  --gd-keep: #4ade80;
+  --gd-avoid: #f87171;
+  --gd-space: #a5b4fc;
   --bg: #0f1318;
   --panel: #171c24;
   --text: #e6e9ef;
@@ -762,3 +768,23 @@ td.ck-value { font-variant-numeric: tabular-nums; }
 .design-origin { border: 1px solid var(--accent-line); background: var(--accent-soft); border-radius: 10px; padding: 8px 12px; margin: 6px 0 10px; }
 .design-origin p { margin: 4px 0; }
 .design-panel .design-stl { width: 100%; margin-top: 8px; }
+
+/* ---- generative design v2: design set-up ---- */
+.gd-setup { margin: 8px 0 10px; border: 1px solid var(--line); border-radius: 8px; padding: 6px 10px; background: var(--subtle); }
+.gd-setup > summary { cursor: pointer; font-weight: 600; padding: 4px 0; }
+.gd-group { margin: 10px 0; display: flex; flex-direction: column; gap: 4px; }
+.gd-label { font-weight: 600; font-size: 0.92em; display: flex; align-items: center; gap: 6px; }
+.gd-inline { display: flex; align-items: center; gap: 6px; font-size: 0.92em; }
+.gd-inline input[type=number] { width: 96px; }
+.gd-sub { padding-left: 24px; }
+.gd-row { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; margin: 2px 0; }
+.gd-row button.on { background: var(--gd-keep); color: #fff; border-color: var(--gd-keep); }
+.gd-dot { display: inline-block; width: 10px; height: 10px; border-radius: 3px; }
+.gd-dot.keep { background: var(--gd-keep); }
+.gd-dot.avoid { background: var(--gd-avoid); }
+.gd-list { list-style: none; margin: 4px 0; padding: 0; font-size: 0.9em; }
+.gd-list li { display: flex; justify-content: space-between; align-items: center; gap: 6px; padding: 2px 4px; border-radius: 4px; }
+.gd-list li.sel { background: color-mix(in srgb, var(--gd-avoid) 14%, transparent); }
+.gd-gizmo { display: flex; gap: 4px; }
+.gd-gizmo button { flex: 1; }
+.gd-gizmo button.on { background: var(--gd-avoid); color: #fff; border-color: var(--gd-avoid); }

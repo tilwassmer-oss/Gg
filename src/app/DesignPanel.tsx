@@ -17,7 +17,8 @@ export function DesignPanel(props: {
   const d = props.design;
   const stiff = d.compliance > 0 ? d.compliance0 / d.compliance : 0;
   const kept = d.volumeSolid;
-  const massKept = d.massG * kept;
+  // the share refers to the design space (larger than the part if it was extended)
+  const massKept = (d.domainMassG ?? d.massG) * kept;
   // stiffness per material compared to the full part: > 1 means the material is used better
   const perMat = kept > 0 ? stiff / kept : 0;
   return (
@@ -38,6 +39,7 @@ export function DesignPanel(props: {
             <tr><td>{t('design.grid')}</td><td>{d.voxels.toLocaleString()} · {fmt(d.voxelSize, 2)} mm · {fmt(d.seconds, 0)} s</td></tr>
           </tbody>
         </table>
+        {(d.hints ?? []).map((h) => <p key={h} class="warn small">{t(`gd.hint.${h}`)}</p>)}
         <History history={d.history} c0={d.compliance0} />
         <label class="check">
           <input type="checkbox" checked={props.showPart} onChange={(e) => props.onShowPart((e.target as HTMLInputElement).checked)} />

@@ -12,8 +12,10 @@ import type { LoadKind } from '../core/loads';
 import type { Vec3 } from '../core/mesh';
 import type { BedKey, SupportType } from '../core/supports';
 import type { PublicResult } from '../worker/analysis.worker';
+import { migrateDesignSetup, type DesignSetup } from '../core/gd/setup';
 
-export const PROJECT_VERSION = 1;
+/** 2: generative design set-up (`designSetup`); files of version 1 open with the default set-up (mode A) */
+export const PROJECT_VERSION = 2;
 export const PROJECT_EXT = '.breakpoint';
 const FORMATS = ['breakpoint', 'printcheck'];
 
@@ -51,6 +53,8 @@ export interface ProjectData {
     /** linear buckling analysis (absent in older files: on) */
     buckling?: boolean;
   };
+  /** generative design set-up (absent before version 2: default, mode A with the automatic keep zone) */
+  designSetup?: DesignSetup;
   result: PublicResult | null;
 }
 
@@ -146,6 +150,9 @@ export async function encodeProject(p: ProjectData): Promise<Uint8Array> {
     ...p,
     supports: p.supports.map((s) => ({ ...s, triangles: Int32Array.from(s.triangles) })),
     loads: p.loads.map((l) => ({ ...l, triangles: Int32Array.from(l.triangles) })),
+    ...(p.designSetup ? {
+      designSetup: { ...p.designSetup, keep: { ...p.designSetup.keep, faces: p.designSetup.keep.faces.map((f) => ({ ...f, triangles: Int32Array.from(f.triangles) })) } },
+    } : {}),
   };
   return pipe(packBinary(doc), new CompressionStream('gzip'));
 }
@@ -184,6 +191,7 @@ export async function decodeProject(bytes: Uint8Array): Promise<ProjectData> {
     })),
     loads: (doc.loads ?? []).map((l) => ({ ...l, triangles: Array.from(l.triangles) })),
     settings: doc.settings,
+    designSetup: migrateDesignSetup(doc.designSetup),
     result: doc.result ?? null,
   };
 }

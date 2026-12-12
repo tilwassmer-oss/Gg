@@ -68,7 +68,8 @@ export interface SurfaceNodeData {
 
 /** Like surfaceNodeWeights, additionally with the surface normals of the selected triangles. */
 export function surfaceNodeData(g: VoxelGrid, m: TriMesh, tris: Iterable<number>): SurfaceNodeData {
-  const { nx, ny, nz, h, origin, occ } = g;
+  const { nx, ny, nz, h, origin } = g;
+  const occ = g.bcOcc ?? g.occ;
   const dmax = 0.87 * h;
   const dmax2 = dmax * dmax;
   const faces = new Map<number, Vec3>();

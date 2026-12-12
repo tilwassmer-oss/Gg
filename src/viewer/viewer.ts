@@ -1,5 +1,7 @@
 import * as THREE from 'three';
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
+import { TransformControls } from 'three/examples/jsm/controls/TransformControls.js';
+import type { AvoidShape } from '../core/gd/setup';
 import type { TriMesh, Vec3 } from '../core/mesh';
 import { insidePolygon } from '../app/selection';
 
@@ -30,6 +32,22 @@ export interface SupportGlyph {
   dir: Vec3;
   /** half size of the symbol (fixed / slide) or half length of the axis line (pin), mm */
   extent: number;
+}
+
+/** design set-up shown over the model (generative design) */
+export interface DesignZones {
+  /** picked keep faces (triangles of the model) */
+  keepTris: number[];
+  /** keep-free shapes; `selected` gets the move / turn / size handles */
+  shapes: AvoidShape[];
+  selected: number;
+  gizmo: 'translate' | 'rotate' | 'scale';
+  /** imported keep-free bodies and the extra design-space body or box (outline only) */
+  avoidBodies: TriMesh[];
+  space: TriMesh | null;
+  keepColor: string;
+  avoidColor: string;
+  spaceColor: string;
 }
 
 export interface ProbeMarker {
@@ -104,7 +122,7 @@ export function disposeTree(root: THREE.Object3D): void {
 /** Methods that change what is drawn: each call schedules one new frame. */
 const DRAWING_METHODS = [
   'setEnvironment', 'setPrintBed', 'showFloor', 'setMesh', 'setTheme', 'viewFrom', 'fit', 'setMarkings', 'setResult',
-  'setSection', 'setProbes', 'setHighlight',
+  'setSection', 'setProbes', 'setHighlight', 'setDesignZones',
 ] as const;
 
 export class Viewer {
@@ -154,6 +172,10 @@ export class Viewer {
   private probes = new THREE.Group();
   private env: THREE.Group = new THREE.Group();
   private bed: THREE.Group = new THREE.Group();
+  private zones = new THREE.Group();
+  private gizmo: TransformControls | null = null;
+  /** a keep-free shape was moved, turned or resized with the handles (index, new shape) */
+  onShapeChange: ((i: number, shape: AvoidShape) => void) | null = null;
 
   constructor(private container: HTMLElement) {
     this.renderer = new THREE.WebGLRenderer({ antialias: true, preserveDrawingBuffer: true });
@@ -177,6 +199,7 @@ export class Viewer {
     this.scene.add(this.probes);
     this.scene.add(this.env);
     this.scene.add(this.bed);
+    this.scene.add(this.zones);
 
     this.overlay2d = document.createElement('canvas');
     this.overlay2d.className = 'select-overlay';
@@ -245,6 +268,7 @@ export class Viewer {
 
   dispose(): void {
     this.disposed = true;
+    this.gizmo?.dispose();
     if (this.hoverTimer) clearTimeout(this.hoverTimer);
     this.ro.disconnect();
     this.idTarget?.dispose();
@@ -574,6 +598,80 @@ export class Viewer {
       this.design.add(mesh);
     }
     this.dirty = true;
+  }
+
+  /** Design set-up of the generative design: keep faces green, keep-free shapes and bodies red, design space outlined. */
+  setDesignZones(z: DesignZones | null): void {
+    if (this.gizmo) {
+      this.gizmo.detach();
+      this.scene.remove(this.gizmo.getHelper());
+    }
+    for (const c of [...this.zones.children]) {
+      (c.userData.cleanup as (() => void) | undefined)?.();
+      this.zones.remove(c);
+      disposeTree(c);
+    }
+    if (!z) return;
+    const m = this.mesh;
+    if (m && z.keepTris.length) {
+      const pos = new Float32Array(z.keepTris.length * 9);
+      z.keepTris.forEach((t, i) => {
+        for (let c = 0; c < 3; c++) for (let d = 0; d < 3; d++) pos[i * 9 + c * 3 + d] = m.positions[m.indices[t * 3 + c] * 3 + d];
+      });
+      const g = new THREE.BufferGeometry();
+      g.setAttribute('position', new THREE.BufferAttribute(pos, 3));
+      const keep = new THREE.Mesh(g, new THREE.MeshBasicMaterial({ color: z.keepColor, transparent: true, opacity: 0.6, side: THREE.DoubleSide, depthWrite: false, polygonOffset: true, polygonOffsetFactor: -2 }));
+      keep.renderOrder = 4;
+      this.zones.add(keep);
+    }
+    const translucent = (color: string, opacity: number) => new THREE.MeshStandardMaterial({ color, transparent: true, opacity, depthWrite: false, side: THREE.DoubleSide, roughness: 0.8 });
+    const bodyMesh = (t: TriMesh, color: string, opacity: number) => {
+      const g = new THREE.BufferGeometry();
+      g.setAttribute('position', new THREE.BufferAttribute(new Float32Array(t.positions), 3));
+      g.setIndex(new THREE.BufferAttribute(t.indices, 1));
+      g.computeVertexNormals();
+      const mesh = new THREE.Mesh(g, translucent(color, opacity));
+      mesh.renderOrder = 5;
+      const edges = new THREE.LineSegments(new THREE.EdgesGeometry(g, 30), new THREE.LineBasicMaterial({ color, transparent: true, opacity: 0.8 }));
+      this.zones.add(mesh, edges);
+    };
+    for (const b of z.avoidBodies) bodyMesh(b, z.avoidColor, 0.3);
+    if (z.space) bodyMesh(z.space, z.spaceColor, 0.08);
+    z.shapes.forEach((sh, i) => {
+      const geo = sh.kind === 'box' ? new THREE.BoxGeometry(1, 1, 1) : new THREE.CylinderGeometry(1, 1, 1, 40);
+      const obj = new THREE.Mesh(geo, translucent(z.avoidColor, i === z.selected ? 0.45 : 0.3));
+      obj.renderOrder = 5;
+      obj.position.set(...sh.center);
+      obj.rotation.set(...(sh.rot ?? [0, 0, 0]));
+      if (sh.kind === 'box') obj.scale.set(...sh.size);
+      else obj.scale.set(sh.radius, sh.height, sh.radius);
+      obj.add(new THREE.LineSegments(new THREE.EdgesGeometry(geo, 30), new THREE.LineBasicMaterial({ color: z.avoidColor })));
+      this.zones.add(obj);
+      if (i !== z.selected) return;
+      if (!this.gizmo) {
+        this.gizmo = new TransformControls(this.camera, this.renderer.domElement);
+        this.gizmo.addEventListener('dragging-changed', (e) => { this.controls.enabled = !(e as unknown as { value: boolean }).value; });
+        this.gizmo.addEventListener('change', () => (this.dirty = true));
+      }
+      const gz = this.gizmo;
+      gz.setMode(z.gizmo);
+      gz.setSpace('local');
+      gz.size = 0.8;
+      gz.attach(obj);
+      this.scene.add(gz.getHelper());
+      // report the new shape when a drag ends (the App stores it; rebuilding during the drag would lose the handle)
+      const onUp = () => {
+        const c: Vec3 = [obj.position.x, obj.position.y, obj.position.z];
+        const rot: Vec3 = [obj.rotation.x, obj.rotation.y, obj.rotation.z];
+        const sc = obj.scale;
+        const next: AvoidShape = sh.kind === 'box'
+          ? { kind: 'box', center: c, rot, size: [Math.abs(sc.x), Math.abs(sc.y), Math.abs(sc.z)] }
+          : { kind: 'cyl', center: c, rot, radius: Math.max(Math.abs(sc.x), Math.abs(sc.z)), height: Math.abs(sc.y) };
+        this.onShapeChange?.(i, next);
+      };
+      gz.addEventListener('mouseUp', onUp);
+      obj.userData.cleanup = () => gz.removeEventListener('mouseUp', onUp);
+    });
   }
 
   /** Surrounding bodies (not analysed): drawn translucent. */
