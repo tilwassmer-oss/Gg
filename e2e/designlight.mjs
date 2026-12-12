@@ -14,7 +14,7 @@ const errors = [];
 page.on('pageerror', (e) => errors.push(String(e)));
 page.on('console', (m) => m.type() === 'error' && errors.push(m.text()));
 page.on('dialog', (d) => d.accept());
-await page.goto(url);
+await page.goto(new URL('?app=gd', url).href);
 await page.getByRole('button', { name: 'Advanced' }).click();
 await page.getByText('Beispiel laden').click();
 await page.waitForTimeout(400);
@@ -32,13 +32,13 @@ await clickAt([0, 10, 20], [-1, -0.4, 0.3]); // wall -> fixed
 await page.getByRole('button', { name: /Fläche/ }).first().click();
 await clickAt([55, 10, 40], [0.6, -1, 0.7]); // arm top
 await page.getByLabel('Betrag', { exact: true }).nth(0).fill('5');
-await page.locator('.res-slider input[type=range]').first().evaluate((el) => {
+await page.locator('.gd-res input[type=range]').evaluate((el) => {
   el.value = '0.15';
   el.dispatchEvent(new Event('input', { bubbles: true }));
 });
 const res = {};
 await page.locator('[data-gd-mode=light]').click();
-res.sliderGone = (await page.locator('.design-sec .res-slider').count()) === 0;
+res.sliderGone = (await page.locator('.gd-goal .res-slider').count()) === 0;
 res.sfOptions = await page.locator('[data-gd-sf]').allInnerTexts();
 await page.locator('[data-gd-sf="2"]').click();
 await page.screenshot({ path: `${out}/light-setup.png` });

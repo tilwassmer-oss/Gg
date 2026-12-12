@@ -214,6 +214,8 @@ export function ResultPanel(props: {
   onShowUnmapped: (on: boolean) => void;
   onSave: (kind: SaveKind) => void;
   onCsv: () => void;
+  /** way into the generative design (or back to it for an optimised shape) */
+  bridge?: { text: string; label: string; act: () => void } | null;
 }) {
   const { result: res, ev, view, advanced, unit } = props;
   const d = res.data;
@@ -436,6 +438,12 @@ export function ResultPanel(props: {
         </Fold>
       )}
 
+      {props.bridge && (
+        <div class="app-bridge">
+          <span>{props.bridge.text}</span>
+          <button class="link with-ic" data-to-gd onClick={props.bridge.act}>{props.bridge.label}<Icon name="forward" size={14} /></button>
+        </div>
+      )}
       <section class="actions">
         <SaveMenu onSave={props.onSave} />
         <small class="details">

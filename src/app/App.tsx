@@ -77,7 +77,14 @@ function viaOf(l: { via: 'direct' | BedKey; kind: LoadKind; shape: LoadShape }):
 }
 /** counterpart of new supports: steel (compliant) – a rigid clamp gives singular stress peaks at its rim */
 const DEFAULT_BED: BedKey = 'steel';
-const ACCENT = { essential: '#0d9488', advanced: '#2563eb' };
+const ACCENT = { essential: '#0d9488', advanced: '#2563eb', gdEssential: '#db2777', gdAdvanced: '#9333ea' };
+/** the two programs: "Festigkeit prüfen" (strength check) and "Generatives Design" */
+type AppKind = 'check' | 'gd';
+/** program chosen in the address (?app=check / ?app=gd), else the start screen asks */
+function initialApp(): AppKind | null {
+  const a = new URLSearchParams(location.search).get('app');
+  return a === 'check' || a === 'gd' ? a : null;
+}
 
 type Role = 'test' | 'env' | 'remove';
 interface Body {
@@ -352,6 +359,8 @@ export function App() {
   const fileInput = useRef<HTMLInputElement>(null);
 
   const [advanced, setAdvanced] = useState<boolean>(() => stored('printcheck.advanced', false));
+  const [app, setApp] = useState<AppKind | null>(initialApp);
+  const gd = app === 'gd';
   const [dark, setDark] = useState<boolean>(() =>
     stored<boolean | null>('printcheck.dark', null) ?? (typeof matchMedia === 'function' && matchMedia('(prefers-color-scheme: dark)').matches));
   useEffect(() => {
@@ -417,7 +426,7 @@ export function App() {
   /** set-up read from a project, applied when its model is shown */
   const pendingSetup = useRef<DesignSetup | null>(null);
   // generative design checked as a model of its own: the original set-up to go back to, the voxel size of the check
-  const [origin, setOrigin] = useState<{ bodies: Body[]; model: Model; supports: Support[]; loads: LoadRegion[]; fileName: string; h: number; lost: number } | null>(null);
+  const [origin, setOrigin] = useState<{ bodies: Body[]; model: Model; supports: Support[]; loads: LoadRegion[]; fileName: string; h: number; lost: number; dsetup: DesignSetup } | null>(null);
   const [pendingRun, setPendingRun] = useState(false);
   const [design, setDesign] = useState<DesignRun | null>(null);
   /** strength check of the optimised shape, run right after each optimisation */
@@ -514,7 +523,7 @@ export function App() {
   const partsKey = parts.length
     ? JSON.stringify([material.id, material.E, material.nu, material.density, ...parts.map((p) => [p.name, p.material.id, p.material.E, p.material.nu, p.material.density])])
     : '';
-  const accent = advanced ? ACCENT.advanced : ACCENT.essential;
+  const accent = gd ? (advanced ? ACCENT.gdAdvanced : ACCENT.gdEssential) : advanced ? ACCENT.advanced : ACCENT.essential;
 
   // a result stays valid as long as geometry, supports, loads and self weight are unchanged; material and print
   // direction are handled exactly by the evaluation. A different resolution (or switching Essential/Advanced) keeps
@@ -529,7 +538,7 @@ export function App() {
   );
   const scaled = useMemo(() => (s && lambda ? { ...s.res, data: scaleResult(s.res.data, lambda) } : null), [s, lambda]);
   const result = sameSetup ? (s!.loads === loads ? s!.res : scaled) : null;
-  const showResult = screen === 'result' && !!result;
+  const showResult = !gd && screen === 'result' && !!result;
   const areaTool = tool === 'fixed' || tool === 'slide' || tool === 'face';
   const areaSelect = selMode !== 'click' && areaTool && !!model && !running && !showResult && !assigning;
   const draftTris = liveSel ?? sel.present;
@@ -976,8 +985,9 @@ export function App() {
     viewer.current?.setMesh(m.mesh);
     viewer.current?.setEnvironment(env.length ? mergeMeshes(env.map((b) => b.mesh)) : null);
     // with the guide open, clicks into the model do nothing until it asks for one (closing it hands back "fixed")
-    setTool(offerGuide ? 'none' : 'fixed');
-    if (offerGuide) setGuide((g) => Math.abs(g) + 1);
+    const guided = offerGuide && app !== 'gd';
+    setTool(guided ? 'none' : 'fixed');
+    if (guided) setGuide((g) => Math.abs(g) + 1);
   }
 
   function loadBodies(list: Body[], name: string) {
@@ -1533,7 +1543,7 @@ export function App() {
     const { mesh, sups, lds, lost } = transferDesign(design.res, model.mesh, supports, loads);
     checkStop.current?.();
     const name = `${baseName(model.name)}-${t('design.fileSuffix')}`;
-    setOrigin({ bodies, model, supports, loads, fileName, h: design.res.voxelSize / 2, lost });
+    setOrigin({ bodies, model, supports, loads, fileName, h: design.res.voxelSize / 2, lost, dsetup });
     const m = makeModel(name, mesh);
     setBodies([{ id: nextId++, name, mesh, role: 'test' }, ...bodies.filter((b) => b.role === 'env')]);
     setModel(m);
@@ -1542,6 +1552,7 @@ export function App() {
     setLoads(lds);
     setTool('none');
     setScreen('edit');
+    setApp('check');
     setPendingRun(sups.length > 0 && lds.length > 0);
   }
 
@@ -1557,6 +1568,8 @@ export function App() {
 
   function restoreOriginal() {
     if (!origin) return;
+    // the set-up (picked faces, shapes) belongs to the original model and comes back with it
+    pendingSetup.current = origin.dsetup;
     setBodies(origin.bodies);
     setModel(origin.model);
     viewer.current?.setMesh(origin.model.mesh);
@@ -1565,6 +1578,22 @@ export function App() {
     setFileName(origin.fileName);
     setOrigin(null);
     setScreen('edit');
+  }
+
+  /** bridge back from the check of an optimised shape to the generative design (its result stays) */
+  function backToDesign() {
+    const run = design && origin && design.model === origin.model;
+    restoreOriginal();
+    setApp('gd');
+    setScreen(run ? 'design' : 'edit');
+  }
+
+  /** change the program; the part, supports and loads stay */
+  function switchApp(a: AppKind) {
+    if (a === app) return;
+    setTool('none');
+    setScreen('edit');
+    setApp(a);
   }
 
   // the check starts once the new model and its supports / loads are in place
@@ -1873,18 +1902,25 @@ export function App() {
   // the section whose tool is active is marked, the others step back
   const activeSec = tool === 'none' ? null : tool === 'fixed' || tool === 'slide' || tool === 'pin' ? 'supports'
     : tool === 'bed' ? 'material' : tool === 'keep' ? 'design' : 'loads';
-  const editPanel = (
+  // design set-up props shared by the zones (step 5) and the further settings (step 6) of the generative design
+  const setupProps = {
+    setup: dsetup, onChange: setDsetup, bbox: model ? meshBBox(model.mesh) : null, caseNames,
+    keepTool: tool === 'keep', onKeepTool: (on: boolean) => setTool(on ? 'keep' : 'none'),
+    selected: shapeSel, onSelect: setShapeSel, gizmo, onGizmo: setGizmo,
+    onImport: (k: 'space' | 'avoid') => {
+      // a file dialog of its own (a second permanent file input would be ambiguous for the model import)
+      gdImportKind.current = k;
+      const el = document.createElement('input');
+      el.type = 'file';
+      el.accept = '.stl,.step,.stp,.obj,.3mf';
+      el.onchange = () => void importDesignBody(el.files?.[0]);
+      el.click();
+    },
+    disabled: !model || !!running,
+  };
+  // the steps both programs share: model, material, supports, loads
+  const modelSec = (
     <>
-      {result && !running && (
-        <button class="secondary top" onClick={() => setScreen('result')}>{t('result.open')}<Icon name="forward" size={16} /></button>
-      )}
-      {!advanced && nAdvanced > 0 && (
-        <div class="adv-chip">
-          {t('adv.active', { n: nAdvanced })}
-          <button class="link" onClick={() => setAdvanced(true)}>{t('adv.show')}</button>
-          <button class="link" onClick={resetAdvanced}>{t('adv.reset')}</button>
-        </div>
-      )}
       <section>
         <h2><StepIcon name="model" n={1} />{t('step.import')}</h2>
         {origin && model && model !== origin.model && (
@@ -1892,7 +1928,10 @@ export function App() {
             <p>{t('design.isDesign', { name: origin.model.name })}</p>
             <p class="muted small">{t('design.isDesignNote', { h: fmt(origin.h, 2) })}</p>
             {origin.lost > 0 && <p class="warn">{t('design.lost', { n: origin.lost })}</p>}
-            <button class="small with-ic" onClick={restoreOriginal}><Icon name="back" size={14} />{t('design.backToOriginal')}</button>
+            <div class="row">
+              <button class="small with-ic" data-back-gd onClick={backToDesign}><Icon name="back" size={14} />{t('app.backToGd')}</button>
+              <button class="link small" onClick={restoreOriginal}>{t('design.backToOriginal')}</button>
+            </div>
           </div>
         )}
         {!model ? (
@@ -1976,7 +2015,10 @@ export function App() {
           onChange={(e) => { const el = e.target as HTMLInputElement; onFile(el.files?.[0]); el.value = ''; }} />
         {importError && <p class="error">{importError}</p>}
       </section>
-
+    </>
+  );
+  const materialSec = (
+    <>
       <section class={`${model ? '' : 'disabled'} ${activeSec === 'material' ? 'sec-on' : ''}`}>
         <h2><StepIcon name="material" n={2} />{t('step.material')}</h2>
         <button class="mat-pick" onClick={() => setShowTable(true)} aria-haspopup="dialog">
@@ -2039,7 +2081,10 @@ export function App() {
           </div>
         )}
       </section>
-
+    </>
+  );
+  const supportsSec = (
+    <>
       <section class={`${model ? '' : 'disabled'} ${activeSec === 'supports' ? 'sec-on' : ''}`}>
         <h2><StepIcon name="supports" n={3} />{t('step.supports')}</h2>
         <p class="muted">{t('support.intro')}</p>
@@ -2100,7 +2145,10 @@ export function App() {
         {supports.length > 0 && <p class="muted small">{t('support.bedNote')} <Info text={help('support.bedHelp', !advanced)} /></p>}
         {advanced && supports.some((x) => x.type === 'fixed') && <p class="muted small">{t('support.axesHelp')}</p>}
       </section>
-
+    </>
+  );
+  const loadsSec = (
+    <>
       <section class={`${model ? '' : 'disabled'} ${activeSec === 'loads' ? 'sec-on' : ''}`}>
         <h2><StepIcon name="loads" n={4} />{t('step.loads')}</h2>
         <p class="muted">{t('load.intro')}</p>
@@ -2145,7 +2193,25 @@ export function App() {
           {t('bc.selfWeight')}
         </label>
       </section>
-
+    </>
+  );
+  const advChipEl = (
+    <>      {!advanced && nAdvanced > 0 && (
+        <div class="adv-chip">
+          {t('adv.active', { n: nAdvanced })}
+          <button class="link" onClick={() => setAdvanced(true)}>{t('adv.show')}</button>
+          <button class="link" onClick={resetAdvanced}>{t('adv.reset')}</button>
+        </div>
+      )}
+    </>
+  );
+  /** "Festigkeit prüfen": steps 1–5 and the way into the generative design */
+  const checkPanel = (
+    <>
+      {result && !running && (
+        <button class="secondary top" onClick={() => setScreen('result')}>{t('result.open')}<Icon name="forward" size={16} /></button>
+      )}
+      {advChipEl}{modelSec}{materialSec}{supportsSec}{loadsSec}
       <section class={model ? '' : 'disabled'}>
         <h2><StepIcon name="run" n={5} />{t('step.run')}</h2>
         {advanced ? (
@@ -2216,83 +2282,116 @@ export function App() {
         )}
         {runError && <p class="error">{runError}</p>}
       </section>
-
-      {advanced && (
-        <section class={`design-sec ${model ? '' : 'disabled'} ${activeSec === 'design' ? 'sec-on' : ''}`}>
-          <h2><StepIcon name="run" n={6} />{t('design.title')} <span class="beta">Beta</span> <Info text={t('design.help')} /></h2>
-          <div class="seg gd-mode" role="group" aria-label={t('design.goal')}>
-            {(['stiff', 'light'] as const).map((m) => (
-              <button key={m} class={dsetup.mode === m ? 'on' : ''} aria-pressed={dsetup.mode === m} data-gd-mode={m} disabled={!!running}
-                onClick={() => setDsetup((x) => ({ ...x, mode: m }))}>{t(`design.goal.${m}`)}</button>
-            ))}
-          </div>
-          <small class="muted">{t(`design.goalHelp.${dsetup.mode}`)}</small>
-          {dsetup.mode === 'stiff' ? (
-            <div class="res-slider">
-              <div class="res-value">{t('design.keep', { p: fmt(topoVol * 100, 0) })}</div>
-              <input type="range" min={0.1} max={0.9} step={0.05} value={topoVol} aria-label={t('design.keepLabel')}
-                onInput={(e) => setTopoVol(+(e.target as HTMLInputElement).value)} />
-              <div class="res-ends"><span>{t('design.light')}</span><span>{t('design.stiff')}</span></div>
-            </div>
-          ) : (
-            <div class="gd-group gd-sf">
-              <span class="gd-label">{t('design.sfTarget')} <Info text={t('design.sfTargetHelp')} /></span>
-              <div class="seg" role="group" aria-label={t('design.sfTarget')}>
-                {[...new Set([1.5, 2, 3, dsetup.sfTarget])].sort((a, b) => a - b).map((v) => (
-                  <button key={v} class={dsetup.sfTarget === v ? 'on' : ''} aria-pressed={dsetup.sfTarget === v} data-gd-sf={v} disabled={!!running}
-                    onClick={() => setDsetup((x) => ({ ...x, sfTarget: v }))}>{fmt(v, v % 1 ? (v * 10) % 1 ? 2 : 1 : 0)}</button>
-                ))}
-              </div>
-            </div>
+      <div class="app-bridge">
+        <span>{t('app.bridgeToGd')}</span>
+        <button class="link with-ic" data-to-gd disabled={!model || !!running} onClick={() => switchApp('gd')}>{t('app.toGd')}<Icon name="forward" size={14} /></button>
+      </div>
+    </>
+  );
+  /** "Generatives Design": the same steps 1–4, then the zones and the goal */
+  const gdPanel = (
+    <>
+      {!running && model && ((design && design.model === model) || (study && study.model === model)) && (
+        <div class="row gd-open">
+          {design && design.model === model && (
+            <button class="secondary top" onClick={() => setScreen('design')}>{t('design.open')}<Icon name="forward" size={16} /></button>
           )}
-          <DesignSetupPanel setup={dsetup} onChange={setDsetup} bbox={model ? meshBBox(model.mesh) : null} caseNames={caseNames}
-            keepTool={tool === 'keep'} onKeepTool={(on) => setTool(on ? 'keep' : 'none')}
-            selected={shapeSel} onSelect={setShapeSel} gizmo={gizmo} onGizmo={setGizmo}
-            onImport={(k) => {
-              // a file dialog of its own (a second permanent file input would be ambiguous for the model import)
-              gdImportKind.current = k;
-              const el = document.createElement('input');
-              el.type = 'file';
-              el.accept = '.stl,.step,.stp,.obj,.3mf';
-              el.onchange = () => void importDesignBody(el.files?.[0]);
-              el.click();
-            }} disabled={!model || !!running} />
+          {study && study.model === model && (
+            <button class="secondary top" data-study-open onClick={() => { setStudySel((i) => (i >= 0 ? i : study.variants.findIndex((v) => v.state === 'done' && !!v.run))); setScreen('study'); }}>
+              {t('study.open')}<Icon name="forward" size={16} />
+            </button>
+          )}
+        </div>
+      )}
+      {advChipEl}{modelSec}{materialSec}{supportsSec}{loadsSec}
+      <section class={`gd-zones ${model ? '' : 'disabled'} ${activeSec === 'design' ? 'sec-on' : ''}`}>
+        <h2><StepIcon name="zones" n={5} />{t(advanced ? 'gd.stepSpace' : 'gd.stepZones')} <Info text={t('gd.setupHelp')} /></h2>
+        <DesignSetupPanel part="zones" advanced={advanced} {...setupProps} />
+      </section>
+      <section class={`gd-goal ${model ? '' : 'disabled'}`}>
+        <h2><StepIcon name="goal" n={6} />{t('gd.stepGoal')} <Info text={t('design.help')} /></h2>
+        <div class="seg gd-mode" role="group" aria-label={t('design.goal')}>
+          {(['stiff', 'light'] as const).map((m) => (
+            <button key={m} class={dsetup.mode === m ? 'on' : ''} aria-pressed={dsetup.mode === m} data-gd-mode={m} disabled={!!running}
+              onClick={() => setDsetup((x) => ({ ...x, mode: m }))}>{t(`design.goal.${m}`)}</button>
+          ))}
+        </div>
+        <small class="muted">{t(`design.goalHelp.${dsetup.mode}`)}</small>
+        {studyOn && advanced ? (
+          <StudySetup params={{ ...studyParams, materials: studyParams.materials.length ? studyParams.materials : [material.id] }}
+            onChange={setStudyParams} materials={materials.map((m) => ({ id: m.id, name: matName(m) }))} disabled={!model || !!running} />
+        ) : dsetup.mode === 'stiff' ? (
+          <div class="res-slider">
+            <div class="res-value">{t('design.keep', { p: fmt(topoVol * 100, 0) })}</div>
+            <input type="range" min={0.1} max={0.9} step={0.05} value={topoVol} aria-label={t('design.keepLabel')}
+              onInput={(e) => setTopoVol(+(e.target as HTMLInputElement).value)} />
+            <div class="res-ends"><span>{t('design.light')}</span><span>{t('design.stiff')}</span></div>
+          </div>
+        ) : (
+          <div class="gd-group gd-sf">
+            <span class="gd-label">{t('design.sfTarget')} <Info text={t('design.sfTargetHelp')} /></span>
+            <div class="seg" role="group" aria-label={t('design.sfTarget')}>
+              {[...new Set([1.5, 2, 3, dsetup.sfTarget])].sort((a, b) => a - b).map((v) => (
+                <button key={v} class={dsetup.sfTarget === v ? 'on' : ''} aria-pressed={dsetup.sfTarget === v} data-gd-sf={v} disabled={!!running}
+                  onClick={() => setDsetup((x) => ({ ...x, sfTarget: v }))}>{fmt(v, v % 1 ? (v * 10) % 1 ? 2 : 1 : 0)}</button>
+              ))}
+            </div>
+          </div>
+        )}
+        {advanced && (
           <label class="check study-toggle">
             <input type="checkbox" checked={studyOn} data-study-toggle disabled={!model || !!running} onChange={(e) => setStudyOn((e.target as HTMLInputElement).checked)} />
             {t('study.toggle')} <Info text={t('study.toggleHelp')} />
           </label>
-          {studyOn && (
-            <StudySetup params={{ ...studyParams, materials: studyParams.materials.length ? studyParams.materials : [material.id] }}
-              onChange={setStudyParams} materials={materials.map((m) => ({ id: m.id, name: matName(m) }))} disabled={!model || !!running} />
-          )}
-          <div class="row">
-            {studyOn ? (
-              <button class="secondary" data-study-run disabled={!model || !!running || studyCount({ ...studyParams, materials: studyParams.materials.length ? studyParams.materials : [material.id] }) < 1}
-                onClick={() => void runStudy()}>{t('study.run')}</button>
-            ) : (
-              <button class="secondary" disabled={!model || !!running} onClick={() => optimize()}>{t('design.run')}</button>
-            )}
-            {design && design.model === model && !running && (
-              <button class="link" onClick={() => setScreen('design')}>{t('design.open')}</button>
-            )}
-            {study && study.model === model && !running && (
-              <button class="link" data-study-open onClick={() => { setStudySel((i) => (i >= 0 ? i : study.variants.findIndex((v) => v.state === 'done' && !!v.run))); setScreen('study'); }}>{t('study.open')}</button>
-            )}
+        )}
+        {advanced && (
+          <details class="gd-more">
+            <summary>{t('gd.more')}</summary>
+            <div class="res-slider gd-res">
+              <div class="res-value">{t('run.voxels', { n: (Math.min(voxelTarget, dsetup.mode === 'light' ? TOPO_LIGHT_MAX_VOXELS : TOPO_MAX_VOXELS) / 1000).toLocaleString(lang) + 'k' })}</div>
+              <input type="range" min={0} max={1} step={0.005} value={sliderFromVoxels(voxelTarget)} aria-label={t('run.resolution')}
+                onInput={(e) => setVoxelTarget(voxelsFromSlider(+(e.target as HTMLInputElement).value))} />
+              <div class="res-ends"><span>{t('run.fastest')}</span><span>{t('run.most')}</span></div>
+            </div>
+            <DesignSetupPanel part="extra" advanced {...setupProps} />
+          </details>
+        )}
+        <div class="seg gd-speed" role="group" aria-label={t('gd.speed')}>
+          {(['fast', 'accurate'] as Mode[]).map((m) => (
+            <button key={m} class={mode === m ? 'on' : ''} aria-pressed={mode === m} disabled={!!running} onClick={() => setMode(m)}>{t(`run.${m}` as Key)}</button>
+          ))}
+        </div>
+        {running ? (
+          <div class="progress">
+            <div>{studyNote ?? t(`stage.${running.stage}` as Key)}</div>
+            <div class="bar"><div style={{ width: `${Math.round(running.fraction * 100)}%` }} /></div>
+            <button onClick={() => setAskCancel(true)}>{t('run.cancel')}</button>
           </div>
-          <small class="muted">{t('design.note')}</small>
-        </section>
-      )}
+        ) : studyOn && advanced ? (
+          <button class="primary" data-study-run disabled={!model || studyCount({ ...studyParams, materials: studyParams.materials.length ? studyParams.materials : [material.id] }) < 1}
+            onClick={() => void runStudy()}>{t('study.run')}</button>
+        ) : (
+          <button class="primary" data-gd-run disabled={!model} onClick={() => optimize()}>{t('design.run')}</button>
+        )}
+        {runError && <p class="error">{runError}</p>}
+        <small class="muted">{t('design.note')}</small>
+      </section>
     </>
   );
 
   return (
-    <div class={`app ${advanced ? 'advanced' : 'essential'} ${dark ? 'dark' : ''}`}>
+    <div class={`app ${advanced ? 'advanced' : 'essential'} ${gd ? 'prog-gd' : 'prog-check'} ${dark ? 'dark' : ''}`}>
       <header>
         <div class="brand">
           <span class="logo" aria-hidden="true">
             <svg viewBox="0 0 32 32" width="30" height="30"><path d="M4 24 L13 15 L17 19 L28 8" fill="none" stroke="currentColor" stroke-width="3.2" stroke-linecap="round" stroke-linejoin="round" /><circle cx="17" cy="19" r="3.6" fill="#e11d48" /></svg>
           </span>
           <h1>{t('app.title')}</h1>
+          {app && (
+            <button class="app-pill" data-app-pill={app} onClick={() => setApp(null)} title={t('app.switch')}>
+              <Icon name={gd ? 'shape' : 'run'} size={16} />{t(gd ? 'app.gd' : 'app.check')}<Icon name="chevron" size={14} />
+            </button>
+          )}
         </div>
         <div class="seg mode-switch" role="group" aria-label={t('adv.label')}>
           <button class={!advanced ? 'on' : ''} aria-pressed={!advanced} onClick={() => setAdvanced(false)}>Essential</button>
@@ -2313,7 +2412,23 @@ export function App() {
           <button class="lang" onClick={() => setLang(lang === 'de' ? 'en' : 'de')}>{t('lang.switch')}</button>
         </div>
       </header>
-      <main>
+      {!app && (
+        <div class="start" role="dialog" aria-label={t('app.chooseTitle')}>
+          <h2>{t('app.chooseTitle')}</h2>
+          {model && <p class="muted">{t('app.keepsModel', { name: model.name })}</p>}
+          <div class="start-cards">
+            {(['check', 'gd'] as AppKind[]).map((k) => (
+              <button key={k} class={`start-card sc-${k}`} data-app={k} onClick={() => { switchApp(k); setApp(k); }}>
+                <span class="start-ic"><Icon name={k === 'gd' ? 'shape' : 'run'} size={30} /></span>
+                <strong>{t(k === 'gd' ? 'app.gd' : 'app.check')}</strong>
+                <span>{t(k === 'gd' ? 'app.gdText' : 'app.checkText')}</span>
+                <small class="muted">{t(k === 'gd' ? 'app.gdSteps' : 'app.checkSteps')}</small>
+              </button>
+            ))}
+          </div>
+        </div>
+      )}
+      <main inert={!app || undefined}>
         <aside class={`${showResult ? 'result-mode' : ''} ${activeSec && !showResult ? 'focusing' : ''}`}>
           {assigning ? assignPanel : showResult && result && ev && fieldContext ? (
             <ResultPanel
@@ -2340,16 +2455,19 @@ export function App() {
               onBack={() => { setView({ ...view, probeMode: false }); setScreen('edit'); }}
               onSave={saveResult}
               onCsv={saveCsv}
+              bridge={origin && model !== origin.model
+                ? { text: t('app.bridgeBack'), label: t('app.backToGd'), act: backToDesign }
+                : { text: t('app.bridgeToGd'), label: t('app.toGd'), act: () => switchApp('gd') }}
             />
-          ) : screen === 'design' && design ? (
+          ) : gd && screen === 'design' && design ? (
             <DesignPanel design={design.res} target={design.volume} mode={design.mode} sfTarget={design.sfTarget} check={design.check}
               showPart={showPart} onShowPart={setShowPart}
               onStl={saveDesignStl} on3mf={() => void saveDesign3mf()} onBack={() => setScreen(fromStudy && study ? 'study' : 'edit')} onVerify={design.model === model ? verifyDesign : null}
               onRetarget={design.model === model && !running ? retargetDesign : null} />
-          ) : screen === 'study' && study ? (
+          ) : gd && screen === 'study' && study ? (
             <StudyPanel cards={study.variants} selected={studySel} onSelect={setStudySel} onOpen={(i) => void openVariant(i)}
               onBack={() => setScreen('edit')} onResume={study.model === model && !running ? () => void runStudy(true) : null} />
-          ) : editPanel}
+          ) : gd ? gdPanel : checkPanel}
         </aside>
 
         <div class="stage">
@@ -2369,7 +2487,7 @@ export function App() {
               deformFactor={deformScale(size, refDisp, view.deformed && !view.section, advanced && view.trueScale)} maxDisp={(evView ?? ev).maxDisplacement} />
           )}
           {showResult && advanced && view.probeMode && <div class="probe-hint">{t('probe.hint')}</div>}
-          {guide !== 0 && model && !assigning && (
+          {guide !== 0 && !gd && model && !assigning && (
             <Guide key={Math.abs(guide)} open={guide > 0} setOpen={(o) => setGuide((g) => (o ? Math.abs(g) : -Math.abs(g)))}
               screen={screen === 'study' ? 'design' : screen} running={!!running} runError={runError}
               tool={tool} setTool={setTool}
@@ -2384,7 +2502,7 @@ export function App() {
               isPrintable={(id) => printable(materials.find((m) => m.id === id) ?? material)}
               printed={printed} setPrinted={setPrinted} setPrintVec={setPrintVec} circleD={circleD} setCircleD={setCircleD}
               mode={mode} setMode={setMode} onRun={requestRun}
-              verdict={guideVerdict} onEdit={() => setScreen('edit')} onOptimize={advanced ? optimize : null}
+              verdict={guideVerdict} onEdit={() => setScreen('edit')} onOptimize={() => switchApp('gd')}
               viewFrom={(d) => viewer.current?.viewFrom(d)} onInset={(px) => viewer.current?.setInsetRight(px)} />
           )}
         </div>

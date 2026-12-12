@@ -13,7 +13,7 @@ await declineGuide(page);
 const errors = [];
 page.on('pageerror', (e) => errors.push(String(e)));
 page.on('console', (m) => m.type() === 'error' && errors.push(m.text()));
-await page.goto(url);
+await page.goto(new URL('?app=check', url).href);
 await page.getByRole('button', { name: 'Advanced' }).click();
 await page.getByText('Beispiel laden').click();
 await page.waitForTimeout(400);

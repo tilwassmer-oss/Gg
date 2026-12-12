@@ -25,7 +25,7 @@ const errors = [];
 page.on('pageerror', (e) => errors.push(String(e)));
 page.on('dialog', (d) => d.accept());
 page.on('console', (m) => m.type() === 'error' && errors.push(m.text()));
-await page.goto(url);
+await page.goto(new URL('?app=check', url).href);
 await page.locator('input[type=file]').first().setInputFiles({ name: 'two.stl', mimeType: 'model/stl', buffer: Buffer.from(stl) });
 await page.locator('.assign').waitFor({ timeout: 20000 });
 const rows = page.locator('.body-row');

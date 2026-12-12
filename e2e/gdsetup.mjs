@@ -15,7 +15,7 @@ const errors = [];
 page.on('pageerror', (e) => errors.push(String(e)));
 page.on('dialog', (d) => d.accept());
 page.on('console', (m) => m.type() === 'error' && errors.push(m.text()));
-await page.goto(url);
+await page.goto(new URL('?app=gd', url).href);
 await page.getByRole('button', { name: 'Advanced' }).click();
 await page.getByText('Beispiel laden').click();
 await page.waitForTimeout(400);
@@ -39,7 +39,7 @@ await page.locator('[data-gd-add=box]').click();
 await page.waitForTimeout(300);
 res.shapeItem = await page.locator('.gd-list li').first().innerText();
 await page.getByRole('button', { name: 'Drehen' }).click();
-await page.locator('.design-sec').scrollIntoViewIfNeeded();
+await page.locator('.gd-goal').scrollIntoViewIfNeeded();
 await page.waitForTimeout(300);
 await page.screenshot({ path: `${out}/gd-setup-box.png` });
 // kept face: pick the arm's underside
@@ -47,6 +47,7 @@ await page.locator('[data-gd-keep-tool]').click();
 await clickAt([55, 10, 30], [0.6, -1, -0.7]);
 res.keepFaces = await page.locator('.gd-keep').innerText().then((s) => (s.match(/\d+ Fläche/) ?? [''])[0]);
 await page.locator('[data-gd-keep-tool]').click();
+await page.locator('.gd-more > summary').click();
 await page.getByLabel('quer zu Y').check();
 await page.waitForTimeout(300);
 await page.screenshot({ path: `${out}/gd-setup-keep.png` });
@@ -59,9 +60,10 @@ await page.locator('input[type=file]').first().setInputFiles({ name: 'bracket.br
 await page.waitForTimeout(1500);
 res.reopenShape = await page.locator('.gd-list li').count();
 res.reopenFaces = await page.locator('.gd-keep').innerText().then((s) => (s.match(/\d+ Fläche/) ?? [''])[0]);
+await page.locator('.gd-more > summary').click();
 res.reopenSym = await page.getByLabel('quer zu Y').isChecked();
 // short optimisation with the set-up (coarse resolution, fast mode)
-await page.locator('.res-slider input[type=range]').first().evaluate((el) => {
+await page.locator('.gd-res input[type=range]').evaluate((el) => {
   el.value = '0';
   el.dispatchEvent(new Event('input', { bubbles: true }));
 });

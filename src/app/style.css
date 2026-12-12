@@ -915,3 +915,46 @@ ul.notes li .icon-svg { color: var(--yellow); margin-top: 1px; }
 .study-card-figs .bad { color: var(--red); }
 .study-badge { align-self: flex-start; font-size: 0.72rem; padding: 1px 7px; border-radius: 999px; background: var(--accent-soft); color: var(--accent); border: 1px solid var(--accent-line); }
 .study-card.failed .study-card-btn, .study-card.queued .study-card-btn { opacity: 0.7; }
+
+/* ---- two programs: "Festigkeit prüfen" (teal / blue) and "Generatives Design" (pastel pink / lilac) ---- */
+.app.prog-gd.essential { --accent: #db2777; --accent-soft: #fdeef5; --accent-line: #f5b8d4; --tint: #fbf6f8; }
+.app.prog-gd.advanced { --accent: #9333ea; --accent-soft: #f4edfd; --accent-line: #d6bdf7; --tint: #f8f6fb; }
+html.dark .app.prog-gd.essential { --accent: #f28dbd; --accent-fill: #c0447f; --accent-soft: #2c1c24; --accent-line: #5c3348; --tint: #171617; }
+html.dark .app.prog-gd.advanced { --accent: #c3a0f4; --accent-fill: #8452c9; --accent-soft: #241d31; --accent-line: #48376a; --tint: #161618; }
+.app-pill { display: inline-flex; align-items: center; gap: 6px; margin-left: 6px; padding: 4px 8px 4px 10px; border-radius: 999px;
+  border: 1px solid var(--accent-line); background: var(--accent-soft); color: var(--accent); font-weight: 600; font-size: 0.88rem; }
+.app-pill:hover { filter: brightness(0.97); }
+.app-bridge { margin: 14px 0 6px; padding: 10px 12px; border: 1px dashed var(--line); border-radius: 10px; display: flex; flex-direction: column; gap: 4px; font-size: 0.9rem; color: var(--muted); }
+.app-bridge .link { align-self: flex-start; display: inline-flex; align-items: center; gap: 4px; font-weight: 600; }
+.app.prog-check .app-bridge .link { color: #c0267a; }
+html.dark .app.prog-check .app-bridge .link { color: #f28dbd; }
+.design-origin .row { gap: 10px; align-items: center; }
+.gd-open { gap: 8px; }
+.gd-open button.secondary.top { flex: 1; }
+.gd-speed { display: flex; margin: 12px 0 10px; }
+.gd-speed button { flex: 1; }
+.gd-goal .res-slider { margin-top: 8px; }
+.gd-more { margin: 8px 0; border: 1px solid var(--line); border-radius: 8px; padding: 4px 10px; background: var(--subtle); }
+.gd-more > summary { cursor: pointer; font-weight: 600; padding: 4px 0; font-size: 0.92rem; }
+.gd-goal button.primary { width: 100%; }
+
+/* start screen: choose the program */
+.app { position: relative; }
+.app > header { position: relative; z-index: 31; }
+.start { position: absolute; inset: 0; padding-top: 70px !important; z-index: 30; display: flex; flex-direction: column; align-items: center; justify-content: center;
+  gap: 10px; padding: 24px; background: var(--bg); }
+.start h2 { margin: 0; font-size: 1.5rem; }
+.start-cards { display: grid; grid-template-columns: repeat(2, minmax(0, 340px)); gap: 20px; margin-top: 14px; align-items: stretch; }
+.start-card { justify-content: flex-start; height: 100%; display: flex; flex-direction: column; align-items: flex-start; gap: 8px; text-align: left; padding: 22px; border-radius: 16px;
+  border: 1px solid var(--line); background: var(--panel); color: var(--text); cursor: pointer; transition: transform 0.12s, box-shadow 0.12s, border-color 0.12s; }
+.start-card:hover, .start-card:focus-visible { transform: translateY(-2px); box-shadow: 0 8px 24px rgba(20, 20, 40, 0.1); }
+.start-card strong { font-size: 1.2rem; }
+.start-card span:not(.start-ic) { line-height: 1.45; }
+.start-ic { width: 52px; height: 52px; border-radius: 14px; display: inline-flex; align-items: center; justify-content: center; }
+.start-card.sc-check { --c: #0d9488; --cs: #e6f6f4; }
+.start-card.sc-gd { --c: #db2777; --cs: #fdeef5; background: linear-gradient(160deg, var(--panel) 60%, #f6eefc); }
+.start-card .start-ic { color: var(--c); background: var(--cs); }
+.start-card:hover { border-color: var(--c); }
+html.dark .start-card.sc-check { --c: #4dbfb0; --cs: #1b2a28; }
+html.dark .start-card.sc-gd { --c: #f28dbd; --cs: #2c1c24; background: linear-gradient(160deg, var(--panel) 60%, #231c2c); }
+@media (max-width: 760px) { .start-cards { grid-template-columns: 1fr; } .start { justify-content: flex-start; overflow-y: auto; } }
