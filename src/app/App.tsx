@@ -1456,10 +1456,12 @@ export function App() {
         ))}
       </div>
       {bodies.some((b) => !b.role) && <p class="muted small">{t('bodies.open', { n: bodies.filter((b) => !b.role).length })}</p>}
-      <button class="primary" disabled={bodies.some((b) => !b.role) || !bodies.some((b) => b.role === 'test')} onClick={() => finalize(bodies)}>
-        {t('bodies.apply')}
-      </button>
-      <button class="link" onClick={() => { setAssigning(false); setBodies([]); viewer.current?.setMesh(null); }}>{t('bodies.cancel')}</button>
+      <div class="row end">
+        <button class="link" onClick={() => { setAssigning(false); setBodies([]); viewer.current?.setMesh(null); }}>{t('bodies.cancel')}</button>
+        <button class="primary" disabled={bodies.some((b) => !b.role) || !bodies.some((b) => b.role === 'test')} onClick={() => finalize(bodies)}>
+          {t('bodies.apply')}
+        </button>
+      </div>
     </section>
   );
 
@@ -1905,7 +1907,7 @@ export function App() {
           {showResult && advanced && view.probeMode && <div class="probe-hint">{t('probe.hint')}</div>}
           {guide !== 0 && model && !assigning && (
             <Guide key={Math.abs(guide)} open={guide > 0} setOpen={(o) => setGuide((g) => (o ? Math.abs(g) : -Math.abs(g)))}
-              screen={screen} running={!!running}
+              screen={screen} running={!!running} runError={runError}
               tool={tool} setTool={setTool}
               supports={supports} undoSupport={() => setSupports(supports.slice(0, -1))} clearSupports={() => setSupports([])}
               loads={loads.map((l, i) => ({ id: l.id, kg: l.kg, dir: l.dir, color: LOAD_COLORS[i % LOAD_COLORS.length] }))}

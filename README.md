@@ -9,8 +9,13 @@ Nach jedem Import bietet BreakPoint einen **Schritt-für-Schritt-Assistenten** f
 (Code: `src/app/Guide.tsx`). Gestaltet nach gängigen Wizard-Regeln (NN/g) und der Frage, was ein völlig
 unerfahrener Nutzer braucht:
 
+- **Kurzer Start in der Mitte:** „Hält dein Teil?“, ein Satz, *Ja, führ mich* / *Nein, ich stelle selbst ein*.
+  Nach „Ja“ schwebt die Karte in ihre Ecke.
 - **Modell bleibt sichtbar:** Die Karte ist rechts angedockt, die 3D-Ansicht zentriert das Teil daneben
   (`Viewer.setInsetRight`); kein abgedunkelter Hintergrund. Auf dem Handy sitzt sie unten.
+- **Antworten wählen, dann bestätigen:** Ein Klick auf eine Antwort markiert sie nur; die nächste Seite kommt erst
+  mit dem Bestätigungsknopf unten rechts (Doppelklick geht auch). **Ja steht immer links von Nein**, „Weiß ich
+  nicht“ darunter; in allen Dialogen der Seite steht Abbrechen/Zurück links, Bestätigen rechts.
 - **Fünf nummerierte Schritte** (Material · Befestigung · Belastung · Überprüfen · Ergebnis); erledigte Schritte
   bleiben anklickbar, „Weiter“-Knöpfe sagen, wohin es geht. Was schon gesetzt ist, wird beim Zurückspringen
   angeboten („so lassen / noch eine dazu / neu setzen“).
@@ -18,10 +23,12 @@ unerfahrener Nutzer braucht:
   Fläche).
 - **Jeder Klick ins Modell wird bestätigt** („Ist die blau markierte Fläche richtig?“) und lässt sich sofort
   rückgängig machen; Hilfe zum Finden der Fläche (Drehen/Zoomen erklärt, feste Ansichten) steht direkt dabei.
-  Während einer Frage tun Klicks ins Modell nichts.
+  Während einer Frage tun Klicks ins Modell nichts. Nach jeder Befestigung wird gefragt, ob das Teil noch an
+  einer weiteren Stelle befestigt ist.
 - **Last mit Alltagsvergleichen** (Handy, 1 l Wasser, Laptop, Getränkekiste, Erwachsener) und dem Hinweis, bei
   ruckartiger Belastung das Doppelte anzugeben; die Richtung erklärt, der Pfeil im Modell zeigt sie.
-- **Übersicht vor dem Rechnen:** alle Annahmen in Worten mit „ändern“, fehlende Angaben werden blockiert.
+- **Übersicht vor dem Rechnen:** alle Annahmen in Worten mit „ändern“, fehlende Angaben werden blockiert. Kann
+  die Rechnung nicht starten, schlägt sie fehl oder wird abgebrochen, steht das mit Grund oben in der Übersicht.
 - **Ergebnis vorgelesen:** Urteil in einem Satz, was Rot bedeutet, konkrete nächste Schritte (festeres Material,
   anders herum drucken wenn die Schichten versagen, Last prüfen, stabilere Form vorschlagen lassen in Advanced,
   bei grün: Material vergleichen / mehr Gewicht), dazu ein Satz, wie weit man der Abschätzung trauen kann.
