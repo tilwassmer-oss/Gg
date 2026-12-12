@@ -1,30 +1,48 @@
 /**
- * Topology optimisation (generative design, stage 1): minimum compliance (maximum stiffness) for a given share of
- * the material, inside the part's own volume.
+ * Topology optimisation (generative design v2, mode A "as stiff as possible"): minimum weighted compliance for a
+ * given share of the material. Method, formulas and sources: docs/generative-design.md.
  *
- * SIMP (Bendsøe 1989; Sigmund 2001, "A 99 line topology optimization code"): every voxel element gets a density
- * x ∈ [0, 1]; its stiffness is E·(Emin + (1 − Emin)·ρ^p), ρ the filtered density (density filter with a linear hat
- * of radius R voxels, Bruns & Tortorelli 2001 – mesh-independent, no checkerboards). Objective: the sum of the
- * compliances fᵀu of all load cases; constraint Σ v_e ρ_e ≤ V* (v_e the element's volume share). Update by the
- * optimality criteria method (bisection on the Lagrange multiplier, move limit 0.2, damping ½).
- * The solver is the multigrid PCG of the analysis: only the element weights change, the coarse levels get the
- * averaged weights (reweightHierarchy) and every solve starts from the displacement of the previous design.
+ * - One design variable x_e ∈ [0, 1] per voxel element of the analysis grid. Element tags: 1 design, 2 keep
+ *   (solid), 3 keep free (void); only tag 1 is optimised.
+ * - Density pipeline (gd/pipeline.ts): x → Gaussian density filter → Heaviside projection (β = 1 → 16) → tags →
+ *   ρ̄. Each stage has its own chain rule.
+ * - SIMP: E(ρ̄) = E·(Emin + (1 − Emin)·ρ̄³), Emin = 1e-6; isotropic (print direction and layer adhesion only enter
+ *   the check of the result).
+ * - Objective Σ_k w_k c_k / c_k⁰ over the load cases (c_k = f_kᵀu_k, c_k⁰ at the start design), constraint
+ *   V(ρ̄) ≤ V_f · V_domain. Update by MMA (gd/mma.ts); optimality criteria as a fallback.
+ * - Solver: the multigrid PCG of the analysis; the coarse levels get the averaged element weights
+ *   (reweightHierarchy), every solve starts from the previous displacement, and the tolerance follows β
+ *   (1e-3 for β ≤ 2, 1e-4 for β ≤ 8, 1e-6 at β = 16 and for the final design).
  *
- * Elements at supports and loads stay solid (passive): there the load is introduced. The self weight is not
- * part of the objective (it would depend on the design); the result is checked by the normal analysis.
+ * The self weight is not part of the objective (it would depend on the design); the result is checked by the
+ * normal analysis.
  */
 import { reweightHierarchy, solvePCG, type Level } from './fem';
 import type { Vec3 } from './mesh';
+import { MMA } from './gd/mma';
+import { Chain, ConeFilter, FixTags, GaussFilter, Heaviside, TAG_DESIGN, TAG_KEEP, TAG_VOID, type Stage } from './gd/pipeline';
 
 export interface TopoOptions {
-  /** share of the part's material that stays (0.05 … 0.95) */
+  /** objective: 'stiff' = mode A (maximum stiffness for a share of the material) */
+  mode?: 'stiff';
+  /** share of the material of the domain that stays (0.05 … 0.95) */
   volume: number;
-  /** filter radius in voxels (default 2: smallest members about 3 voxels thick) */
-  radius?: number;
-  /** maximum number of design iterations (default 60) */
+  /** smallest member thickness in mm: Gaussian filter σ = rMin / 2 (default max(3·h, 1.5 mm)) */
+  rMin?: number;
+  /** maximum number of design iterations (default 300) */
   maxIter?: number;
   /** SIMP penalty (default 3) */
   penal?: number;
+  /** weights of the load cases (default 1 each) */
+  weights?: number[];
+  /** update rule (default 'mma'; 'oc' = optimality criteria, fallback) */
+  optimizer?: 'mma' | 'oc';
+  /** density filter (default 'gauss'; 'cone' = linear hat of radius rMin as in top3d) */
+  filter?: 'gauss' | 'cone';
+  /** Heaviside projection with continuation of β (default true) */
+  projection?: boolean;
+  /** stiffness of void relative to solid (default EMIN = 1e-6; for measurements) */
+  eMin?: number;
 }
 
 export interface TopoProgress {
@@ -32,31 +50,37 @@ export interface TopoProgress {
   topoMax: number;
   /** compliance relative to the full part (1 = as stiff as the full part, 2 = half as stiff) */
   topoC: number;
-  /** share of the material (filtered densities) */
+  /** share of the material (physical densities) */
   topoVol: number;
-  /** largest change of a density in the last iteration */
+  /** largest change of a design variable in the last iteration */
   topoChange: number;
+  /** sharpness of the projection */
+  topoBeta?: number;
   /** mean density along z (nx × ny), y (nx × nz) and x (ny × nz), for a live picture */
   topoProj?: { nx: number; ny: number; nz: number; xy: Float32Array; xz: Float32Array; yz: Float32Array };
 }
 
 export interface TopoResult {
   grid: { nx: number; ny: number; nz: number; h: number; origin: Vec3 };
-  /** grid cell of every element and its final (filtered) density */
+  /** grid cell of every element and its final physical density ρ̄ */
   elCell: Int32Array;
   rho: Float32Array;
-  /** 1 = kept solid (support / load region) */
+  /** 1 = kept solid (tag 2) */
   passive: Uint8Array;
+  /** element tags (1 design, 2 keep, 3 keep free) */
+  tags: Uint8Array;
   target: number;
-  /** share of the material kept (filtered densities, and of the solid voxels ≥ 0.5) */
+  /** share of the material kept (physical densities, and of the solid voxels ≥ 0.5) */
   volume: number;
   volumeSolid: number;
-  /** total compliance fᵀu (N·mm) of the full part and of the design; stiffness ratio = compliance0 / compliance */
+  /** total compliance Σ fᵀu (N·mm) of the full part and of the design; stiffness ratio = compliance0 / compliance */
   compliance0: number;
   compliance: number;
-  history: { c: number; v: number; change: number }[];
+  history: { c: number; v: number; change: number; beta: number; cg: number }[];
   iterations: number;
   converged: boolean;
+  /** method actually used */
+  method: { optimizer: 'mma' | 'oc'; filter: 'gauss' | 'cone'; rMin: number; projection: boolean; betaEnd: number; eta: number };
   /** surface of the voxels with density ≥ 0.5 (smoothed), mm */
   surface: { positions: Float32Array; indices: Uint32Array };
 }
@@ -68,202 +92,213 @@ export interface TopoInput {
   forces: Float64Array[];
   /** volume share of each element (fill fraction of the voxel) */
   elVol: Float64Array;
-  /** nodes at supports and loads: the elements around them stay solid */
+  /** nodes at supports and loads: without `tags` the elements around them are kept solid */
   keepNodes: Uint8Array;
+  /** element tags (1 design, 2 keep, 3 keep free); default: keep around keepNodes, design elsewhere */
+  tags?: Uint8Array;
   tol?: number;
 }
 
-const EMIN = 1e-3;
+/** stiffness of void relative to solid (smaller makes the multigrid PCG converge badly) */
+export const EMIN = 1e-6;
+const BETA_MAX = 16;
+
+/** default tags: elements touching a support or load node are kept solid */
+export function defaultTags(L0: Level, keepNodes: Uint8Array): Uint8Array {
+  const tags = new Uint8Array(L0.nEl).fill(TAG_DESIGN);
+  for (let e = 0; e < L0.nEl; e++) for (let a = 0; a < 8; a++) if (keepNodes[L0.elNodes[e * 8 + a]]) { tags[e] = TAG_KEEP; break; }
+  return tags;
+}
+
+/** the density pipeline x → ρ̄ for the options (h: voxel edge, mm) */
+export function makeChain(grid: TopoInput['grid'], elCell: Int32Array, tags: Uint8Array, opt: { filter: 'gauss' | 'cone'; rMin: number; projection: boolean; beta?: number }) {
+  const n = elCell.length;
+  const filter: Stage = opt.filter === 'cone'
+    ? new ConeFilter(grid.nx, grid.ny, grid.nz, elCell, opt.rMin / grid.h)
+    : new GaussFilter(grid.nx, grid.ny, grid.nz, elCell, opt.rMin / (2 * grid.h));
+  const heaviside = opt.projection ? new Heaviside(n, opt.beta ?? 1) : null;
+  const stages: Stage[] = [filter, ...(heaviside ? [heaviside] : []), new FixTags(tags)];
+  return { chain: new Chain(stages, n), heaviside };
+}
+
+/**
+ * Compliances c_k = f_kᵀu_k of the design ρ̄ and their derivatives with respect to ρ̄ (self-adjoint):
+ * ∂c/∂ρ̄_e = −p ρ̄_e^(p−1) (1 − Emin) w_e u_eᵀ K_e u_e. Sets the element weights of the hierarchy; `us` holds the
+ * displacements (warm start, updated).
+ */
+export function compliances(levels: Level[], base: Float64Array, forces: Float64Array[], rho: Float64Array, penal: number,
+  us: (Float64Array | undefined)[], tol: number, eMin = EMIN): { c: number[]; dc: Float64Array[]; cgIt: number } {
+  const L0 = levels[0], n = L0.nEl;
+  const w = L0.elW!;
+  for (let e = 0; e < n; e++) w[e] = base[e] * (eMin + (1 - eMin) * rho[e] ** penal);
+  reweightHierarchy(levels);
+  const K1 = L0.K1, scale = L0.scale, en = L0.elNodes;
+  const ue = new Float64Array(24);
+  const c: number[] = [], dc: Float64Array[] = [];
+  let cgIt = 0;
+  forces.forEach((f, k) => {
+    const s = solvePCG(levels, f, { tol, x0: us[k] });
+    us[k] = s.u;
+    cgIt += s.iterations;
+    let C = 0;
+    for (let i = 0; i < f.length; i++) C += f[i] * s.u[i];
+    c.push(C);
+    const d = new Float64Array(n);
+    for (let e = 0; e < n; e++) {
+      for (let a = 0; a < 8; a++) {
+        const n3 = en[e * 8 + a] * 3;
+        ue[a * 3] = s.u[n3]; ue[a * 3 + 1] = s.u[n3 + 1]; ue[a * 3 + 2] = s.u[n3 + 2];
+      }
+      let en0 = 0;
+      for (let i = 0; i < 24; i++) {
+        let t = 0;
+        const o = i * 24;
+        for (let j = 0; j < 24; j++) t += K1[o + j] * ue[j];
+        en0 += ue[i] * t;
+      }
+      d[e] = -penal * rho[e] ** (penal - 1) * (1 - eMin) * base[e] * scale * en0;
+    }
+    dc.push(d);
+  });
+  return { c, dc, cgIt };
+}
 
 export function optimizeTopology(inp: TopoInput, opt: TopoOptions, progress?: (p: TopoProgress) => void): TopoResult {
   const { levels, grid, forces, elVol, keepNodes } = inp;
   const L0 = levels[0];
   const n = L0.nEl;
   const penal = opt.penal ?? 3;
-  const R = Math.max(1, opt.radius ?? 2);
-  const maxIter = Math.max(1, opt.maxIter ?? 80);
+  const eMin = opt.eMin ?? EMIN;
+  const maxIter = Math.max(1, opt.maxIter ?? 300);
   const target = Math.min(0.95, Math.max(0.05, opt.volume));
-  const tol = inp.tol ?? 1e-6;
+  const optimizer = opt.optimizer ?? 'mma';
+  const filterKind = opt.filter ?? 'gauss';
+  const projection = opt.projection ?? true;
+  const rMin = opt.rMin ?? Math.max(3 * grid.h, 1.5);
+  const weights = forces.map((_, k) => opt.weights?.[k] ?? 1);
   const base = Float64Array.from(L0.elW ?? new Float64Array(n).fill(1));
-  const { nx, ny, nz } = grid;
+  const tags = inp.tags ? Uint8Array.from(inp.tags) : defaultTags(L0, keepNodes);
 
-  // passive elements: touching a support or load node
-  const passive = new Uint8Array(n);
-  for (let e = 0; e < n; e++) for (let a = 0; a < 8; a++) if (keepNodes[L0.elNodes[e * 8 + a]]) { passive[e] = 1; break; }
-
-  // density filter (linear hat, radius R voxels) as a CSR matrix over the elements
-  const cellEl = new Int32Array(nx * ny * nz).fill(-1);
-  for (let e = 0; e < n; e++) cellEl[L0.elCell[e]] = e;
-  const offs: [number, number, number, number][] = [];
-  const r = Math.ceil(R) - 1;
-  for (let k = -r; k <= r; k++) for (let j = -r; j <= r; j++) for (let i = -r; i <= r; i++) {
-    const d = Math.hypot(i, j, k);
-    if (d < R) offs.push([i, j, k, R - d]);
-  }
-  const fPtr = new Int32Array(n + 1);
-  const fIdx: number[] = [], fW: number[] = [];
+  const { chain, heaviside } = makeChain(grid, L0.elCell, tags, { filter: filterKind, rMin, projection });
+  // design variables: the elements with tag 1
+  const design: number[] = [];
+  let vDomain = 0, vKeep = 0, vDesign = 0;
   for (let e = 0; e < n; e++) {
-    const c = L0.elCell[e];
-    const ci = c % nx, cj = Math.floor(c / nx) % ny, ck = Math.floor(c / (nx * ny));
-    for (const [i, j, k, w] of offs) {
-      const a = ci + i, b = cj + j, cc = ck + k;
-      if (a < 0 || b < 0 || cc < 0 || a >= nx || b >= ny || cc >= nz) continue;
-      const q = cellEl[a + nx * (b + ny * cc)];
-      if (q < 0) continue;
-      fIdx.push(q);
-      fW.push(w * elVol[q]);
-    }
-    fPtr[e + 1] = fIdx.length;
+    if (tags[e] === TAG_VOID) continue;
+    vDomain += elVol[e];
+    if (tags[e] === TAG_KEEP) vKeep += elVol[e];
+    else { vDesign += elVol[e]; design.push(e); }
   }
-  const FI = Int32Array.from(fIdx), FW = Float64Array.from(fW);
-  const Hs = new Float64Array(n);
-  for (let e = 0; e < n; e++) { let s = 0; for (let q = fPtr[e]; q < fPtr[e + 1]; q++) s += FW[q]; Hs[e] = s; }
-  const filter = (x: Float64Array, out: Float64Array) => {
-    for (let e = 0; e < n; e++) {
-      if (passive[e]) { out[e] = 1; continue; }
-      let s = 0;
-      for (let q = fPtr[e]; q < fPtr[e + 1]; q++) s += FW[q] * x[FI[q]];
-      out[e] = s / Hs[e];
-    }
-  };
-  // chain rule: d/dx_j = Σ_i H_ij v_j / Hs_i · d/dρ_i  (H symmetric; FW holds H_ij v_j)
-  const filterT = (g: Float64Array, out: Float64Array) => {
-    out.fill(0);
-    for (let e = 0; e < n; e++) {
-      if (passive[e]) continue;
-      const ge = g[e] / Hs[e];
-      for (let q = fPtr[e]; q < fPtr[e + 1]; q++) out[FI[q]] += FW[q] * ge;
-    }
-  };
-
-  let vTot = 0;
-  for (let e = 0; e < n; e++) vTot += elVol[e];
-  const vTarget = target * vTot;
+  const nd = design.length;
+  const vTarget = target * vDomain;
   const volumeOf = (rho: Float64Array) => { let s = 0; for (let e = 0; e < n; e++) s += elVol[e] * rho[e]; return s; };
 
-  // start: uniform density with the target volume (passive elements solid)
-  let vPass = 0;
-  for (let e = 0; e < n; e++) if (passive[e]) vPass += elVol[e];
-  const x0 = Math.min(1, Math.max(0.05, (vTarget - vPass) / Math.max(1e-12, vTot - vPass)));
-  const x = new Float64Array(n).fill(x0);
-  for (let e = 0; e < n; e++) if (passive[e]) x[e] = 1;
-  // Heaviside projection of the filtered field (threshold η = 0.5) with continuation on its sharpness β: without it
-  // large grey regions remain, and cutting them at 0.5 breaks the structure apart
-  let beta = 1, betaSince = 0;
-  const ETA = 0.5, BETA_MAX = 16;
-  const xt = new Float64Array(n), rho = new Float64Array(n), dH = new Float64Array(n);
-  const project = (src: Float64Array, out: Float64Array, deriv?: Float64Array) => {
-    const a = Math.tanh(beta * ETA), den = a + Math.tanh(beta * (1 - ETA));
-    for (let e = 0; e < n; e++) {
-      if (passive[e]) { out[e] = 1; if (deriv) deriv[e] = 0; continue; }
-      const th = Math.tanh(beta * (src[e] - ETA));
-      out[e] = (a + th) / den;
-      if (deriv) deriv[e] = (beta * (1 - th * th)) / den;
-    }
-  };
-  filter(x, xt);
-  project(xt, rho, dH);
+  // start: uniform density with the target volume in the design region (keep solid, keep-free void)
+  const x0 = Math.min(1, Math.max(0.05, (vTarget - vKeep) / Math.max(1e-12, vDesign)));
+  const x = new Float64Array(n);
+  for (let e = 0; e < n; e++) x[e] = tags[e] === TAG_KEEP ? 1 : tags[e] === TAG_VOID ? 0 : x0;
+  let rho = chain.forward(x);
 
   // the full part first: reference compliance and warm start
-  const us: Float64Array[] = [];
-  let C0 = 0;
-  for (const f of forces) {
-    const s = solvePCG(levels, f, { tol });
-    us.push(s.u);
-    for (let i = 0; i < f.length; i++) C0 += f[i] * s.u[i];
-  }
+  const us: (Float64Array | undefined)[] = forces.map(() => undefined);
+  const full = compliances(levels, base, forces, new Float64Array(n).fill(1), penal, us, 1e-6);
+  const C0 = full.c.reduce((a, b) => a + b, 0);
 
-  const K1 = L0.K1, scale = L0.scale, en = L0.elNodes;
-  const ue = new Float64Array(24);
-  const energy = (u: Float64Array, out: Float64Array) => {
-    for (let e = 0; e < n; e++) {
-      for (let a = 0; a < 8; a++) {
-        const n3 = en[e * 8 + a] * 3;
-        ue[a * 3] = u[n3]; ue[a * 3 + 1] = u[n3 + 1]; ue[a * 3 + 2] = u[n3 + 2];
-      }
-      let s = 0;
-      for (let i = 0; i < 24; i++) {
-        let t = 0;
-        const o = i * 24;
-        for (let j = 0; j < 24; j++) t += K1[o + j] * ue[j];
-        s += ue[i] * t;
-      }
-      out[e] += scale * s;
-    }
-  };
-
-  const dc = new Float64Array(n), dcx = new Float64Array(n), dvx = new Float64Array(n), en0 = new Float64Array(n);
-  const xNew = new Float64Array(n), xtNew = new Float64Array(n), rhoNew = new Float64Array(n), tmp = new Float64Array(n);
+  const mma = optimizer === 'mma' ? new MMA(nd, 1) : null;
+  const dF = new Float64Array(n), gx = new Float64Array(n), dV = new Float64Array(n), gv = new Float64Array(n);
+  const xd = new Float64Array(nd), df0d = new Float64Array(nd), dgd = new Float64Array(nd);
+  for (let e = 0; e < n; e++) dV[e] = elVol[e] / vTarget;
   const history: TopoResult['history'] = [];
-  let C = C0, change = 1, it = 0, converged = false;
+  let cRef: number[] | null = null;
+  let C = C0, change = 1, it = 0, converged = false, beta = 1, betaSince = 0, ok = 0;
   const proj = () => projections(grid, L0.elCell, rho);
+  // β steps every 40 iterations at most; a smaller budget (fast mode) still reaches β = 16 with time to settle
+  const betaEvery = Math.max(10, Math.min(40, Math.floor((maxIter - 20) / 5)));
 
   for (it = 1; it <= maxIter; it++) {
-    // stiffness of the current design
-    const w = L0.elW!;
-    for (let e = 0; e < n; e++) w[e] = base[e] * (EMIN + (1 - EMIN) * rho[e] ** penal);
-    reweightHierarchy(levels);
-    C = 0;
-    en0.fill(0);
-    forces.forEach((f, c) => {
-      // the design update needs only a rough solution; the warm start keeps it cheap
-      const s = solvePCG(levels, f, { tol: Math.max(tol, 1e-4), x0: us[c] });
-      us[c] = s.u;
-      for (let i = 0; i < f.length; i++) C += f[i] * s.u[i];
-      energy(s.u, en0);
-    });
-    // dC/dρ_e = −p ρ^(p−1) (1 − Emin) base_e uᵀ K1 u · scale
-    // chained through the projection (dρ/dx̃) and the filter
-    for (let e = 0; e < n; e++) dc[e] = passive[e] ? 0 : -penal * rho[e] ** (penal - 1) * (1 - EMIN) * base[e] * en0[e] * dH[e];
-    filterT(dc, dcx);
-    for (let e = 0; e < n; e++) tmp[e] = elVol[e] * dH[e];
-    filterT(tmp, dvx);
-    // optimality criteria: x ← x · √(−dC/dx / (λ dV/dx)), bisection on λ for the volume
-    let l1 = 0, l2 = 1e9;
-    const move = 0.2;
-    for (let b = 0; b < 80 && (l2 - l1) / (l1 + l2 + 1e-300) > 1e-6; b++) {
-      const lm = 0.5 * (l1 + l2);
-      for (let e = 0; e < n; e++) {
-        if (passive[e]) { xNew[e] = 1; continue; }
-        const be = Math.sqrt(Math.max(0, -dcx[e]) / (lm * Math.max(dvx[e], 1e-300)));
-        xNew[e] = Math.max(0, Math.max(x[e] - move, Math.min(1, Math.min(x[e] + move, x[e] * be))));
+    // the design update needs only a rough solution while the projection is soft; the warm start keeps it cheap
+    const tol = projection ? (beta <= 2 ? 1e-3 : beta <= 8 ? 1e-4 : 1e-6) : 1e-5;
+    const s = compliances(levels, base, forces, rho, penal, us, tol, eMin);
+    C = s.c.reduce((a, b) => a + b, 0);
+    if (!cRef) cRef = s.c.map((c) => Math.max(c, 1e-300));
+    dF.fill(0);
+    forces.forEach((_, k) => { const f = weights[k] / cRef![k]; const d = s.dc[k]; for (let e = 0; e < n; e++) dF[e] += f * d[e]; });
+    chain.backward(dF, gx);
+    chain.backward(dV, gv);
+    const g = volumeOf(rho) / vTarget - 1;
+    for (let j = 0; j < nd; j++) { const e = design[j]; xd[j] = x[e]; df0d[j] = gx[e]; dgd[j] = gv[e]; }
+
+    if (mma) change = mma.update(xd, 0, 1, df0d, [g], [dgd]);
+    else {
+      // optimality criteria: x ← x · √(−dF/dx / (λ dV/dx)), bisection on λ for the volume
+      const move = 0.2, xOld = Float64Array.from(xd);
+      let l1 = 0, l2 = 1e9;
+      for (let b = 0; b < 80 && (l2 - l1) / (l1 + l2 + 1e-300) > 1e-6; b++) {
+        const lm = 0.5 * (l1 + l2);
+        for (let j = 0; j < nd; j++) {
+          const be = Math.sqrt(Math.max(0, -df0d[j]) / (lm * Math.max(dgd[j], 1e-300)));
+          x[design[j]] = Math.max(0, Math.max(xOld[j] - move, Math.min(1, Math.min(xOld[j] + move, xOld[j] * be))));
+        }
+        if (volumeOf(chain.forward(x)) > vTarget) l1 = lm; else l2 = lm;
       }
-      filter(xNew, xtNew);
-      project(xtNew, rhoNew);
-      if (volumeOf(rhoNew) > vTarget) l1 = lm; else l2 = lm;
+      change = 0;
+      for (let j = 0; j < nd; j++) { xd[j] = x[design[j]]; change = Math.max(change, Math.abs(xd[j] - xOld[j])); }
     }
-    change = 0;
-    for (let e = 0; e < n; e++) { change = Math.max(change, Math.abs(xNew[e] - x[e])); x[e] = xNew[e]; }
-    filter(x, xt);
-    project(xt, rho, dH);
-    const v = volumeOf(rho) / vTot;
-    history.push({ c: C, v, change });
+    for (let j = 0; j < nd; j++) x[design[j]] = xd[j];
+    rho = chain.forward(x);
+    const v = volumeOf(rho) / vDomain;
+    history.push({ c: C, v, change, beta, cg: s.cgIt });
     progress?.({
-      topoIt: it, topoMax: maxIter, topoC: C / C0, topoVol: v, topoChange: change,
+      topoIt: it, topoMax: maxIter, topoC: C / C0, topoVol: v, topoChange: change, topoBeta: beta,
       ...(it % 2 === 1 || change < 0.01 ? { topoProj: proj() } : {}),
     });
+
+    // stop: sharp projection, settled design, volume met – five times in a row (OC: the top3d rule)
+    if (!mma) { if (change <= 0.01) { converged = true; break; } continue; }
+    const feasible = volumeOf(rho) / vTarget - 1 <= 1e-3;
+    ok = (!projection || beta >= BETA_MAX) && change < 0.01 && feasible ? ok + 1 : 0;
+    if (ok >= 5) { converged = true; break; }
     betaSince++;
-    // settled for this sharpness: the stiffness hardly changes any more (grey elements may still flicker)
-    const settled = (change < 0.01 && betaSince > 3) || (betaSince > 8 && Math.abs(history[it - 6].c - C) < 2e-3 * C);
-    if (beta < BETA_MAX && (settled || betaSince >= (beta === 1 ? 30 : 12))) {
+    // no step in the last iterations: the volume needs a few iterations to settle after a step
+    if (heaviside && beta < BETA_MAX && it <= maxIter - 10 && (change < 0.01 || betaSince >= betaEvery)) {
       beta *= 2;
+      heaviside.beta = beta;
       betaSince = 0;
+      ok = 0;
+      mma.resetAsymptotes();
       // the design itself is unchanged; only its projection gets sharper
-      project(xt, rho, dH);
-    } else if (beta >= BETA_MAX && settled) { converged = true; break; }
+      rho = chain.forward(x);
+    }
   }
 
+  // A short budget can end before the volume has settled after the last β step: the threshold η of the projection
+  // is moved so that the final design meets the volume exactly (volume-preserving projection, Wang et al. 2011).
+  if (heaviside && Math.abs(volumeOf(rho) / vTarget - 1) > 2e-3) {
+    let lo = 0.05, hi = 0.95;
+    for (let b = 0; b < 50; b++) {
+      heaviside.eta = 0.5 * (lo + hi);
+      rho = chain.forward(x);
+      if (volumeOf(rho) > vTarget) lo = heaviside.eta; else hi = heaviside.eta;
+    }
+  }
+  // final design solved accurately
+  const fin = compliances(levels, base, forces, rho, penal, us, 1e-6, eMin);
+  C = fin.c.reduce((a, b) => a + b, 0);
   // leave the hierarchy as it was (the analysis data still refers to the full part)
   L0.elW!.set(base);
   reweightHierarchy(levels);
 
+  const rhoOut = Float32Array.from(rho);
   let vSolid = 0;
-  for (let e = 0; e < n; e++) if (rho[e] >= 0.5) vSolid += elVol[e];
+  for (let e = 0; e < n; e++) if (tags[e] !== TAG_VOID && rho[e] >= 0.5) vSolid += elVol[e];
+  const passive = new Uint8Array(n);
+  for (let e = 0; e < n; e++) passive[e] = tags[e] === TAG_KEEP ? 1 : 0;
   return {
-    grid, elCell: Int32Array.from(L0.elCell), rho: Float32Array.from(rho), passive, target,
-    volume: volumeOf(rho) / vTot, volumeSolid: vSolid / vTot,
+    grid, elCell: Int32Array.from(L0.elCell), rho: rhoOut, passive, tags, target,
+    volume: volumeOf(rho) / vDomain, volumeSolid: vSolid / vDomain,
     compliance0: C0, compliance: C, history, iterations: Math.min(it, maxIter), converged,
-    surface: voxelSurface(grid, L0.elCell, rho, 0.5),
+    method: { optimizer, filter: filterKind, rMin, projection, betaEnd: beta, eta: heaviside?.eta ?? 0.5 },
+    surface: voxelSurface(grid, L0.elCell, rhoOut, 0.5),
   };
 }
 

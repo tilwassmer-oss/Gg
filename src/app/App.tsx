@@ -1126,9 +1126,10 @@ export function App() {
   function optimize() {
     const checked = checkedInput(true);
     if (!checked || !model) return;
-    // the optimisation runs 30–60 solves: the resolution is capped
+    // the optimisation runs 150–300 solves: the resolution is capped
     const input: AnalysisInput = { ...checked, voxelSize: undefined, targetVoxels: Math.min(checked.targetVoxels ?? 25_000, TOPO_MAX_VOXELS), nonlinear: null, buckling: false, refine: false };
-    const topo: TopoOptions = { volume: topoVol };
+    // fast mode: fewer design iterations (the projection still sharpens up to the end)
+    const topo: TopoOptions = { volume: topoVol, maxIter: mode === 'fast' ? 150 : 300 };
     bandWorker.current?.terminate();
     bandWorker.current = null;
     runInput.current = input;

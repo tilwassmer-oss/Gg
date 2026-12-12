@@ -649,6 +649,7 @@
   "wait.step.topo": "Topologie optimieren (SIMP)",
   "wait.topoTitle": "Form entsteht",
   "wait.topoIt": "Iteration {i} von max. {n}",
+  "wait.topoBeta": "Schärfe {b}",
   "wait.topoStiff": "Steifigkeit",
   "wait.topoVol": "Material",
   "wait.topoChange": "Änderung",

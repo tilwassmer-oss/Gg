@@ -13,7 +13,7 @@ describe('generative design (SIMP)', () => {
     mesh: m, material: PLA, voxelSize: 1, selfWeight: false,
     fixed: facesWithNormal(m, 0, -1), loads: [{ triangles: facesWithNormal(m, 0, 1), kg: 5 }],
   };
-  const r = runTopology(inp, { volume: 0.4, maxIter: 40 }, () => {});
+  const r = runTopology(inp, { volume: 0.4, maxIter: 150 }, () => {});
 
   it('meets the volume target and gets stiffer per material', () => {
     expect(Math.abs(r.volume - 0.4)).toBeLessThan(0.01);

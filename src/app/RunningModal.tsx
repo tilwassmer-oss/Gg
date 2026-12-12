@@ -321,7 +321,7 @@ function TopoPanel(p: { proj: TopoProgress['topoProj'] | null; hist: number[]; i
     <div class="rm-panel">
       <div class="rm-panel-h">
         {t('wait.topoTitle')}
-        <span class="mono">{info.topoIt ? t('wait.topoIt', { i: info.topoIt, n: info.topoMax ?? 0 }) : ''}</span>
+        <span class="mono">{info.topoIt ? t('wait.topoIt', { i: info.topoIt, n: info.topoMax ?? 0 }) : ''}{info.topoBeta ? ` · ${t('wait.topoBeta', { b: info.topoBeta })}` : ''}</span>
       </div>
       {proj ? (
         <div class="rm-topo">
