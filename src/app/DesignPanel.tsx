@@ -11,6 +11,8 @@ export function DesignPanel(props: {
   onShowPart: (on: boolean) => void;
   onStl: () => void;
   onBack: () => void;
+  /** stage 2: compute the shape (null: the model changed since the optimisation) */
+  onVerify: (() => void) | null;
 }) {
   const d = props.design;
   const stiff = d.compliance > 0 ? d.compliance0 / d.compliance : 0;
@@ -41,7 +43,9 @@ export function DesignPanel(props: {
           <input type="checkbox" checked={props.showPart} onChange={(e) => props.onShowPart((e.target as HTMLInputElement).checked)} />
           {t('design.showPart')}
         </label>
-        <button class="primary with-ic" onClick={props.onStl}><Icon name="download" size={16} />{t('design.stl')}</button>
+        <button class="primary with-ic" disabled={!props.onVerify} onClick={() => props.onVerify?.()}><Icon name="run" size={16} />{t('design.verify')}</button>
+        <p class="muted small">{t('design.verifyHelp')}</p>
+        <button class="with-ic design-stl" onClick={props.onStl}><Icon name="download" size={16} />{t('design.stl')}</button>
       </section>
       <section>
         <h3>{t('design.limitsTitle')}</h3>

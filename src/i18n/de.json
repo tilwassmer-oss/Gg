@@ -640,7 +640,7 @@
   "design.showPart": "Originalteil durchscheinend zeigen",
   "design.stl": "Als STL herunterladen",
   "design.limitsTitle": "Was diese erste Stufe (noch) nicht kann",
-  "design.limit1": "Optimiert auf Steifigkeit, nicht auf Festigkeit: Die neue Form vor dem Einsatz nachrechnen (STL importieren, Lager und Lasten neu setzen).",
+  "design.limit1": "Optimiert auf Steifigkeit, nicht auf Festigkeit: Mit „Form nachrechnen“ prüfen, ob die neue Form hält.",
   "design.limit2": "Überhänge und Druckrichtung werden noch nicht berücksichtigt – eventuell Stützmaterial nötig. Feinste Stege sind etwa 3 Würfel dick.",
   "design.limit3": "Eigengewicht ist nicht Teil der Optimierung. Die Oberfläche ist aus den Würfeln geglättet; im Slicer prüfen.",
   "stage.topo": "Form wird optimiert …",
@@ -722,5 +722,11 @@
   "guide.mode": "Wie genau soll gerechnet werden?",
   "guide.go": "Alles bereit – jetzt berechnen?",
   "guide.goText": "{s} Halterung(en) und {l} Last(en) sind gesetzt. Die Rechnung läuft komplett auf deinem Rechner.",
-  "guide.run": "Berechnen"
+  "guide.run": "Berechnen",
+  "design.verify": "Form nachrechnen",
+  "design.verifyHelp": "Übernimmt die optimierte Form als Modell, überträgt Halterungen und Lasten und rechnet sie durch – Festigkeit, Verformung und Knicken wie bei jedem Teil. Das Original bleibt erhalten.",
+  "design.isDesign": "Das ist die optimierte Form von „{name}“. Halterungen und Lasten wurden übertragen – bitte kurz prüfen.",
+  "design.isDesignNote": "Gerechnet mit {h} mm Würfeln (halb so groß wie bei der Optimierung), damit dünne Stege erhalten bleiben.",
+  "design.lost": "{n} Halterung(en)/Last(en) ließen sich nicht übertragen – bitte neu setzen.",
+  "design.backToOriginal": "Zurück zum Original"
 }

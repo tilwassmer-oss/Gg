@@ -640,7 +640,7 @@
   "design.showPart": "Show the original part translucent",
   "design.stl": "Download as STL",
   "design.limitsTitle": "What this first stage does not do (yet)",
-  "design.limit1": "Optimised for stiffness, not strength: analyse the new shape before use (import the STL, set supports and loads again).",
+  "design.limit1": "Optimised for stiffness, not strength: use “Check this shape” to see whether the new shape holds.",
   "design.limit2": "Overhangs and the print direction are not considered yet – support material may be needed. The thinnest members are about 3 voxels thick.",
   "design.limit3": "Self weight is not part of the optimisation. The surface is smoothed from the voxels; check it in the slicer.",
   "stage.topo": "Optimising the shape …",
@@ -722,5 +722,11 @@
   "guide.mode": "How accurate should the calculation be?",
   "guide.go": "All set – calculate now?",
   "guide.goText": "{s} support(s) and {l} load(s) are set. The calculation runs entirely on your computer.",
-  "guide.run": "Calculate"
+  "guide.run": "Calculate",
+  "design.verify": "Check this shape",
+  "design.verifyHelp": "Takes the optimised shape over as the model, carries supports and loads over and computes it – strength, deformation and buckling like any part. The original is kept.",
+  "design.isDesign": "This is the optimised shape of “{name}”. Supports and loads were carried over – please check them briefly.",
+  "design.isDesignNote": "Computed with {h} mm cubes (half the size used by the optimisation) so that thin members are kept.",
+  "design.lost": "{n} support(s)/load(s) could not be carried over – please set them again.",
+  "design.backToOriginal": "Back to the original"
 }

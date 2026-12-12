@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState } from 'preact/hooks';
 import type { AnalysisInput, AnalysisPart, Mode, TopologyResult } from '../core/analysis';
 import { binaryStl, type TopoOptions } from '../core/topopt';
 import { DesignPanel } from './DesignPanel';
+import { transferRegion } from '../core/transfer';
 import { Guide } from './Guide';
 import { MODE_TARGET } from '../core/analysis';
 import { contactTriangles } from '../core/contact';
@@ -214,6 +215,13 @@ function useLang() {
   useEffect(() => onLangChange(() => force((x) => x + 1)), []);
 }
 
+function triCentroid(m: TriMesh, t: number): Vec3 {
+  const c: Vec3 = [0, 0, 0];
+  for (let k = 0; k < 3; k++) for (let a = 0; a < 3; a++) c[a] += m.positions[m.indices[t * 3 + k] * 3 + a] / 3;
+  return c;
+}
+const dist3 = (a: Vec3, b: Vec3) => Math.hypot(a[0] - b[0], a[1] - b[1], a[2] - b[2]);
+
 function makeModel(name: string, mesh: TriMesh): Model {
   return { name, mesh, adj: triangleAdjacency(mesh), ...checkMesh(mesh) };
 }
@@ -354,6 +362,9 @@ export function App() {
   const [guide, setGuide] = useState(0);
   // generative design: share of the material to keep, the last design and whether the original part is shown
   const [topoVol, setTopoVol] = useState(0.4);
+  // generative design checked as a model of its own: the original set-up to go back to, the voxel size of the check
+  const [origin, setOrigin] = useState<{ bodies: Body[]; model: Model; supports: Support[]; loads: LoadRegion[]; fileName: string; h: number; lost: number } | null>(null);
+  const [pendingRun, setPendingRun] = useState(false);
   const [design, setDesign] = useState<{ res: TopologyResult & { threads?: number }; model: { name: string }; supportsKey: string; loadsKey: string; volume: number } | null>(null);
   const [showPart, setShowPart] = useState(true);
   const runTopo = useRef<TopoOptions | null>(null);
@@ -1038,6 +1049,8 @@ export function App() {
       material,
       mode,
       targetVoxels: tgt ?? target,
+      // an optimised shape has thin members: it is checked with half the voxel size of its optimisation
+      ...(origin && model !== origin.model && tgt === undefined ? { voxelSize: origin.h } : {}),
       supports: supports.map((x) => ({ type: x.type, triangles: x.triangles, axes: x.type === 'fixed' ? x.axes : undefined, bed: BED_PRESETS[advanced ? x.bed : DEFAULT_BED] })),
       loads: loads.map((l): LoadInput => ({
         triangles: l.triangles, kg: l.kg, dir: dirVector(model.mesh, l), kind: l.shape === 'face' ? l.kind : 'force',
@@ -1145,6 +1158,63 @@ export function App() {
     };
     w.postMessage({ type: 'topo', input, topo, threads: THREADS } satisfies WorkerIn);
   }
+
+  /** stage 2: take the optimised shape over as the model, carry supports and loads over and compute it */
+  function verifyDesign() {
+    if (!design || !model || design.model !== model) return;
+    const src = model.mesh;
+    const raw: TriMesh = { positions: Float64Array.from(design.res.surface.positions), indices: design.res.surface.indices.slice() };
+    const mesh = refineMesh(raw, modelSize(raw) / MODEL_DETAIL[TIER].div, MODEL_DETAIL[TIER].maxTriangles);
+    const tol = design.res.voxelSize;
+    let lost = 0;
+    const sups = supports.flatMap((x) => {
+      const tris = transferRegion(src, x.triangles, mesh, tol);
+      if (!tris.length) { lost++; return []; }
+      return [{ ...x, id: nextId++, triangles: tris }];
+    });
+    const lds = loads.flatMap((l) => {
+      const tris = transferRegion(src, l.triangles, mesh, tol);
+      if (!tris.length) { lost++; return []; }
+      // seed: the carried-over triangle nearest to the clicked one (its normal sets "perpendicular to the face")
+      let seed = tris[0];
+      if (l.seed !== undefined) {
+        const c = triCentroid(src, l.seed);
+        let best = Infinity;
+        for (const t of tris) { const d = dist3(triCentroid(mesh, t), c); if (d < best) { best = d; seed = t; } }
+      }
+      return [{ ...l, id: nextId++, triangles: tris, seed }];
+    });
+    const name = `${baseName(model.name)}-${t('design.fileSuffix')}`;
+    setOrigin({ bodies, model, supports, loads, fileName, h: design.res.voxelSize / 2, lost });
+    const m = makeModel(name, mesh);
+    setBodies([{ id: nextId++, name, mesh, role: 'test' }, ...bodies.filter((b) => b.role === 'env')]);
+    setModel(m);
+    viewer.current?.setMesh(m.mesh);
+    setSupports(sups);
+    setLoads(lds);
+    setTool('none');
+    setScreen('edit');
+    setPendingRun(sups.length > 0 && lds.length > 0);
+  }
+
+  function restoreOriginal() {
+    if (!origin) return;
+    setBodies(origin.bodies);
+    setModel(origin.model);
+    viewer.current?.setMesh(origin.model.mesh);
+    setSupports(origin.supports);
+    setLoads(origin.loads);
+    setFileName(origin.fileName);
+    setOrigin(null);
+    setScreen('edit');
+  }
+
+  // the check starts once the new model and its supports / loads are in place
+  useEffect(() => {
+    if (!pendingRun || !origin || model === origin.model) return;
+    setPendingRun(false);
+    run();
+  }, [pendingRun, model, supports, loads]);
 
   function saveDesignStl() {
     if (!design) return;
@@ -1400,6 +1470,14 @@ export function App() {
       )}
       <section>
         <h2><StepIcon name="model" n={1} />{t('step.import')}</h2>
+        {origin && model && model !== origin.model && (
+          <div class="design-origin">
+            <p>{t('design.isDesign', { name: origin.model.name })}</p>
+            <p class="muted small">{t('design.isDesignNote', { h: fmt(origin.h, 2) })}</p>
+            {origin.lost > 0 && <p class="warn">{t('design.lost', { n: origin.lost })}</p>}
+            <button class="small with-ic" onClick={restoreOriginal}><Icon name="back" size={14} />{t('design.backToOriginal')}</button>
+          </div>
+        )}
         {!model ? (
           <>
             <div
@@ -1797,7 +1875,7 @@ export function App() {
             />
           ) : screen === 'design' && design ? (
             <DesignPanel design={design.res} target={design.volume} showPart={showPart} onShowPart={setShowPart}
-              onStl={saveDesignStl} onBack={() => setScreen('edit')} />
+              onStl={saveDesignStl} onBack={() => setScreen('edit')} onVerify={design.model === model ? verifyDesign : null} />
           ) : editPanel}
         </aside>
 

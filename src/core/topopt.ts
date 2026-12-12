@@ -81,7 +81,7 @@ export function optimizeTopology(inp: TopoInput, opt: TopoOptions, progress?: (p
   const n = L0.nEl;
   const penal = opt.penal ?? 3;
   const R = Math.max(1, opt.radius ?? 2);
-  const maxIter = Math.max(1, opt.maxIter ?? 60);
+  const maxIter = Math.max(1, opt.maxIter ?? 80);
   const target = Math.min(0.95, Math.max(0.05, opt.volume));
   const tol = inp.tol ?? 1e-6;
   const base = Float64Array.from(L0.elW ?? new Float64Array(n).fill(1));
@@ -147,8 +147,22 @@ export function optimizeTopology(inp: TopoInput, opt: TopoOptions, progress?: (p
   const x0 = Math.min(1, Math.max(0.05, (vTarget - vPass) / Math.max(1e-12, vTot - vPass)));
   const x = new Float64Array(n).fill(x0);
   for (let e = 0; e < n; e++) if (passive[e]) x[e] = 1;
-  const rho = new Float64Array(n);
-  filter(x, rho);
+  // Heaviside projection of the filtered field (threshold η = 0.5) with continuation on its sharpness β: without it
+  // large grey regions remain, and cutting them at 0.5 breaks the structure apart
+  let beta = 1, betaSince = 0;
+  const ETA = 0.5, BETA_MAX = 16;
+  const xt = new Float64Array(n), rho = new Float64Array(n), dH = new Float64Array(n);
+  const project = (src: Float64Array, out: Float64Array, deriv?: Float64Array) => {
+    const a = Math.tanh(beta * ETA), den = a + Math.tanh(beta * (1 - ETA));
+    for (let e = 0; e < n; e++) {
+      if (passive[e]) { out[e] = 1; if (deriv) deriv[e] = 0; continue; }
+      const th = Math.tanh(beta * (src[e] - ETA));
+      out[e] = (a + th) / den;
+      if (deriv) deriv[e] = (beta * (1 - th * th)) / den;
+    }
+  };
+  filter(x, xt);
+  project(xt, rho, dH);
 
   // the full part first: reference compliance and warm start
   const us: Float64Array[] = [];
@@ -179,8 +193,7 @@ export function optimizeTopology(inp: TopoInput, opt: TopoOptions, progress?: (p
   };
 
   const dc = new Float64Array(n), dcx = new Float64Array(n), dvx = new Float64Array(n), en0 = new Float64Array(n);
-  const xNew = new Float64Array(n), rhoNew = new Float64Array(n);
-  filterT(elVol, dvx);
+  const xNew = new Float64Array(n), xtNew = new Float64Array(n), rhoNew = new Float64Array(n), tmp = new Float64Array(n);
   const history: TopoResult['history'] = [];
   let C = C0, change = 1, it = 0, converged = false;
   const proj = () => projections(grid, L0.elCell, rho);
@@ -200,8 +213,11 @@ export function optimizeTopology(inp: TopoInput, opt: TopoOptions, progress?: (p
       energy(s.u, en0);
     });
     // dC/dρ_e = −p ρ^(p−1) (1 − Emin) base_e uᵀ K1 u · scale
-    for (let e = 0; e < n; e++) dc[e] = passive[e] ? 0 : -penal * rho[e] ** (penal - 1) * (1 - EMIN) * base[e] * en0[e];
+    // chained through the projection (dρ/dx̃) and the filter
+    for (let e = 0; e < n; e++) dc[e] = passive[e] ? 0 : -penal * rho[e] ** (penal - 1) * (1 - EMIN) * base[e] * en0[e] * dH[e];
     filterT(dc, dcx);
+    for (let e = 0; e < n; e++) tmp[e] = elVol[e] * dH[e];
+    filterT(tmp, dvx);
     // optimality criteria: x ← x · √(−dC/dx / (λ dV/dx)), bisection on λ for the volume
     let l1 = 0, l2 = 1e9;
     const move = 0.2;
@@ -212,21 +228,29 @@ export function optimizeTopology(inp: TopoInput, opt: TopoOptions, progress?: (p
         const be = Math.sqrt(Math.max(0, -dcx[e]) / (lm * Math.max(dvx[e], 1e-300)));
         xNew[e] = Math.max(0, Math.max(x[e] - move, Math.min(1, Math.min(x[e] + move, x[e] * be))));
       }
-      filter(xNew, rhoNew);
+      filter(xNew, xtNew);
+      project(xtNew, rhoNew);
       if (volumeOf(rhoNew) > vTarget) l1 = lm; else l2 = lm;
     }
     change = 0;
     for (let e = 0; e < n; e++) { change = Math.max(change, Math.abs(xNew[e] - x[e])); x[e] = xNew[e]; }
-    filter(x, rho);
+    filter(x, xt);
+    project(xt, rho, dH);
     const v = volumeOf(rho) / vTot;
     history.push({ c: C, v, change });
     progress?.({
       topoIt: it, topoMax: maxIter, topoC: C / C0, topoVol: v, topoChange: change,
       ...(it % 2 === 1 || change < 0.01 ? { topoProj: proj() } : {}),
     });
-    if (change < 0.01 && it > 5) { converged = true; break; }
-    // grey elements can keep flickering while the stiffness has long settled
-    if (it > 15 && Math.abs(history[it - 6].c - C) < 2e-3 * C) { converged = true; break; }
+    betaSince++;
+    // settled for this sharpness: the stiffness hardly changes any more (grey elements may still flicker)
+    const settled = (change < 0.01 && betaSince > 3) || (betaSince > 8 && Math.abs(history[it - 6].c - C) < 2e-3 * C);
+    if (beta < BETA_MAX && (settled || betaSince >= (beta === 1 ? 30 : 12))) {
+      beta *= 2;
+      betaSince = 0;
+      // the design itself is unchanged; only its projection gets sharper
+      project(xt, rho, dH);
+    } else if (beta >= BETA_MAX && settled) { converged = true; break; }
   }
 
   // leave the hierarchy as it was (the analysis data still refers to the full part)
@@ -275,13 +299,40 @@ const FACES: { d: [number, number, number]; c: [number, number, number][] }[] = 
 ];
 
 /**
+ * Two cells that touch only along an edge (the other two cells of their 2×2 block empty) would give an edge shared
+ * by four triangles – not a valid closed surface. Such contacts are bridged by filling the denser of the two
+ * empty cells (cells outside the part count as density −1).
+ */
+function closeDiagonalContacts(solid: Uint8Array, dens: Float32Array, nx: number, ny: number, nz: number): void {
+  const at = (i: number, j: number, k: number) => i + nx * (j + ny * k);
+  // the 2×2 block spans two of the axes; u/v are the steps along them
+  const planes: [number[], number[]][] = [[[1, 0, 0], [0, 1, 0]], [[1, 0, 0], [0, 0, 1]], [[0, 1, 0], [0, 0, 1]]];
+  for (let pass = 0; pass < 10; pass++) {
+    let changed = 0;
+    for (const [u, v] of planes) {
+      for (let k = 0; k + u[2] + v[2] < nz; k++) for (let j = 0; j + u[1] + v[1] < ny; j++) for (let i = 0; i + u[0] + v[0] < nx; i++) {
+        const c00 = at(i, j, k), c10 = at(i + u[0], j + u[1], k + u[2]), c01 = at(i + v[0], j + v[1], k + v[2]);
+        const c11 = at(i + u[0] + v[0], j + u[1] + v[1], k + u[2] + v[2]);
+        let fill = -1;
+        if (solid[c00] && solid[c11] && !solid[c10] && !solid[c01]) fill = dens[c10] >= dens[c01] ? c10 : c01;
+        else if (solid[c10] && solid[c01] && !solid[c00] && !solid[c11]) fill = dens[c00] >= dens[c11] ? c00 : c11;
+        if (fill >= 0) { solid[fill] = 1; changed++; }
+      }
+    }
+    if (!changed) break;
+  }
+}
+
+/**
  * Closed surface of the cells with density ≥ `iso`, smoothed with a few Taubin steps (λ|μ, Taubin 1995: smooths
  * the voxel steps without shrinking the shape). Vertices on several faces are shared.
  */
 export function voxelSurface(grid: TopoInput['grid'], elCell: Int32Array, rho: ArrayLike<number>, iso: number, smooth = 8): TopoResult['surface'] {
   const { nx, ny, nz, h, origin } = grid;
   const solid = new Uint8Array(nx * ny * nz);
-  for (let e = 0; e < elCell.length; e++) if (rho[e] >= iso) solid[elCell[e]] = 1;
+  const dens = new Float32Array(nx * ny * nz).fill(-1);
+  for (let e = 0; e < elCell.length; e++) { dens[elCell[e]] = rho[e]; if (rho[e] >= iso) solid[elCell[e]] = 1; }
+  closeDiagonalContacts(solid, dens, nx, ny, nz);
   const gx = nx + 1, gy = ny + 1;
   const vid = new Map<number, number>();
   const pos: number[] = [], idx: number[] = [];
