@@ -650,7 +650,7 @@
   "design.geometry.failed": "The exact shape could not be built; shown is the smoothed surface without exact keep and keep-free zones.",
   "design.limitsTitle": "What the optimisation does not do (yet)",
   "design.limit1": "“As stiff as possible” optimises stiffness, not strength: the automatically checked safety factor shows whether the shape holds.",
-  "design.limit2": "Overhangs and the print direction are not considered yet – support material may be needed. The thinnest members are about 3 voxels thick.",
+  "design.limit2": "The optimisation treats the material the same in every direction (isotropic): print direction and layer adhesion only count in the automatic check. Overhangs are not considered yet – support material may be needed. The thinnest members are about 3 voxels thick.",
   "design.limit3": "Self weight is not part of the optimisation. The surface is smoothed and encloses as much material as the solid voxels; in keep zones it is the original, keep-free zones are cut out exactly.",
   "design.goal": "Optimisation goal",
   "design.goal.stiff": "As stiff as possible",

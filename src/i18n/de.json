@@ -650,7 +650,7 @@
   "design.geometry.failed": "Die exakte Form ließ sich nicht bauen; gezeigt wird die geglättete Fläche ohne exakte Erhalten- und Freihalten-Zonen.",
   "design.limitsTitle": "Was die Optimierung (noch) nicht kann",
   "design.limit1": "„Möglichst steif“ optimiert die Steifigkeit, nicht die Festigkeit: Die automatisch nachgerechnete Sicherheit zeigt, ob die Form hält.",
-  "design.limit2": "Überhänge und Druckrichtung werden noch nicht berücksichtigt – eventuell Stützmaterial nötig. Feinste Stege sind etwa 3 Würfel dick.",
+  "design.limit2": "Die Optimierung rechnet richtungsunabhängig (isotrop): Druckrichtung und Schichthaftung wirken erst beim automatischen Nachrechnen. Überhänge werden noch nicht berücksichtigt – eventuell Stützmaterial nötig. Feinste Stege sind etwa 3 Würfel dick.",
   "design.limit3": "Eigengewicht ist nicht Teil der Optimierung. Die Oberfläche ist geglättet und schließt so viel Material ein wie die festen Würfel; in den Erhalten-Zonen ist sie das Original, Freihalten-Zonen sind exakt ausgeschnitten.",
   "design.goal": "Ziel der Optimierung",
   "design.goal.stiff": "Möglichst steif",
